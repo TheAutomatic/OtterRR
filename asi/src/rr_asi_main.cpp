@@ -2578,24 +2578,22 @@ openrr::pe::FeatureShape feature_shape(const RrContext& ctx) {
     return {ctx.d3d12_device, ctx.max_render_w, ctx.max_render_h, ctx.output_w, ctx.output_h, ctx.created_reinit_seq};
 }
 
-// Frees the runtimes of the features `created` replaces after a ReInitUpscalers request. Their handles stay
-// registered for the host's later Release.
+// Frees the runtimes of the D3D12 Direct features `created` replaces after a ReInitUpscalers request. Their handles
+// stay registered for the host's later Release. Only Direct to Direct: a Direct runtime keeps its buffers until the
+// GPU has finished its last frames, and the new feature's Record is what sweeps them.
 void destroy_superseded_d3d12_rr(const RrContext& created) {
+    if (!g_api4.GetBackend) return;
     std::vector<void*> runtimes;
-    std::vector<std::shared_ptr<openrr::pe::vkd3d::InteropSession>> vkd3d_list;
     {
         std::lock_guard<std::mutex> lock(g_ctx_mutex);
         for (auto& [id, old] : g_d3d12_rr) {
-            if (!old || !openrr::pe::superseded_by_reinit(feature_shape(*old), feature_shape(created))) continue;
-            if (void* rt = detach_d3d12_runtime(*old)) {
-                runtimes.push_back(rt);
-                log("[OtterRR] D3D12 Ray Reconstruction feature superseded by re-init (handle=0x%X); its runtime is released before the new one is created",
-                    old->handle_id);
-            }
-            if (auto vit = g_vkd3d_sessions.find(id); vit != g_vkd3d_sessions.end()) {
-                vkd3d_list.push_back(std::move(vit->second));
-                g_vkd3d_sessions.erase(vit);
-            }
+            if (!old || !old->runtime_ctx ||
+                !openrr::pe::superseded_by_reinit(feature_shape(*old), feature_shape(created))) continue;
+            uint32_t old_be = ONR_RR_BACKEND_VULKAN;
+            if (g_api4.GetBackend(old->runtime_ctx, &old_be) != ONR_RR_OK || old_be != ONR_RR_BACKEND_D3D12) continue;
+            runtimes.push_back(detach_d3d12_runtime(*old));
+            log("[OtterRR] D3D12 Ray Reconstruction feature superseded by re-init (handle=0x%X); its runtime is released before the new one is created",
+                old->handle_id);
         }
     }
     InternalVkScope vk_scope;
@@ -2744,7 +2742,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     openrr::pe::vulkan_entry_points();
     apply_capture_config(cfg);
     ctx->created_reinit_seq = openrr::pe::opti_plugin::reinit_request_seq();
-    destroy_superseded_d3d12_rr(*ctx);
+    if (!vkd3d_session && backend_choice != ONR_RR_BACKEND_CHOICE_VULKAN) destroy_superseded_d3d12_rr(*ctx);
     int32_t rc = ONR_RR_FAILED;
     {
         InternalVkScope vk_scope;
