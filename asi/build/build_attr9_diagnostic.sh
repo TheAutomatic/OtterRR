@@ -5,7 +5,7 @@ out=build/aco-runtime-trace/attr9
 base=build/asi
 mkdir -p "$out"
 cp "$base/stage/openrr-amd/shaders/clear_range.spv" "$out/clear_range.spv"
-glslang=${GLSLANG:-/home/kenny/tools/glslang-build/StandAlone/glslang}
+glslang=${GLSLANG:-glslang}
 if [[ ! -x "$glslang" ]]; then glslang=$(command -v glslangValidator); fi
 "$glslang" -V --target-env vulkan1.3 -Igpu/shaders/include asi/tests/aco_attr9.comp -o "$out/aco_attr9.spv"
 x86_64-w64-mingw32-g++ -std=c++20 -mf16c -O2 -DNDEBUG \

@@ -133,7 +133,10 @@ const char kDefaultIni[] =
     ";   balanced          = Recommended balance of quality & speed (+0 MB VRAM, default)\n"
     ";   performance       = Higher speedup (+22 MB VRAM)\n"
     ";   ultra_performance = Maximum speed & lower VRAM on RDNA4 (compatible fallback on RDNA3)\n"
+    ";   v2_experimental   = Extreme-speed experimental OtterRR v2.0 model on RDNA4 (falls back on RDNA3)\n"
     "Preset = balanced\n\n"
+    "; Show additional presets (Fidelity, Quality, Performance) in the UI dropdown:\n"
+    "MorePresets = false\n\n"
     "; Vulkan host input layout (shader_read or general)\n"
     "VkInputLayout = shader_read\n\n"
     "; Optional override for depth buffer type: auto, true (hardware depth), or false (linear depth)\n"
@@ -203,6 +206,13 @@ void apply_main_key(Config& c, const std::string& key, const std::string& val,
     else if (key == "preset") {
         c.preset = performance_preset_level(lval);
         preset_explicit = true;
+    }
+    else if (key == "morepresets") {
+        if (auto b = parse_bool(val)) c.more_presets = *b;
+    }
+    else if (key == "experimentalv2") {
+        // Legacy key retained for silent backward compatibility with older OtterRR.ini files.
+        (void)parse_bool(val);
     }
     else if (key == "vkinputlayout") {
         if (lval == "general" || lval == "shader_read" || lval == "read")
@@ -331,6 +341,7 @@ std::string describe_effective_diff(const Config& a, const Config& b) {
     if (a.enabled != b.enabled) add(std::string("Enabled=") + (b.enabled ? "true" : "false"));
     if (a.mode != b.mode) add(std::string("Mode=") + (b.mode == 0 ? "fidelity" : "standard"));
     if (a.preset != b.preset) add(std::string("Preset=") + performance_preset_key(b.preset));
+    if (a.more_presets != b.more_presets) add(std::string("MorePresets=") + (b.more_presets ? "true" : "false"));
     if (a.language != b.language) add(std::string("Language=") + (b.language.empty() ? "English" : b.language));
     if (a.backend != b.backend) add("Backend=" + b.backend);
     if (a.coexist_split != b.coexist_split) add("CoexistSplit=" + b.coexist_split);
@@ -376,6 +387,7 @@ int performance_preset_level(const std::string& value) {
     if (p == "balanced" || p == "default" || p == "2") return 2;
     if (p == "performance" || p == "perf" || p == "3") return 3;
     if (p == "ultra_performance" || p == "ultra-performance" || p == "ultra" || p == "4") return 4;
+    if (p == "v2_experimental" || p == "v2-experimental" || p == "v2" || p == "v2.0" || p == "5") return 5;
     return 2; // default: balanced
 }
 
@@ -386,6 +398,7 @@ const char* performance_preset_key(int level) {
     case 2: return "balanced";
     case 3: return "performance";
     case 4: return "ultra_performance";
+    case 5: return "v2_experimental";
     default: return "balanced";
     }
 }

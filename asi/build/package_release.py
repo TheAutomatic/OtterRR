@@ -20,15 +20,31 @@ FORBIDDEN_ENV_STRINGS = (
     b"ONR_ACO_DUMP",
     b"ONR_TEST_SPOOF_LOADER",
     b"ONR_TEST_SIMULATE_RADV",
+    b"safetensors",
+    b"v2_aplusplus",
+    b"ONR_RR_V2_WEIGHTS",
+    b"ONR_RR_V2_DEC0_HALF",
+    b"ONR_RR_V2_K32_STEADY",
+    b"ONR_RR_V2_L1_QK",
 )
-FORBIDDEN_SUFFIXES = {".log", ".pdb", ".debug", ".tmp", ".bak", ".pyc", ".onrw"}
+FORBIDDEN_SUFFIXES = {".log", ".pdb", ".debug", ".tmp", ".bak", ".pyc", ".onrw", ".safetensors"}
 ACO_TARGETS = ("gfx1201", "gfx1200")
 LANG_FILES = ("English.txt", "zh-CN.txt", "ja.txt", "ko.txt")
 FONT_FILES = ("Noto-CJK-LICENSE.txt", "README.txt", "NotoSansCJKsc-Regular.ttf")
 ROOT_FILES = ("OtterRR.ini",)
 DATA_DOC_FILES = ("OtterRR_LICENSE.txt", "OtterRR_NOTICE.txt", "OtterRR_THIRD_PARTY.md")
-PATCH_FILES = ("q3c.onrwdiff", "p3_1.onrwdiff", "q4a_v2.onrwdiff", "q6b.onrwdiff")
-SLIM_FILES = ("ultra_perf_l1.onrslim1",)
+PATCH_FILES = ("quality.onrwdiff", "balanced.onrwdiff", "performance.onrwdiff", "ultra_perf_compat.onrwdiff", "v2.onrwdiff")
+SLIM_FILES = ("ultra_perf.onrslim1",)
+V2_FILES = ("v2.onrv2c1",)
+EXPECTED_PROFILE_TAGS = {
+    "quality.onrwdiff": "otterrr_quality",
+    "balanced.onrwdiff": "otterrr_balanced",
+    "performance.onrwdiff": "otterrr_performance",
+    "ultra_perf_compat.onrwdiff": "otterrr_ultra_perf_compat",
+    "v2.onrwdiff": "otterrr_v2",
+    "ultra_perf.onrslim1": "otterrr_ultra_perf",
+    "v2.onrv2c1": "otterrr_v2",
+}
 TOOL_FILES = ("otterrr-cap-check.exe", "otterrr-cap-check.py")
 
 _FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
@@ -172,9 +188,17 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
     gfx11_spvs = sorted(gfx11_dir.glob("*.spv"))
     if len(spvs) < 94:
         raise RuntimeError(f"Expected >= 94 shaders in {shaders_dir}, found {len(spvs)}")
-    non_hfa_spv_names = {p.name for p in spvs if "_hfa_" not in p.name and "_slim_" not in p.name}
+    non_hfa_spv_names = {
+        p.name
+        for p in spvs
+        if "_hfa_" not in p.name
+        and "_slim_" not in p.name
+        and "_1p_" not in p.name
+        and "_k32steady_" not in p.name
+        and not p.name.endswith("_relu_lt.spv")
+    }
     if non_hfa_spv_names != {p.name for p in gfx11_spvs}:
-        raise RuntimeError("Shader filename set mismatch between shaders/ (non-HFA/non-Slim) and shaders-gfx11/")
+        raise RuntimeError("Shader filename set mismatch between shaders/ (non-HFA/non-RDNA4-only) and shaders-gfx11/")
     for p in spvs:
         expected.add(p.relative_to(stage).as_posix())
     for p in gfx11_spvs:
@@ -279,12 +303,22 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
             raise RuntimeError(f"Empty font asset: {ff}")
         expected.add(ff.relative_to(stage).as_posix())
 
+    expected_tags = EXPECTED_PROFILE_TAGS
     patches_dir = _require_exact_child(data_dir, "patches", expect_dir=True, dir_cache=dir_cache)
     for pname in PATCH_FILES:
         pf = _require_exact_child(patches_dir, pname, expect_dir=False, dir_cache=dir_cache)
         pbytes = pf.read_bytes()
         if len(pbytes) < 256 or pbytes[:12] != b"ONRWDIFF1\x00\x00\x00":
             raise RuntimeError(f"Invalid ONRWDIFF1 patch asset: {pf}")
+        body_sha = pbytes[160:192]
+        comp_bytes = struct.unpack_from("<Q", pbytes, 200)[0]
+        if len(pbytes) != 256 + comp_bytes:
+            raise RuntimeError(f"Truncated or malformed ONRWDIFF1 patch asset: {pf} (size={len(pbytes)}, expected={256 + comp_bytes})")
+        if hashlib.sha256(pbytes[256:]).digest() != body_sha:
+            raise RuntimeError(f"Corrupt ONRWDIFF1 body SHA-256: {pf}")
+        exp_tag = expected_tags[pname].encode("ascii").ljust(32, b"\x00")
+        if pbytes[208:240] != exp_tag:
+            raise RuntimeError(f"Unapproved ONRWDIFF1 profile_tag in {pf}: {pbytes[208:240]!r}")
         prefetched[pf] = pbytes
         expected.add(pf.relative_to(stage).as_posix())
     for sname in SLIM_FILES:
@@ -292,8 +326,40 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
         sbytes = sf.read_bytes()
         if len(sbytes) < 2048 or sbytes[:8] != b"ONRSLIM1":
             raise RuntimeError(f"Invalid ONRSLIM1 model asset: {sf}")
+        dir_off = struct.unpack_from("<I", sbytes, 36)[0]
+        pay_off, pay_bytes = struct.unpack_from("<QQ", sbytes, 40)
+        pay_sha = sbytes[72:104]
+        if dir_off < 256 or pay_off < dir_off or pay_bytes == 0 or len(sbytes) != pay_off + pay_bytes:
+            raise RuntimeError(f"Truncated or malformed ONRSLIM1 model asset: {sf} (size={len(sbytes)}, expected={pay_off + pay_bytes})")
+        if hashlib.sha256(sbytes[dir_off : pay_off + pay_bytes]).digest() != pay_sha:
+            raise RuntimeError(f"Corrupt ONRSLIM1 payload SHA-256: {sf}")
+        exp_tag = expected_tags[sname].encode("ascii").ljust(32, b"\x00")
+        if sbytes[136:168] != exp_tag:
+            raise RuntimeError(f"Unapproved ONRSLIM1 profile_tag in {sf}: {sbytes[136:168]!r}")
         prefetched[sf] = sbytes
         expected.add(sf.relative_to(stage).as_posix())
+    for vname in V2_FILES:
+        vf = _require_exact_child(patches_dir, vname, expect_dir=False, dir_cache=dir_cache)
+        vbytes = vf.read_bytes()
+        if len(vbytes) < 2048 or vbytes[:8] != b"ONRV2C1\x00":
+            raise RuntimeError(f"Invalid ONRV2C1 model asset: {vf}")
+        dir_off = struct.unpack_from("<I", vbytes, 56)[0]
+        pay_off, pay_bytes = struct.unpack_from("<QQ", vbytes, 64)
+        pay_sha = vbytes[96:128]
+        if dir_off < 256 or pay_off < dir_off or pay_bytes == 0 or len(vbytes) != pay_off + pay_bytes:
+            raise RuntimeError(f"Truncated or malformed ONRV2C1 model asset: {vf} (size={len(vbytes)}, expected={pay_off + pay_bytes})")
+        if hashlib.sha256(vbytes[dir_off : pay_off + pay_bytes]).digest() != pay_sha:
+            raise RuntimeError(f"Corrupt ONRV2C1 payload SHA-256: {vf}")
+        exp_tag = expected_tags[vname].encode("ascii").ljust(32, b"\x00")
+        if vbytes[160:192] != exp_tag:
+            raise RuntimeError(f"Unapproved ONRV2C1 profile_tag in {vf}: {vbytes[160:192]!r}")
+        diff = vf.with_suffix(".onrwdiff")
+        model_base = vbytes[128:160]  # OnrV2C1Header::base_payload_sha256
+        diff_base = prefetched[diff][64:96]  # OnrwDiffHeader::base_payload_sha256
+        if not any(model_base) or model_base != diff_base:
+            raise RuntimeError(f"Missing or mismatched base_payload_sha256: {vf} and {diff}")
+        prefetched[vf] = vbytes
+        expected.add(vf.relative_to(stage).as_posix())
 
     tools_dir = _require_exact_child(data_dir, "tools", expect_dir=True, dir_cache=dir_cache)
     for tname in TOOL_FILES:

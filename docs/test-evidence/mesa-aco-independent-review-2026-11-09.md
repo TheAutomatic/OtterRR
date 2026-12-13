@@ -19,8 +19,8 @@ asi/build/mesa/prepare_capture.py:70 对所有 ALU 无条件 OR nir_op_valid_fp_
 asi/build/build_aco_records.py:79-94 把普通 s_movk_i32 0x8000/-32768 视为候选，向后最多查 40 条反汇编指令寻找 s_load/global_load 的寄存器对。它不验证全部用途或控制流，也不验证解析流覆盖全部指令字节。后续一次指针使用不能证明同一常量的其他用途可以一起改变。
 
 现有参考实现已提供更直接的方案：
-C:/Users/Kenny/Downloads/neural-amd-opti-reference/tools/aco-records/mesa-25.3.6-nr-record.patch
-C:/Users/Kenny/Downloads/neural-amd-opti-reference/tools/aco-records/make_record.py 的 m0_code()
+<USER_HOME>/Downloads/neural-amd-opti-reference/tools/aco-records/mesa-25.3.6-nr-record.patch
+<USER_HOME>/Downloads/neural-amd-opti-reference/tools/aco-records/make_record.py 的 m0_code()
 
 该实现设置地址专用哨兵、在 ACO assembler 按操作数替换 m0，并比较两个不同哨兵的捕获结果是否相同，同时统计 m0 写入和常量数据。应将其移植到固定 Mesa 版本，用编译器结构完成适配。当前没有证据把这一缺口认定为 19% 回退的原因。
 

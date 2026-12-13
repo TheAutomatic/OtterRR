@@ -128,13 +128,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload separated debug symbols
-        uses: actions/upload-artifact@v7
-        with:
-          name: OtterRR-Debug-Symbols
-          path: build/asi/OtterRR.debug
-          if-no-files-found: error
-          retention-days: 30
 
   github-release:
     needs: build-and-package
@@ -157,7 +150,7 @@ jobs:
           files: |
             dist/*.zip
             dist/*.sha256
-          generate_release_notes: true
+          generate_release_notes: false
           prerelease: ${{ contains(github.ref_name, '-') }}
 
       - name: Notify RedOtter manifest sync

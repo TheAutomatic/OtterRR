@@ -52,3 +52,9 @@ asi/lang/fonts/*.ttf
 *.tar.gz
 *.tar.xz
 *.sha256
+
+# Model weight checkpoints (dev only)
+*.safetensors
+*.pt
+*.pth
+*.ckpt

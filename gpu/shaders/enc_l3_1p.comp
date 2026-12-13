@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// OtterRR v2 L3-1P Single-Pass Encoder (C=128, 4 heads x d_h=32, 4x4 ReLU^2, HID=192, Co=160).
+// 1-win/wave (local_size_x=128, 4 waves/WG = 8x8 1/8-res super-tile), 8,704 B LDS.
+// Mode 5 Half-Band compatible (sy0 super-tile row offset) and odd-resolution (1281x721) safe.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "onr_common.glsl"
+#include "onr_slim_v2.glsl"
+
+layout(local_size_x = 128) in;
+
+// 64 pixels x 4 planes x 2 uvec4 = 512 uvec4 + 32 uvec4 scratch for plane 4 merge = 544 uvec4 = 8,704 B LDS.
+shared uvec4 s_buf[544];
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x_in;       // enc2.pooled (1/8, C=128, planar-32 E4M3)
+    uint64_t x_out;      // p_enc_[3].tensor or enc_l_[3].tensor (1/8, C=128)
+    uint64_t dfn_in;     // enc2.dfn_pool (1/8, f16vec4)
+    uint64_t dfn_out;    // p_enc_[3].dfn or enc_l_[3].dfn (1/8, f16vec4)
+    uint64_t dfn_pool;   // p_enc_[3].dfn_pool or enc_l_[3].dfn_pool (1/16, f16vec4)
+    uint64_t y_pooled;   // p_enc_[3].pooled or enc_l_[3].pooled (1/16, Co=160)
+    uint64_t w_base;     // unified canonical L3E weight buffer (OFF_L3E_*)
+    ivec2 size;          // 1/8-res (W3, H3)
+    ivec2 out_size;      // 1/16-res (W4, H4)
+    int shift;           // 0 or 2
+    int nwx;             // (W3 + 2*shift) / 4
+    int nwy;             // (H3 + 2*shift) / 4
+    int sy0;             // Mode 5 half-band start super-tile row (0 for full frame)
+    uint s_dfn;          // fp16 bits of W.enc[3].s_dfn
+    uint pad0;
+} pc;
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint ln = gl_SubgroupInvocationID;
+    uint hh = ln >> 4;
+    uint col = ln & 15u;
+
+    int nsx = (pc.nwx + 1) >> 1;
+    int sid = int(gl_WorkGroupID.x);
+    ivec2 stile = ivec2(sid % nsx, pc.sy0 + sid / nsx);
+    ivec2 off = ivec2(int(col & 3u), int(col >> 2)) - ivec2(pc.shift);
+    ivec2 q0 = stile * 4 - ivec2(pc.shift >> 1);
+
+    int wx = int(sg & 1u), wy = int(sg >> 1);
+    ivec2 win = stile * 2 + ivec2(wx, wy);
+    bool valid = (win.x < pc.nwx) && (win.y < pc.nwy);
+    ivec2 g = valid ? (4 * win + off) : ivec2(0);
+    bool own = valid && g.x >= 0 && g.y >= 0 && g.x < pc.size.x && g.y < pc.size.y;
+    ivec2 p = ivec2(slim_reflect(g.x, pc.size.x), slim_reflect(g.y, pc.size.y));
+
+    uint64_t wb = pc.w_base;
+
+    // Phase 1: Load enc2.pooled (C=128, 4 planar-32 E4M3 planes)
+    QB8 x0, x1, x2, x3, x4, x5, x6, x7;
+    {
+        U32x4RO xv = U32x4RO(pc.x_in);
+        uvec4 w0 = xv.v[slim_plane_u4(p, 0u, hh, pc.size)];
+        uvec4 w1 = xv.v[slim_plane_u4(p, 1u, hh, pc.size)];
+        uvec4 w2 = xv.v[slim_plane_u4(p, 2u, hh, pc.size)];
+        uvec4 w3 = xv.v[slim_plane_u4(p, 3u, hh, pc.size)];
+        SLIM_UNPACK_PLANE(x0, x1, w0)
+        SLIM_UNPACK_PLANE(x2, x3, w1)
+        SLIM_UNPACK_PLANE(x4, x5, w2)
+        SLIM_UNPACK_PLANE(x6, x7, w3)
+    }
+
+    // Phase 2: 1-Win/Wave 4x4 ReLU^2 Attention (4 heads x d_h=32)
+    SLIM_ATTN_4X4_C128_1W(x0, x1, x2, x3, x4, x5, x6, x7,
+                          wb + OFF_L3E_W_QKV, wb + OFF_L3E_B_QKV, wb + OFF_L3E_RPB,
+                          wb + OFF_L3E_W_PROJ, wb + OFF_L3E_B_PROJ)
+
+    // Phase 3: 1-Win/Wave Pointwise 1x1 ReLU^2 Gated-MLP (HID=192)
+    SLIM_MLP_C128_1W(x0, x1, x2, x3, x4, x5, x6, x7,
+                     wb + OFF_L3E_W_FC1, wb + OFF_L3E_B_FC1,
+                     wb + OFF_L3E_W_FC2, wb + OFF_L3E_B_FC2)
+
+    // Phase 4: Write enc3.tensor & stage in 8 KB LDS for Exit 512->160 PatchMerge
+    {
+        uvec4 o0, o1, o2, o3;
+        SLIM_PACK_PLANE_B8(o0, x0, x1)
+        SLIM_PACK_PLANE_B8(o1, x2, x3)
+        SLIM_PACK_PLANE_B8(o2, x4, x5)
+        SLIM_PACK_PLANE_B8(o3, x6, x7)
+        if (own) {
+            U32x4View yv = U32x4View(pc.x_out);
+            yv.v[slim_plane_u4(g, 0u, hh, pc.size)] = o0;
+            yv.v[slim_plane_u4(g, 1u, hh, pc.size)] = o1;
+            yv.v[slim_plane_u4(g, 2u, hh, pc.size)] = o2;
+            yv.v[slim_plane_u4(g, 3u, hh, pc.size)] = o3;
+        }
+        int ly = wy * 4 + int(col >> 2);
+        int lx = wx * 4 + int(col & 3u);
+        uint lp = uint(ly * 8 + lx);
+        s_buf[lp * 8u + hh]      = o0;
+        s_buf[lp * 8u + 2u + hh] = o1;
+        s_buf[lp * 8u + 4u + hh] = o2;
+        s_buf[lp * 8u + 6u + hh] = o3;
+    }
+
+    // Phase 5: Enc DFN (128->3) + 2x2 DFN Pool
+    {
+        QC8 d = slim_bias_col(wb + OFF_L3E_B_DFN, 0u);
+        QA8 dw0, dw1;
+        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, 0u,   128u, ROW);
+        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, 16u,  128u, ROW);
+        MMA(d, dw0, x0) MMA(d, dw1, x1)
+        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, 32u,  128u, ROW);
+        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, 48u,  128u, ROW);
+        MMA(d, dw0, x2) MMA(d, dw1, x3)
+        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, 64u,  128u, ROW);
+        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, 80u,  128u, ROW);
+        MMA(d, dw0, x4) MMA(d, dw1, x5)
+        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, 96u,  128u, ROW);
+        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, 112u, 128u, ROW);
+        MMA(d, dw0, x6) MMA(d, dw1, x7)
+
+        f16vec4 o = f16vec4(0.0hf);
+        if (hh == 0u && own) {
+            float16_t sd = uint16BitsToFloat16(uint16_t(pc.s_dfn));
+            uint pi = uint(g.y * pc.size.x + g.x);
+            f16vec4 im = F16x4Buf(pc.dfn_in).v[pi];
+            for (int c = 0; c < 3; ++c) {
+                float16_t gv = slim_sigmoid16_f32(d[c]);
+                precise float16_t gs = gv * sd;
+                precise float16_t v = im[c] * gs;
+                o[c] = min(v, 65504.0hf);
+            }
+            o.w = 0.0hf;
+            F16x4Buf(pc.dfn_out).v[pi] = o;
+        }
+        uint oxy = packFloat2x16(o.xy), ozw = packFloat2x16(o.zw);
+        uint qidx = ln & 3u;
+        uint src = ((qidx >> 1) * 8u) + ((qidx & 1u) * 2u);
+        f16vec4 o00 = f16vec4(unpackFloat2x16(subgroupShuffle(oxy, src)),      unpackFloat2x16(subgroupShuffle(ozw, src)));
+        f16vec4 o01 = f16vec4(unpackFloat2x16(subgroupShuffle(oxy, src + 1u)), unpackFloat2x16(subgroupShuffle(ozw, src + 1u)));
+        f16vec4 o10 = f16vec4(unpackFloat2x16(subgroupShuffle(oxy, src + 4u)), unpackFloat2x16(subgroupShuffle(ozw, src + 4u)));
+        f16vec4 o11 = f16vec4(unpackFloat2x16(subgroupShuffle(oxy, src + 5u)), unpackFloat2x16(subgroupShuffle(ozw, src + 5u)));
+        ivec2 qp = q0 + ivec2(wx * 2 + int(qidx & 1u), wy * 2 + int(qidx >> 1));
+        if (ln < 4u && valid && qp.x >= 0 && qp.y >= 0 && qp.x < pc.out_size.x && qp.y < pc.out_size.y) {
+            f16vec4 po;
+            for (int c = 0; c < 4; ++c) {
+                precise float16_t r0 = (o00[c] * 0.25hf) + (o01[c] * 0.25hf);
+                precise float16_t r1 = (o10[c] * 0.25hf) + (o11[c] * 0.25hf);
+                po[c] = min(r0 + r1, 65504.0hf);
+            }
+            F16x4Buf(pc.dfn_pool).v[uint(qp.y * pc.out_size.x + qp.x)] = po;
+        }
+    }
+
+    // Phase 6: 4-wave Exit 2x2 PatchMerge (512->160):
+    //   wave sg=0..3 writes plane sg (ch sg*32 .. sg*32+31);
+    //   waves 0 & 1 also compute ch 128..143 & 144..159 respectively -> stitch plane 4 in 512 B LDS.
+    WG_SYNC();
+    {
+        uint r0 = sg * 32u;
+        uint r2 = 128u + (sg & 1u) * 16u;
+        QC8 y0 = slim_bias_col(wb + OFF_L3E_B_MRG_OUT, r0 + 0u);
+        QC8 y1 = slim_bias_col(wb + OFF_L3E_B_MRG_OUT, r0 + 16u);
+        QC8 y2 = (sg < 2u) ? slim_bias_col(wb + OFF_L3E_B_MRG_OUT, r2) : QC8(0.0);
+        int qx = int(col & 3u), qy = int(col >> 2);
+        [[dont_unroll]] for (uint s = 0u; s < 4u; ++s) {
+            int px = qx * 2 + int(s & 1u);
+            int py = qy * 2 + int(s >> 1);
+            uint lpx = uint(py * 8 + px);
+            uvec4 w0 = s_buf[lpx * 8u + hh];
+            uvec4 w1 = s_buf[lpx * 8u + 2u + hh];
+            uvec4 w2 = s_buf[lpx * 8u + 4u + hh];
+            uvec4 w3 = s_buf[lpx * 8u + 6u + hh];
+            QB8 b0, b1, b2, b3, b4, b5, b6, b7;
+            SLIM_UNPACK_PLANE(b0, b1, w0)
+            SLIM_UNPACK_PLANE(b2, b3, w1)
+            SLIM_UNPACK_PLANE(b4, b5, w2)
+            SLIM_UNPACK_PLANE(b6, b7, w3)
+            uint k0 = s * 128u;
+            #define MRG_L3_KSTEP(bk_, koff_) { \
+                QA8 m0_, m1_; \
+                coopMatLoad(m0_, E4View(wb + OFF_L3E_W_MRG_OUT).v, (r0 + 0u)  * 512u + k0 + (koff_), 512u, ROW); \
+                coopMatLoad(m1_, E4View(wb + OFF_L3E_W_MRG_OUT).v, (r0 + 16u) * 512u + k0 + (koff_), 512u, ROW); \
+                MMA(y0, m0_, bk_) MMA(y1, m1_, bk_) \
+                if (sg < 2u) { \
+                    QA8 m2_; \
+                    coopMatLoad(m2_, E4View(wb + OFF_L3E_W_MRG_OUT).v, r2 * 512u + k0 + (koff_), 512u, ROW); \
+                    MMA(y2, m2_, bk_) \
+                } }
+            MRG_L3_KSTEP(b0, 0u)  MRG_L3_KSTEP(b1, 16u)
+            MRG_L3_KSTEP(b2, 32u) MRG_L3_KSTEP(b3, 48u)
+            MRG_L3_KSTEP(b4, 64u) MRG_L3_KSTEP(b5, 80u)
+            MRG_L3_KSTEP(b6, 96u) MRG_L3_KSTEP(b7, 112u)
+        }
+        ivec2 qp = q0 + ivec2(qx, qy);
+        bool own_q = qp.x >= 0 && qp.y >= 0 && qp.x < pc.out_size.x && qp.y < pc.out_size.y;
+        if (own_q) {
+            uvec4 yp;
+            SLIM_PACK_PLANE_F32(yp, y0, y1)
+            U32x4View(pc.y_pooled).v[slim_plane_u4(qp, sg, hh, pc.out_size)] = yp;
+        }
+        uvec4 yp_half = uvec4(0u);
+        if (sg == 0u) {
+            [[unroll]] for (int k = 0; k < 4; ++k) {
+                fe4m3vec2 qlo = slim_qe4_pair32(vec2(y2[2 * k], y2[2 * k + 1]));
+                yp_half[k] = pack32(u8vec4(floate4m3BitsToUintEXT(qlo.x), floate4m3BitsToUintEXT(qlo.y), 0u, 0u));
+            }
+            s_buf[512u + ln] = yp_half;
+        } else if (sg == 1u) {
+            [[unroll]] for (int k = 0; k < 4; ++k) {
+                fe4m3vec2 qhi = slim_qe4_pair32(vec2(y2[2 * k], y2[2 * k + 1]));
+                yp_half[k] = pack32(u8vec4(0u, 0u, floate4m3BitsToUintEXT(qhi.x), floate4m3BitsToUintEXT(qhi.y)));
+            }
+        }
+        WG_SYNC();
+        if (sg == 1u && own_q) {
+            uvec4 yp4 = s_buf[512u + ln] | yp_half;
+            U32x4View(pc.y_pooled).v[slim_plane_u4(qp, 4u, hh, pc.out_size)] = yp4;
+        }
+    }
+}

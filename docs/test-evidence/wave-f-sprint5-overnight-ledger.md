@@ -157,7 +157,7 @@ Strict same-parent attribution comparing **`base_stage_7d38831`** (`asi 48d30f50
 | **MC RTX** (4K `rd=12`, isolated `mc_isolated`, `javaw.exe`) | `Fast=2` | `50.04 FPS` (OpenRR p50 `6.87 ms`, `1%L 47.49`) | **`50.21 FPS`** (OpenRR p50 `6.82 ms`, `1%L 47.66`) | **`+0.17 FPS` (`-0.067 ms`)** | `crop_mc_fast_base_vs_sweep.png` visually clean, zero flicker |
 | **Godot** (`godotgame_vk.exe`, OptiScaler API v3 + `nvngx_dlssd.dll`, `960×540->1080p`) | `New=1` & `Fast=2` | `86/86` ACO, `0` val errors | `86/86` ACO, `0` val errors | **`45/45` SHA-256 BIT-EXACT** on BOTH `New=1` & `Fast=2` | `crop_godot_orr_{new,fast}_base_vs_sweep.png`: pure-black `10× |Diff|`, `MAD=0.0000` |
 
-- **Restore & Integrity**: `restore_and_verify.py` verified **`16/16`** original MC/Portal/Godot SHA-256 `[OK]`, **`6/6`** `/home/kenny/work/rdna4-rt-layer` SHA-256 untouched, `0` lingering Windows PIDs.
+- **Restore & Integrity**: `restore_and_verify.py` verified **`16/16`** original MC/Portal/Godot SHA-256 `[OK]`, **`6/6`** `<USER_HOME>/work/rdna4-rt-layer` SHA-256 untouched, `0` lingering Windows PIDs.
 
 ---
 

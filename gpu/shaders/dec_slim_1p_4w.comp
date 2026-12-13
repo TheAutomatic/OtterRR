@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Wave H-2.3 ArmE-1P Single-Pass In-Place DecL1 (v3 tuned 4-Window/WG 2x2 super-tile, 2-Win/Wave, FIXED shift_dec = 0):
+// Wave H-2.3 L1 slim Single-Pass In-Place DecL1 (v3 tuned 4-Window/WG 2x2 super-tile, 2-Win/Wave, FIXED shift_dec = 0):
 // Balanced 2-wave PixelShuffle(96->256->64 E4M3 via 4 KB LDS, 4-acc k-outer WMMA ILP!) ->
 // Fuse with slot_top x_half_proc (+ optional LF) -> Explicit WG_SYNC_BUF() ->
 // 2-Win/Wave 4x4 ReLU^2 Attn (strictly isolated per window, shift=0) ->

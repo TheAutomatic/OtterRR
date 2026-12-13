@@ -87,26 +87,8 @@ msgstr "Auto (D3D12 Direct preferred)"
 msgid "D3D12 Backend"
 msgstr "D3D12 Backend"
 
-msgid "Fidelity"
-msgstr "Fidelity"
-
-msgid "Standard"
-msgstr "Standard"
-
-msgid "Network Mode"
-msgstr "Network Mode"
-
-msgid "Standard runs the fast optimized pipeline and unlocks Performance Presets below. Fidelity runs the full unpruned reference network (highest quality, slower; disables presets)."
-msgstr "Standard runs the fast optimized pipeline and unlocks Performance Presets below. Fidelity runs the full unpruned reference network (highest quality, slower; disables presets)."
-
-msgid "N/A (Fidelity mode)"
-msgstr "N/A (Fidelity mode)"
-
-msgid "Performance Preset"
-msgstr "Performance Preset"
-
-msgid "Performance presets are only available in Standard mode."
-msgstr "Performance presets are only available in Standard mode."
+msgid "Fidelity (Best Quality)"
+msgstr "Fidelity (Best Quality)"
 
 msgid "Full"
 msgstr "Full"
@@ -123,8 +105,23 @@ msgstr "Performance"
 msgid "Ultra Performance"
 msgstr "Ultra Performance"
 
-msgid "Full: baseline quality, highest fidelity. Quality: minor speedup (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Performance: higher speedup (+22 MB VRAM). Ultra Performance: maximum speed & lower VRAM on RDNA4."
-msgstr "Full: baseline quality, highest fidelity. Quality: minor speedup (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Performance: higher speedup (+22 MB VRAM). Ultra Performance: maximum speed & lower VRAM on RDNA4."
+msgid "v2.0 (Exp)"
+msgstr "v2.0 (Exp)"
+
+msgid "Performance Preset"
+msgstr "Performance Preset"
+
+msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM on RDNA4. v2.0 (Exp): extreme-speed experimental model on RDNA4 (lower visual quality than Ultra Performance). Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
+msgstr "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM on RDNA4. v2.0 (Exp): extreme-speed experimental model on RDNA4 (lower visual quality than Ultra Performance). Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
+
+msgid "More Presets"
+msgstr "More Presets"
+
+msgid "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
+msgstr "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
+
+msgid "v2.0 (Exp) preset unavailable: %s"
+msgstr "v2.0 (Exp) preset unavailable: %s"
 
 msgid "Some performance presets unavailable: %s"
 msgstr "Some performance presets unavailable: %s"

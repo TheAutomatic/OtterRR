@@ -11,7 +11,7 @@
 
 | 项目 | 数值 / 路径 |
 |---|---|
-| **外部已验收父提交 (`G0`)** | `wave-f @ 5edbae5`（代码树 `443da15`，已含 S2-2 `WP-A1`；部署包 `/home/kenny/work/OpenRR/build/s2-2-accepted/`） |
+| **外部已验收父提交 (`G0`)** | `wave-f @ 5edbae5`（代码树 `443da15`，已含 S2-2 `WP-A1`；部署包 `<USER_HOME>/work/OpenRR/build/s2-2-accepted/`） |
 | **预研原引用（保留不动）** | `prep/wp-c4-hist-scale @ 2527fc5` |
 | **集成分支 / 归档分支** | `integ/s2-4-wp-c4` / `exp/wave-f-c4` @ `58b22da`（`02df427` = `cherry-pick -x 2527fc5` on `5edbae5` + 模式隔离/32帧闪烁 `5e91a18` + 16px 对齐单测 `58b22da`） |
 | **隔离 `run-id`** | `s2-4-wp-c4-5e91a18`（`C:\work\wave-f-eval\s2-4-wp-c4-5e91a18\`） |

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Shared RDNA4 (gfx1201/gfx1200) FP8 WMMA primitives for ArmE-1P (C=64).
+// Shared RDNA4 (gfx1201/gfx1200) FP8 WMMA primitives for L1 slim (C=64).
 // All E4M3 tensors use native OpenRR planar-32 OCP E4M3FN layout (LT_E8RAW).
 // All linear weights are row-major OCP E4M3FN [N][K]; linear biases FP16 [N];
 // RPB is FP16 [2][16][16].
@@ -189,6 +189,32 @@ f16vec3 slim_upsample_below_dfn(uint64_t below_addr, ivec2 p, ivec2 lo_size) {
         (out_b_)[i_] = q2_.x; (out_b_)[i_ + 1] = q2_.y; \
     } }
 
+#ifdef SLIM_SHQK
+#define SLIM_ATTN_4X4_2T_LOAD_K(xa0_, xa1_, xa2_, xa3_, xb0_, xb1_, xb2_, xb3_, w_qkv_, b_qkv_, hd_, qa0_, qa1_, qb0_, qb1_, ka0_, ka1_, kb0_, kb1_) \
+    [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { \
+        (ka0_)[i_] = (qa0_)[i_]; (ka1_)[i_] = (qa1_)[i_]; \
+        (kb0_)[i_] = (qb0_)[i_]; (kb1_)[i_] = (qb1_)[i_]; \
+    }
+#else
+#define SLIM_ATTN_4X4_2T_LOAD_K(xa0_, xa1_, xa2_, xa3_, xb0_, xb1_, xb2_, xb3_, w_qkv_, b_qkv_, hd_, qa0_, qa1_, qb0_, qb1_, ka0_, ka1_, kb0_, kb1_) \
+    { \
+        QC8 fka0_ = slim_bias_col((b_qkv_), 64u + (hd_) * 32u), fka1_ = slim_bias_col((b_qkv_), 64u + (hd_) * 32u + 16u); \
+        QC8 fkb0_ = fka0_, fkb1_ = fka1_; \
+        uint ok_ = (64u + (hd_) * 32u) * 64u; \
+        QA8 a0_, a1_; \
+        coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 0u,  64u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 64u + 0u,  64u, ROW); \
+        MMA(fka0_, a0_, xa0_) MMA(fkb0_, a0_, xb0_) MMA(fka1_, a1_, xa0_) MMA(fkb1_, a1_, xb0_) \
+        coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 16u, 64u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 64u + 16u, 64u, ROW); \
+        MMA(fka0_, a0_, xa1_) MMA(fkb0_, a0_, xb1_) MMA(fka1_, a1_, xa1_) MMA(fkb1_, a1_, xb1_) \
+        coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 32u, 64u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 64u + 32u, 64u, ROW); \
+        MMA(fka0_, a0_, xa2_) MMA(fkb0_, a0_, xb2_) MMA(fka1_, a1_, xa2_) MMA(fkb1_, a1_, xb2_) \
+        coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 48u, 64u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 64u + 48u, 64u, ROW); \
+        MMA(fka0_, a0_, xa3_) MMA(fkb0_, a0_, xb3_) MMA(fka1_, a1_, xa3_) MMA(fkb1_, a1_, xb3_) \
+        SLIM_Q8_TO_A((ka0_), fka0_) SLIM_Q8_TO_A((ka1_), fka1_) \
+        SLIM_Q8_TO_A((kb0_), fkb0_) SLIM_Q8_TO_A((kb1_), fkb1_) \
+    }
+#endif
+
 // 2-Window-Per-Wave 4x4 ReLU^2 Attention (32 tokens = 2 independent 4x4 windows in 1 Wave32, 0 LDS, 0 barriers).
 // Shares every W_qkv / RPB / W_proj weight load across both windows (a & b) -> -50% weight loads, 2x WMMA latency hiding.
 #define SLIM_ATTN_4X4_2T(xa0_, xa1_, xa2_, xa3_, xb0_, xb1_, xb2_, xb3_, w_qkv_, b_qkv_, rpb_, w_proj_, b_proj_, xma0_, xma1_, xma2_, xma3_, xmb0_, xmb1_, xmb2_, xmb3_) { \
@@ -214,22 +240,7 @@ f16vec3 slim_upsample_below_dfn(uint64_t below_addr, ivec2 p, ivec2 lo_size) {
             SLIM_Q8_TO_B(qb0_, fqb0_) SLIM_Q8_TO_B(qb1_, fqb1_) \
         } \
         QA8 ka0_, ka1_, kb0_, kb1_; \
-        { \
-            QC8 fka0_ = slim_bias_col((b_qkv_), 64u + hd_ * 32u), fka1_ = slim_bias_col((b_qkv_), 64u + hd_ * 32u + 16u); \
-            QC8 fkb0_ = fka0_, fkb1_ = fka1_; \
-            uint ok_ = (64u + hd_ * 32u) * 64u; \
-            QA8 a0_, a1_; \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 0u,  64u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 64u + 0u,  64u, ROW); \
-            MMA(fka0_, a0_, xa0_) MMA(fkb0_, a0_, xb0_) MMA(fka1_, a1_, xa0_) MMA(fkb1_, a1_, xb0_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 16u, 64u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 64u + 16u, 64u, ROW); \
-            MMA(fka0_, a0_, xa1_) MMA(fkb0_, a0_, xb1_) MMA(fka1_, a1_, xa1_) MMA(fkb1_, a1_, xb1_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 32u, 64u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 64u + 32u, 64u, ROW); \
-            MMA(fka0_, a0_, xa2_) MMA(fkb0_, a0_, xb2_) MMA(fka1_, a1_, xa2_) MMA(fkb1_, a1_, xb2_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 48u, 64u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 64u + 48u, 64u, ROW); \
-            MMA(fka0_, a0_, xa3_) MMA(fkb0_, a0_, xb3_) MMA(fka1_, a1_, xa3_) MMA(fkb1_, a1_, xb3_) \
-            SLIM_Q8_TO_A(ka0_, fka0_) SLIM_Q8_TO_A(ka1_, fka1_) \
-            SLIM_Q8_TO_A(kb0_, fkb0_) SLIM_Q8_TO_A(kb1_, fkb1_) \
-        } \
+        SLIM_ATTN_4X4_2T_LOAD_K(xa0_, xa1_, xa2_, xa3_, xb0_, xb1_, xb2_, xb3_, w_qkv_, b_qkv_, hd_, qa0_, qa1_, qb0_, qb1_, ka0_, ka1_, kb0_, kb1_) \
         QB8 asca_, ascb_; \
         { \
             QC8 sta_ = QC8(0.0), stb_ = QC8(0.0); \
@@ -324,7 +335,7 @@ f16vec3 slim_upsample_below_dfn(uint64_t below_addr, ivec2 p, ivec2 lo_size) {
     SLIM_RESID_Q8((xmb0_), (xb0_), pb0_) SLIM_RESID_Q8((xmb1_), (xb1_), pb1_) \
     SLIM_RESID_Q8((xmb2_), (xb2_), pb2_) SLIM_RESID_Q8((xmb3_), (xb3_), pb3_) }
 
-// 2-Tile-Per-Wave ArmE-1P Pointwise 1x1 ReLU^2 Gated-MLP (32 tokens = 2 x 4x4 tiles in 1 Wave32, HID in {96, 128}).
+// 2-Tile-Per-Wave L1 slim Pointwise 1x1 ReLU^2 Gated-MLP (32 tokens = 2 x 4x4 tiles in 1 Wave32, HID in {96, 128}).
 // Both u and v read in-register x_mid (no DW3x3); shares every W_u / W_v / W_fc2 load across tiles a & b.
 #define SLIM_1P_MLP_2T_SLICE(wu_b_, wv_b_, bu_b_, bv_b_, w_fc2_, HID_C_, j_, xma0_, xma1_, xma2_, xma3_, xmb0_, xmb1_, xmb2_, xmb3_, ma0_, ma1_, ma2_, ma3_, mb0_, mb1_, mb2_, mb3_) { \
     QB8 ga_, gb_; \
@@ -383,6 +394,16 @@ f16vec3 slim_upsample_below_dfn(uint64_t below_addr, ivec2 p, ivec2 lo_size) {
     } else { \
         SLIM_1P_MLP_2T_LOOP(128u, xma0_, xma1_, xma2_, xma3_, xmb0_, xmb1_, xmb2_, xmb3_, w_fc1_, b_fc1_, w_fc2_, ma0_, ma1_, ma2_, ma3_, mb0_, mb1_, mb2_, mb3_) \
     } \
+    SLIM_RESID_Q8((yoa0_), (xma0_), ma0_) SLIM_RESID_Q8((yoa1_), (xma1_), ma1_) \
+    SLIM_RESID_Q8((yoa2_), (xma2_), ma2_) SLIM_RESID_Q8((yoa3_), (xma3_), ma3_) \
+    SLIM_RESID_Q8((yob0_), (xmb0_), mb0_) SLIM_RESID_Q8((yob1_), (xmb1_), mb1_) \
+    SLIM_RESID_Q8((yob2_), (xmb2_), mb2_) SLIM_RESID_Q8((yob3_), (xmb3_), mb3_) }
+
+#define SLIM_1P_MLP_2T_FIXED(HID_C_, xma0_, xma1_, xma2_, xma3_, xmb0_, xmb1_, xmb2_, xmb3_, w_fc1_, b_fc1_, w_fc2_, b_fc2_, yoa0_, yoa1_, yoa2_, yoa3_, yob0_, yob1_, yob2_, yob3_) { \
+    QC8 ma0_ = slim_bias_col((b_fc2_), 0u),  ma1_ = slim_bias_col((b_fc2_), 16u); \
+    QC8 ma2_ = slim_bias_col((b_fc2_), 32u), ma3_ = slim_bias_col((b_fc2_), 48u); \
+    QC8 mb0_ = ma0_, mb1_ = ma1_, mb2_ = ma2_, mb3_ = ma3_; \
+    SLIM_1P_MLP_2T_LOOP((HID_C_), xma0_, xma1_, xma2_, xma3_, xmb0_, xmb1_, xmb2_, xmb3_, w_fc1_, b_fc1_, w_fc2_, ma0_, ma1_, ma2_, ma3_, mb0_, mb1_, mb2_, mb3_) \
     SLIM_RESID_Q8((yoa0_), (xma0_), ma0_) SLIM_RESID_Q8((yoa1_), (xma1_), ma1_) \
     SLIM_RESID_Q8((yoa2_), (xma2_), ma2_) SLIM_RESID_Q8((yoa3_), (xma3_), ma3_) \
     SLIM_RESID_Q8((yob0_), (xmb0_), mb0_) SLIM_RESID_Q8((yob1_), (xmb1_), mb1_) \

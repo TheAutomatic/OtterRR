@@ -116,7 +116,7 @@ static int aco_compare(onr::Device& vk, onr::D3dDevice& d, const std::string& di
     }
     onr::Weights w;std::string err;
     const char* dll=getenv("OPENRR_DLSSD");
-    if(!onr::build_weights(onr::u8_to_path(dll?dll:"C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll").wstring(),w,err))throw std::runtime_error(err);
+    if(!onr::build_weights(onr::u8_to_path((dll && *dll) ? dll : "").wstring(),w,err))throw std::runtime_error(err);
     const bool isolated=getenv("OPENRR_ACO_ISOLATED")!=nullptr;
     const bool fast=!getenv("OPENRR_ACO_LEGACY");
     const char* flow_option=getenv("ONR_RR_FLOW");

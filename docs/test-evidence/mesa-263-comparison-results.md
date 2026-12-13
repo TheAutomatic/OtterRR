@@ -9,7 +9,7 @@
 | 项 | 值 |
 |---|---|
 | GPU / 驱动 | AMD Radeon RX 9070 XT（gfx1201），Adrenalin 26.10.1（LLPC 提交路径），无 TDR 事件（System/Display 日志 120 min 内为空） |
-| 工作树 | `C:\Users\Kenny\.codex\worktrees\mesa-263-comparison\OpenRR`，分支 `codex/mesa-263-comparison`，基线源码 `934efd9` |
+| 工作树 | `<USER_HOME>\.codex\worktrees\mesa-263-comparison\OpenRR`，分支 `codex/mesa-263-comparison`，基线源码 `934efd9` |
 | Mesa 26.3.0 tarball | SHA256 `91d729aa68bb89e4ec857841300bbe922bcb3e52b1f97566ca83930d3b28343a`（`archive.mesa3d.org/mesa-26.3.0.tar.xz`） |
 | 26.3.0 构建 | WSL `~/work/openrr-mesa-263-comparison/{mesa-26.3.0,build}`；meson release，`-Dvulkan-drivers=amd -Dtools=drm-shim`（与 26.2.4 相同参数，依赖复用 `~/src/mesa-deps`）；`radv_sha256=7fc443f30e8abe994f5c9fd1ae4f76cfe753fe04048764a9fc65218b27c539ee` |
 | 捕获补丁 | `capture.patch` 26.3.0 适配版 SHA256 `27628e5aa27137fc872094730b30f0b0017ab5163ca823a0832b4313c5c27584`（上游已实现 divergent push load，该补丁段跳过）；`global-address.patch` SHA256 `786e97c384fe2713bc63214d6afa71f19c56e6846672e0a0df543399ea53868a`（锚点内容与 26.2.4 相同，仅 hunk 行号漂移）。26.2.4 原版两补丁已存档于 `build/mesa-comparison/mesa-263/patches/`（哈希与 `baseline-toolchain/toolchain.json` 记录一致：`44b9ab78…`、`3c3672ff…`） |

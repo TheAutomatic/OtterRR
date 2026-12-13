@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-- 工作树为 `C:\Users\Kenny\.codex\worktrees\mesa-263-comparison\OpenRR`，分支 `codex/mesa-263-comparison`，基线源码提交 `934efd9`。原 ACO 工作树为 `C:\Users\Kenny\.codex\worktrees\mesa-aco-0101\OpenRR`。
+- 工作树为 `<USER_HOME>\.codex\worktrees\mesa-263-comparison\OpenRR`，分支 `codex/mesa-263-comparison`，基线源码提交 `934efd9`。原 ACO 工作树为 `<USER_HOME>\.codex\worktrees\mesa-aco-0101\OpenRR`。
 - `build/mesa-comparison/baseline-data` 已复制现有交付数据，包括 Mesa 26.2.4 的 ACO 记录和 manifest。Mesa 固定提交为 `96cb43121031992b85767f9c1be8f3f48e22b1d2`。`build/mesa-comparison/baseline-toolchain` 保留原捕获工具及配置，`build/aco-runtime-trace` 已复制 `openrr_bench.exe` 和 `openrr-trace.asi`。
-- 26.3.0 源码包位于 `C:\Users\Kenny\Downloads\OpenRR\build\mesa-version-review\mesa-26.3.0.tar.xz`，已解压至 WSL 的 `~/work/openrr-mesa-263-comparison/mesa-26.3.0`。保留 tarball，接手后记录 SHA256。[官方源码包](https://archive.mesa3d.org/mesa-26.3.0.tar.xz)
+- 26.3.0 源码包位于 `<USER_HOME>\Downloads\OpenRR\build\mesa-version-review\mesa-26.3.0.tar.xz`，已解压至 WSL 的 `~/work/openrr-mesa-263-comparison/mesa-26.3.0`。保留 tarball，接手后记录 SHA256。[官方源码包](https://archive.mesa3d.org/mesa-26.3.0.tar.xz)
 - 两处未提交改动为 `asi/build/mesa/prepare_capture.py` 及其生成的 `capture.patch`。该脚本已在 26.3.0 源码上运行，跳过由上游实现覆盖的分歧 push constant 补丁，其余补丁锚点通过。尚未应用 `prepare_global_address.py`，尚未构建、捕获或运行 GPU 测试。从干净解压目录可重做，直接在已打补丁的目录重跑捕获补丁脚本会触发防重复检查。
 
 ## 1. 锁定样本并编译

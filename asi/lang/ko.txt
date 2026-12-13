@@ -135,7 +135,7 @@ msgid "Ultra Performance"
 msgstr "초고성능"
 
 msgid "Full: baseline quality, highest fidelity. Quality: minor speedup (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Performance: higher speedup (+22 MB VRAM). Ultra Performance: maximum speed & lower VRAM on RDNA4."
-msgstr "전체: 기준 화질, 최고 충실도. 품질: 소폭 속도 향상(+0 MB VRAM). 균형(기본값): 화질과 속도의 권장 균형(+0 MB VRAM). 성능: 더 높은 속도 향상(+22 MB). 초고성능: RDNA4 최고 속도 및 VRAM 절감."
+msgstr "전체: 기준 화질, 최고 고화질 (Fidelity). 품질: 소폭 속도 향상(+0 MB VRAM). 균형(기본값): 화질과 속도의 권장 균형(+0 MB VRAM). 성능: 더 높은 속도 향상(+22 MB). 초고성능: RDNA4 최고 속도 및 VRAM 절감."
 
 msgid "Some performance presets unavailable: %s"
 msgstr "일부 성능 프리셋을 사용할 수 없음: %s"
@@ -247,3 +247,23 @@ msgstr "OtterRR\\lang\\fonts 또는 C:\\Windows\\Fonts에서 한글 글꼴 파�
 
 msgid "Could not write OptiScaler.ini. Check file permissions."
 msgstr "OptiScaler.ini에 쓸 수 없습니다. 파일 권한을 확인하세요."
+
+msgid "v2.0 (Exp)"
+msgstr "v2.0 (실험)"
+
+
+msgid "More Presets"
+msgstr "추가 프리셋"
+
+
+msgid "v2.0 (Exp) preset unavailable: %s"
+msgstr "v2.0 (실험) 프리셋을 사용할 수 없습니다: %s"
+
+msgid "Fidelity (Best Quality)"
+msgstr "고충실도 (최고 화질)"
+
+msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM on RDNA4. v2.0 (Exp): extreme-speed experimental model on RDNA4 (lower visual quality than Ultra Performance). Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
+msgstr "고충실도 (최고 화질): 미가지치기 참조 커널, 최고 화질·최저 속도. 전체: 고속 파이프라인 기준(+0 MB VRAM). 균형 (기본값): 권장 화질 및 속도 균형(+0 MB VRAM). 초고성능: RDNA4 고속·저 VRAM 프리셋. v2.0 (실험): RDNA4용 극한 속도 실험 모델(화질은 초고성능보다 낮음). 아래 '추가 프리셋'을 켜면 고충실도 (최고 화질), 품질, 성능 프리셋을 표시합니다."
+
+msgid "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
+msgstr "위 드롭다운에 추가 프리셋(고충실도 (최고 화질), 품질, 성능)을 표시합니다."

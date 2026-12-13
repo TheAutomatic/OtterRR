@@ -5,7 +5,7 @@
 > - 起点终版证据：[wave-e-overnight-summary.md](wave-e-overnight-summary.md)（分支 `wave-e-overnight @ 64d89c4`，代码终版 `3f1ede3`）
 > - 历史同源对照：[v017plus-speed-quality-eval.md](v017plus-speed-quality-eval.md)（`v0.1.7plus` Anchor #2 记录）
 >
-> **执行口径**：独占本机 `AMD Radeon RX 9070 XT`（`gfx1201` RDNA4，`mach=0x4e`，驱动 `26.11.2 (LLPC)`，Windows D3D12 Direct）GPU 队列；离线严格 `Mesa 26.3.0-drirc` ACO；全部评估在 Windows 本地隔离目录 `C:\work\wave-f-eval\c0-baseline\` 通过 `cmd.exe /c` 显式清零 `ONR_*` / `OPENRR_*` 环境变量后串行执行，真值指向 `C:\Users\Kenny\Downloads\OpenRR\build\RR_Contrast_RTX5090_310.9.1.0\`，统一使用 `nvngx_dlssd.dll 310.9.1.0` 权重。
+> **执行口径**：独占本机 `AMD Radeon RX 9070 XT`（`gfx1201` RDNA4，`mach=0x4e`，驱动 `26.11.2 (LLPC)`，Windows D3D12 Direct）GPU 队列；离线严格 `Mesa 26.3.0-drirc` ACO；全部评估在 Windows 本地隔离目录 `C:\work\wave-f-eval\c0-baseline\` 通过 `cmd.exe /c` 显式清零 `ONR_*` / `OPENRR_*` 环境变量后串行执行，真值指向 `<USER_HOME>\Downloads\OpenRR\build\RR_Contrast_RTX5090_310.9.1.0\`，统一使用 `nvngx_dlssd.dll 310.9.1.0` 权重。
 
 ---
 
@@ -20,7 +20,7 @@
 | **离线 ACO 索引 (`gfx1201`)** | Mesa `26.3.0-drirc` + `WP-E4a` sticky | `stage/openrr-amd/aco/gfx1201/openrr-d3d12-v1/manifest.json` | `e2ae280795298f04f60335584f29176f26954dd20d3b1f3487cf652200b63e82` | 与 Wave E Final 指纹 100% 一致 |
 | **离线 ACO 索引 (`gfx1200`)** | Mesa `26.3.0-drirc` + `WP-E4a` sticky | `stage/openrr-amd/aco/gfx1200/openrr-d3d12-v1/manifest.json` | `62190c891e7d3b5e5864b9eb14724d1b03b094201d879519e07e157002726692` | 与 Wave E Final 指纹 100% 一致 |
 | **模型权重** | NVIDIA DLSS-D `310.9.1.0` | `nvngx_dlssd.dll` | `4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80` | 与 RTX 5090 真值统一权重 |
-| **RTX 5090 参考真值包** | `RR_Contrast_RTX5090_310.9.1.0` | `C:\Users\Kenny\Downloads\OpenRR\build\RR_Contrast_RTX5090_310.9.1.0\` | 见归档 `SHA256SUMS.txt` | `v1` 18 帧 + `v2_motion` 29 帧 = 47 帧 |
+| **RTX 5090 参考真值包** | `RR_Contrast_RTX5090_310.9.1.0` | `<USER_HOME>\Downloads\OpenRR\build\RR_Contrast_RTX5090_310.9.1.0\` | 见归档 `SHA256SUMS.txt` | `v1` 18 帧 + `v2_motion` 29 帧 = 47 帧 |
 
 ---
 
@@ -259,7 +259,7 @@
   ```
 - **Windows 隔离目录执行模板**（`C:\work\wave-f-eval\c0-baseline\`，依次对 `<suite> ∈ {v1, v2_motion}` 与 `<config> ∈ {legacy, fast-aco, exp-aco}` 串行执行）：
   ```bat
-  cmd.exe /c "cd /d C:\work\wave-f-eval\c0-baseline && set ONR_RR_FLOW=& set ONR_RR_DEEP=& set ONR_RR_DEEP_SERIAL=& set ONR_RR_DEEP_PART=& set ONR_RR_NO_SAMPLER=& set ONR_ACO_DIR=& set OPENRR_ACO_PROBE=& openrr_contrast_eval.exe --asi C:\work\wave-f-eval\c0-baseline\stage\OptiScaler\plugins\openrr-amd.asi --data-dir C:\work\wave-f-eval\c0-baseline\stage\openrr-amd --dlssd C:\work\wave-f-eval\c0-baseline\nvngx_dlssd.dll --suite <suite> --config <config> --cases C:\work\wave-f-eval\c0-baseline\cases\<cases.json> --ref-dir C:\Users\Kenny\Downloads\OpenRR\build\RR_Contrast_RTX5090_310.9.1.0\<extracted_sub> --out C:\work\wave-f-eval\c0-baseline\out\<suite>_<tag>"
+  cmd.exe /c "cd /d C:\work\wave-f-eval\c0-baseline && set ONR_RR_FLOW=& set ONR_RR_DEEP=& set ONR_RR_DEEP_SERIAL=& set ONR_RR_DEEP_PART=& set ONR_RR_NO_SAMPLER=& set ONR_ACO_DIR=& set OPENRR_ACO_PROBE=& openrr_contrast_eval.exe --asi C:\work\wave-f-eval\c0-baseline\stage\OptiScaler\plugins\openrr-amd.asi --data-dir C:\work\wave-f-eval\c0-baseline\stage\openrr-amd --dlssd C:\work\wave-f-eval\c0-baseline\nvngx_dlssd.dll --suite <suite> --config <config> --cases C:\work\wave-f-eval\c0-baseline\cases\<cases.json> --ref-dir <USER_HOME>\Downloads\OpenRR\build\RR_Contrast_RTX5090_310.9.1.0\<extracted_sub> --out C:\work\wave-f-eval\c0-baseline\out\<suite>_<tag>"
   ```
 - **轻量 JSON/CSV 归档（未跟踪）**：`build/wave-f/evidence/c0-baseline/{v1,v2_motion}_{legacy,new,fast}/{summary.json,per_frame.csv,hash_gates.csv,probes_self.csv}`（总计 `244 KB`，零 `.rgba16f` 像素 dump）。
 

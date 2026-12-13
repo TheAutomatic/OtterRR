@@ -124,6 +124,7 @@ public:
 
     Buffer create(VkDeviceSize size) override;
     Buffer create_unzeroed(VkDeviceSize size) override;
+    bool creates_zeroed_buffers() const override { return true; }
     void destroy(Buffer& b) override;
     Buffer create_readback(VkDeviceSize size, void** map) override;
     void destroy_readback(Buffer& b) override;

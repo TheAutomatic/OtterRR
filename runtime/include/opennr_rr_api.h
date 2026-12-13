@@ -66,8 +66,8 @@ extern "C" {
 #define ONR_RR_ABI_VERSION_4 4
 #define ONR_RR_ABI_VERSION_5 5
 
-#define ONR_RR_RUNTIME_VERSION "1.0.3"
-#define ONR_RR_RUNTIME_VERSION_RC 1, 0, 3, 0
+#define ONR_RR_RUNTIME_VERSION "2.0.0-alpha"
+#define ONR_RR_RUNTIME_VERSION_RC 2, 0, 0, 0
 
 enum OnrRrResult {
     ONR_RR_OK = 0,
@@ -87,10 +87,11 @@ enum OnrRrMode {
 // Legacy mode ignores preset and always runs unmodified stock DLL weights with _f kernels.
 enum OnrRrPreset {
     ONR_RR_PRESET_FULL = 0,              // Full: stock DLL weights, Mode 5 off, non-HeadFA
-    ONR_RR_PRESET_QUALITY = 1,           // Quality: Q3c patch + Mode 5 L4+L5 (falls back to 0-step L4+L5 if patch absent)
-    ONR_RR_PRESET_BALANCED = 2,          // Balanced (Default): P3-1 patch + 4-Dec HeadFA + Mode 5 L4+L5 (fail-closed to Full)
-    ONR_RR_PRESET_PERFORMANCE = 3,       // Performance: Q4a_v2 patch + 4-Dec HeadFA + Mode 5 L345 (fail-closed to Full)
-    ONR_RR_PRESET_ULTRA_PERFORMANCE = 4, // Ultra Performance: RDNA4 L1 slim + Q4a_v2 + 4-Dec HeadFA + Mode 5 L345 (RDNA3 fallback: Q6b / 0-step Mode 5 L2)
+    ONR_RR_PRESET_QUALITY = 1,           // Quality: quality.onrwdiff + Mode 5 L4+L5 (falls back to 0-step L4+L5 if patch absent)
+    ONR_RR_PRESET_BALANCED = 2,          // Balanced (Default): balanced.onrwdiff + 4-Dec HeadFA + Mode 5 L4+L5 (fail-closed to Full)
+    ONR_RR_PRESET_PERFORMANCE = 3,       // Performance: performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (fail-closed to Full)
+    ONR_RR_PRESET_ULTRA_PERFORMANCE = 4, // Ultra Performance: RDNA4 ultra_perf.onrslim1 + performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (RDNA3 fallback: ultra_perf_compat.onrwdiff / 0-step Mode 5 L2)
+    ONR_RR_PRESET_V2_EXPERIMENTAL = 5,   // v2.0 (Experimental): RDNA4 bundled v2.onrv2c1 + v2.onrwdiff + Mode 5 L4+L5 (RDNA3 fallback: Balanced/Full)
 };
 
 enum OnrRrState {

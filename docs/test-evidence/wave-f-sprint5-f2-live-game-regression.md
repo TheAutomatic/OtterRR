@@ -53,5 +53,5 @@
   - Godot Vulkan (`godotgame_vk.exe`) confirmed **90/90 (`45/45 New=1` + `45/45 Fast=2`) SHA-256 bit-exact output identity** while live-executing `22` changed candidate `d78ba9c` ACO kernels (`0` LLPC, `0` scratch, `0` validation errors).
 - **Clean State Restoration & Read-Only Verification**:
   - `restore_and_verify.py` verified **16/16** original MC RTX, Portal RTX, and Godot config/plugin SHA-256 hashes `[OK]` matching pre-run `C:\Temp\s5_w6_g6\provenance.json`.
-  - `/home/kenny/work/rdna4-rt-layer` 100% untouched (read-only); staged copies & hashes preserved in `C:\Temp\s5_w6_g6\layer\`.
+  - `<USER_HOME>/work/rdna4-rt-layer` 100% untouched (read-only); staged copies & hashes preserved in `C:\Temp\s5_w6_g6\layer\`.
   - `0` lingering Windows PIDs (`0` `javaw`, `0` `hl2`, `0` `NvRemixBridge`, `0` `godotgame`, `0` `RadeonDeveloper*`).

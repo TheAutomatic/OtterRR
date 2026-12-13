@@ -134,7 +134,7 @@
    - `python3 -m unittest discover -s asi/tests -p "test_*.py" -v`：**`48/48` OK**（含 `test_package_release.py` 48B E4M3 布局测试与 `test_aco_build_policy.py` sticky fingerprint 测试）。
    - `OPENRR_ACO_PROBE=1` 下运行 `C:\work\wave-e-eval\final\test_asi_units.exe`：**`38 PASS / 1 SKIP`**, 末尾 `ALL ASI UNIT TESTS PASSED`（ACO probe + Stage10 全部通过）。
    - 无 `OPENRR_ACO_PROBE` 运行 `C:\work\wave-e-eval\final\test_asi_units.exe`：**`60 PASS / 1 SKIP`**, 末尾 `ALL ASI UNIT TESTS PASSED`（含 `Item NFMA Direct D3D12 guides` `0 non-finite`、`Item QV` `65536` 模式、`Item OCP` 256 字节全测、`Stage10 92/92`）。
-   - 注：上述 `1 SKIP` 均为 `test_stage10_r2_fixes: stage shaders missing`（源码 `asi/tests/test_asi_units.cpp:4136` 硬编码旧 worktree 路径 `C:/Users/Kenny/.codex/worktrees/v017-merge/OpenRR/build/v017-asi`，与 Phase 0 及上游原状完全一致）。
+   - 注：上述 `1 SKIP` 均为 `test_stage10_r2_fixes: stage shaders missing`（源码 `asi/tests/test_asi_units.cpp:4136` 硬编码旧 worktree 路径 `<USER_HOME>/.codex/worktrees/v017-merge/OpenRR/build/v017-asi`，与 Phase 0 及上游原状完全一致）。
 4. **Layer 4（0-ULP、`wave_e_ovfl_stress.exe` 极端溢出压测与 Anchor #1 / Anchor #2 状态）**：
    - **`run_matrix_0ulp.py` `16/16` 全通过（`100% 0-ULP, non_finite=0`）**：覆盖 `1080p/1440p/4K`（`m=1/2`、`g=0/1`、DRS）、`ssaa_1080p_m1`、`1080p_flow0`、`1080p_flow1`、`dlt_1080p_m1_g1`、`dlt_4k_m2_g1`（12 帧跨帧透明层+编辑显示）与 `anchor1_1080p`/`anchor1_4k`（`Legacy=0 opt_guides=0` vs 官方 `v0.1.7` Steady+DRS 全 **`100.000000%` / `0-ULP`**）。
    - **Anchor #1 `opt_guides=1`（`1280x720 -> 1920x1080, fast_mode=0, opt_guides=1, warmup=32, frames=64, drs=16`）**：
@@ -142,7 +142,7 @@
      - Final vs 官方 `v0.1.7`（LLPC）：Steady `exact=99.999940%`（`differing=5/8,294,400`, `max_ulp_diff=1`, `PSNR_01=131.15 dB`, `non_finite=0`）、DRS `exact=99.999506%`（`differing=41/8,294,400`, `max_ulp_diff=1`, `PSNR_01=122.48 dB`, `non_finite=0`）——源于 Legacy `_f_w` 路径 `log2`/`exp2` 指令在 ACO 与驱动 LLPC 间的已知 `1-ULP` 硬件舍入差异。
    - **`wave_e_ovfl_stress.exe` 极端 FP16 溢出专项压测（`7/7` 通过）**：`1080p m=1 g=1` (`pat=0/1/2`)、`1080p m=2 g=1` (`pat=0/1/2`)、`4K m=1 g=1` (`pat=0`) 全部 **`nf_base=0 nf_cand=0 diff=0 exact=100.000000% max_ulp=0 max_abs=0 rmse=0`**。
    - **Anchor #2（`openrr_contrast_eval.exe` 对照 RTX 5090 `47` 参考帧）：SKIPPED（本机缺少外部 `RR_Contrast` 源码头文件 `rr_ref_scenes.hpp`）**。
-     - 核查确认 `/home/kenny/work`、`/mnt/c/work`、`/mnt/c/Users/Kenny/Downloads/OpenRR/build` 与 git 历史均不含 `rr_ref_scenes.hpp` 或预编译 `openrr_contrast_eval.exe`（`build/RR_Contrast_RTX5090_310.9.1.0/` 仅含参考输出归档，不含夹具头文件）。
+     - 核查确认 `<USER_HOME>/work`、`/mnt/c/work`、`/mnt/c/Users/<USER>/Downloads/OpenRR/build` 与 git 历史均不含 `rr_ref_scenes.hpp` 或预编译 `openrr_contrast_eval.exe`（`build/RR_Contrast_RTX5090_310.9.1.0/` 仅含参考输出归档，不含夹具头文件）。
      - 鉴于 Wave E 全部合入项（`WP-E1a` + `WP-E4a`）在 `New=1`/`Fast=2`/`Legacy=0` 与 `opt_guides=0/1` 下相对 Phase 0 基线均已证明严格 **100% `0-ULP` 位级等价**（且已过 7 项 `65504.0` 溢出压测与 `16/16` 全矩阵），画质相对基线未发生任何有损改动。作为历史对照口径记录（非本次重跑数据）：同源基线体系 `v0.1.7plus` 在 [v017plus-speed-quality-eval.md](v017plus-speed-quality-eval.md) 中 47 帧参考真值均值为 `New=1 PSNR_01=49.198 dB` / `Reinhard=54.286 dB`、`Fast=2 48.438 / 53.490 dB`、`non_finite=0`。待后续补齐 `RR_Contrast/include/rr_ref_scenes.hpp` 后可用以下命令一键补跑 Anchor #2：
        ```bash
        RR_CONTRAST_INC=/path/to/RR_Contrast/include bash asi/build/build_runtime_trace.sh

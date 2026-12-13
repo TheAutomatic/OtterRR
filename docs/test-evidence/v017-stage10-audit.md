@@ -1,6 +1,6 @@
 # OpenRR Stage 10 — 终包复审修复与全链路实机审计（`codex/v017-merge`）
 
-- **工作树 / 分支**：`C:/Users/Kenny/.codex/worktrees/v017-merge/OpenRR`，分支 `codex/v017-merge`（Round 1 提交 `51dbc63` 基于 `b472f91`，Round 2 收口 4 项预发布审查项并整合通用 Windows + Linux Wine/Proton 系统 Mesa RADV 支持；对照工作树 `C:/Users/Kenny/.codex/worktrees/mesa-263-comparison/OpenRR` `2baa3d3` 保持只读未改动——其 `git status --short` 仅存在 Round 2 开始前 `2026/11/18 01:13–01:15` 遗留的本地 `README.md` / `README.en.md` 未提交修改；严格未执行 `git push`）。
+- **工作树 / 分支**：`<USER_HOME>/.codex/worktrees/v017-merge/OpenRR`，分支 `codex/v017-merge`（Round 1 提交 `51dbc63` 基于 `b472f91`，Round 2 收口 4 项预发布审查项并整合通用 Windows + Linux Wine/Proton 系统 Mesa RADV 支持；对照工作树 `<USER_HOME>/.codex/worktrees/mesa-263-comparison/OpenRR` `2baa3d3` 保持只读未改动——其 `git status --short` 仅存在 Round 2 开始前 `2026/11/18 01:13–01:15` 遗留的本地 `README.md` / `README.en.md` 未提交修改；严格未执行 `git push`）。
 - **验证硬件 / 驱动**：
   - 独立显卡：`AMD Radeon RX 9070 XT`（`1002:7550`，RDNA4 `gfx1201` / `mach=0x4e`）
   - 核显 / RDNA3 验证卡：`AMD Radeon 780M Graphics`（`1002:1900`，RDNA3 `mach=0x44`）

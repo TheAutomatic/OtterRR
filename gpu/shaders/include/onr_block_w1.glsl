@@ -14,7 +14,9 @@
 #else
 #define GELU_EMB(x) gelu2(x)
 #endif
-#if defined(LT_GELU) && (!defined(LT_GELU_PART) || LT_GELU_PART == 1)
+#if defined(LT_RELU)
+#define GELU_MLP(x) max((x), f16vec2(0.0hf))
+#elif defined(LT_GELU) && (!defined(LT_GELU_PART) || LT_GELU_PART == 1)
 #define GELU_MLP(x) gelu_lin2(x)
 #elif defined(LT_G4) && (LT_G4 & 2)
 #define GELU_MLP(x) gelu_pw2(x)
@@ -239,7 +241,7 @@ void main() {
             uint w_ = ((k_ & 1) == 0 ? ((d_ << 8) & 0x0000ff00u) | ((d_ << 16) & 0xff000000u) : ((d_ >> 8) & 0x0000ff00u) | (d_ & 0xff000000u)) \
                 | (((pl) >> uint(4 * (j) + k_) << 7) & 0x00800080u); \
             f16vec2 e_ = unpackFloat2x16(w_); fe4m3vec2 q_ = qe4_pair32(vec2(e_)); b[2 * k_] = q_.x, b[2 * k_ + 1] = q_.y; }
-#define GELUB(e, g) QB8 g; { for (int i = 0; i < e.length(); i += 2) { fe4m3vec2 q_ = qe4_pair32(vec2(gelu_f32(e[i]), gelu_f32(e[i + 1]))); g[i] = q_.x, g[i + 1] = q_.y; } }
+#define GELUB(e, g) QB8 g; { for (int i = 0; i < e.length(); i += 2) { fe4m3vec2 q_ = qe4_pair32(vec2(gelu_f32_emb(e[i]), gelu_f32_emb(e[i + 1]))); g[i] = q_.x, g[i + 1] = q_.y; } }
 #else
 #define UNREC(b, d0, d1, pl, j) [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
             uint d_ = k_ < 2 ? d0 : d1; \
@@ -427,7 +429,10 @@ void main() {
     // so no 2^k compensation exists to apply - the B tiles are the once-quantized x1.
 #define W1_FC1_W8 E4View(uint64_t(pc.fc1) + uint64_t(4u * HID * ENC_C)).v
 #define W1_FC2_W8 E4View(uint64_t(pc.fc2) + uint64_t(4u * HID * ENC_C)).v
-#if defined(LT_GELU) && (!defined(LT_GELU_PART) || LT_GELU_PART == 1)
+#if defined(LT_RELU)
+#define W1_GELU8(g8, h) { for (int i_ = 0; i_ < g8.length(); i_ += 2) { \
+        fe4m3vec2 q_ = qe4_pair32(max(vec2(h[i_], h[i_ + 1]), vec2(0.0))); g8[i_] = q_.x, g8[i_ + 1] = q_.y; } }
+#elif defined(LT_GELU) && (!defined(LT_GELU_PART) || LT_GELU_PART == 1)
 // the linear gate straight in f32 (the fp16 fast path's gelu_lin2 semantics), 2 VALU less
 // per element than gelu_f32's polynomial, feeding the paired quantizer directly
 #define W1_GELU8(g8, h) { for (int i_ = 0; i_ < g8.length(); i_ += 2) { \

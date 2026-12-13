@@ -73,7 +73,7 @@ pool_reap_one() {
         wait -n -p done_pid -- "${pool_pids[@]}" || rc=$?
         local next=() p
         for p in "${pool_pids[@]}"; do
-            [[ "$p" == "$done_pid" ]] || next+=("$p")
+            [[ "$p" == "${done_pid:-}" ]] || next+=("$p")
         done
         pool_pids=(${next[@]+"${next[@]}"})
     else
@@ -108,7 +108,8 @@ pool_wait() {
 minhook="asi/third_party/minhook"
 vk_inc="asi/third_party/vulkan/include"
 
-common_cxx=(-std=c++20 -mf16c -O2 -fno-strict-aliasing -DNDEBUG
+prefix_map=(-ffile-prefix-map="$PWD"=otterrr -fdebug-prefix-map="$PWD"=otterrr)
+common_cxx=(-std=c++20 -mf16c -O2 -fno-strict-aliasing -DNDEBUG "${prefix_map[@]}"
             -DOPENRR_BUILD_STAMP="\"$stamp\""
             -DONR_LT_DEEP="\"2,4,2,4\""
             -DONR_RR_BUILDING -DONR_RR_STATIC
@@ -129,16 +130,16 @@ pool_run "$cxx" "${common_cxx[@]}" -c asi/src/rr_opti_plugin.cpp -o "$out/rr_opt
 pool_run "$cxx" "${common_cxx[@]}" -c gpu/src/d3d12.cpp -o "$out/gpu_d3d12.o"
 pool_run "$cxx" "${common_cxx[@]}" -DOPENRR_TEST_HOOKS=1 -c gpu/src/d3d12.cpp -o "$out/gpu_d3d12_test.o"
 pool_run "$cxx" "${common_cxx[@]}" -c gpu/src/engine.cpp -o "$out/gpu_engine.o"
-pool_run "$cxx" -std=c++20 -O2 -DNDEBUG -Iruntime/include -c runtime/bench/openrr_bench.cpp -o "$out/openrr_bench.o"
+pool_run "$cxx" -std=c++20 -O2 -DNDEBUG "${prefix_map[@]}" -Iruntime/include -c runtime/bench/openrr_bench.cpp -o "$out/openrr_bench.o"
 pool_run "$cxx" "${common_cxx[@]}" -c asi/src/rr_pe_log.cpp -o "$out/rr_pe_log.o"
-pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/hook.c" -o "$out/mh_hook.o"
+pool_run "$cc" -O2 "${prefix_map[@]}" -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/hook.c" -o "$out/mh_hook.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vk_host.cpp -o "$out/rt_vk_host.o"
 pool_run "$cxx" "${common_cxx[@]}" -c asi/src/rr_pe_config.cpp -o "$out/rr_pe_config.o"
 pool_run "$cxx" "${common_cxx[@]}" -c asi/src/rr_pe_control.cpp -o "$out/rr_pe_control.o"
 pool_run "$cxx" "${common_cxx[@]}" -c gpu/src/weights.cpp -o "$out/gpu_weights.o"
-pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/trampoline.c" -o "$out/mh_trampoline.o"
-pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/buffer.c" -o "$out/mh_buffer.o"
-pool_run "$cc" -O2 -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/hde/hde64.c" -o "$out/mh_hde.o"
+pool_run "$cc" -O2 "${prefix_map[@]}" -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/trampoline.c" -o "$out/mh_trampoline.o"
+pool_run "$cc" -O2 "${prefix_map[@]}" -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/buffer.c" -o "$out/mh_buffer.o"
+pool_run "$cc" -O2 "${prefix_map[@]}" -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/hde/hde64.c" -o "$out/mh_hde.o"
 pool_run "$cxx" "${common_cxx[@]}" -c asi/src/rr_pe_crash.cpp -o "$out/rr_pe_crash.o"
 pool_run "$cxx" "${common_cxx[@]}" -c asi/src/rr_pe_vkdevice.cpp -o "$out/rr_pe_vkdevice.o"
 pool_run "$cxx" "${common_cxx[@]}" -c gpu/src/kernels.cpp -o "$out/gpu_kernels.o"
@@ -210,7 +211,7 @@ pool_run link_and_strip_asi
 pool_run link_test_units
 pool_run "$cxx" -std=c++20 -O2 "$out/openrr_bench.o" \
     -ld3d12 -ldxgi -lole32 -lshell32 -static -static-libgcc -static-libstdc++ -o "$out/openrr_bench.exe"
-pool_run "$cxx" -std=c++17 -Os -s -municode -DUNICODE -D_UNICODE -Wall -Wextra -fno-exceptions -fno-rtti \
+pool_run "$cxx" -std=c++17 -Os -s -municode -DUNICODE -D_UNICODE -Wall -Wextra -fno-exceptions -fno-rtti "${prefix_map[@]}" \
     -ffunction-sections -fdata-sections -Wl,--gc-sections -static -static-libgcc -static-libstdc++ \
     asi/tools/openrr_cap_check.cpp -lole32 -lshell32 -luuid -o "$stage/OtterRR/tools/otterrr-cap-check.exe"
 pool_run python3 asi/build/make_lang.py "$stage/OtterRR/lang/English.txt" asi/src/rr_opti_plugin.cpp
@@ -232,7 +233,7 @@ fi
 cp -- LICENSE "$stage/OtterRR/OtterRR_LICENSE.txt"
 cp -- NOTICE "$stage/OtterRR/OtterRR_NOTICE.txt"
 cp -- THIRD_PARTY.md "$stage/OtterRR/OtterRR_THIRD_PARTY.md"
-if compgen -G "asi/data/patches/*.onrwdiff" >/dev/null || compgen -G "asi/data/patches/*.onrslim1" >/dev/null; then
+if compgen -G "asi/data/patches/*.onrwdiff" >/dev/null || compgen -G "asi/data/patches/*.onrslim1" >/dev/null || compgen -G "asi/data/patches/*.onrv2c1" >/dev/null; then
     mkdir -p -- "$stage/OtterRR/patches"
     if compgen -G "asi/data/patches/*.onrwdiff" >/dev/null; then
         cp -- asi/data/patches/*.onrwdiff "$stage/OtterRR/patches/"
@@ -240,22 +241,26 @@ if compgen -G "asi/data/patches/*.onrwdiff" >/dev/null || compgen -G "asi/data/p
     if compgen -G "asi/data/patches/*.onrslim1" >/dev/null; then
         cp -- asi/data/patches/*.onrslim1 "$stage/OtterRR/patches/"
     fi
+    if compgen -G "asi/data/patches/*.onrv2c1" >/dev/null; then
+        cp -- asi/data/patches/*.onrv2c1 "$stage/OtterRR/patches/"
+    fi
 fi
 
 # Offline ACO packaging. Native Mesa stays outside the Windows package.
 if [[ "${OPENRR_BUILD_ACO:-1}" == "1" ]]; then
-    bash asi/build/mesa/build_capture_263.sh
+    [[ -x build/mesa-comparison/mesa-263-drirc-toolchain/aco_capture ]] || bash asi/build/mesa/build_capture_263.sh
     tools=build/mesa-comparison/mesa-263-drirc-toolchain
-    slim_aco_shaders=(enc_slim_1p_4w_lt dec_slim_1p_4w_nolf_lt)
+    slim_aco_shaders=(enc_slim_1p_4w_lt dec_slim_1p_4w_nolf_lt enc_slim_1p_4w_shqk_lt dec_slim_1p_4w_nolf_shqk_lt dec0_half_1p_4w_h96_lt dec0_half_1p_4w_h64_lt enc_l2_1p_1w_lt dec_l2_1p_1w_lt enc_l2_1p_2w_lt dec_l2_1p_2w_lt enc_l3_1p_1w_lt dec_l3_1p_1w_lt enc_stage_160_256_160_f_relu_lt enc_stage_160_256_0_f_relu_lt dec_up_160_256_160_f_relu_lt dec_dfn_160_256_f_relu_lt enc_stage_96_128_128_f_relu_lt enc0_stage_32_64_f_relu_lt enc0_stage_32_64_f_w_relu_lt enc0_stage_32_64_k32_f_relu_lt dec_up_32_64_64_f_hfa_relu_lt dec_head_32_64_f_hfa_relu_lt)
+    k32steady_aco_shaders=(d3d_enc0_attr_f_k32steady_lt enc0_attr_f_k32steady_lt)
     aco_common_args=(
         --toolchain "$tools/toolchain.json" --capture "$tools/aco_capture"
         --out "$stage/OtterRR/aco"
-        --precision "${OPENRR_ACO_PRECISION:-global}" --precision-split --precision-native-only pooled_history2_lt post_f_lt post_f_lx d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx enc0_attr_f_lt enc0_attr_f_lx enc0_attr_f_w_lt enc0_attr_f_w_lx post_dlt_f_lt post_dlt_f_lx dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl_lt dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl_lt dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl_lt enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl_lt dec_up_128_128_160_fl_lt dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_dfn_128_128_f_lt dec_dfn_128_128_fl_lt dec_dfn_160_256_fl_lt dec_dfn_160_256_f_lt enc_stage_160_256_0_fl_lt enc_stage_160_256_0_f_lt enc_stage_160_256_160_fl_lt enc_stage_160_256_160_f_lt dec_up_160_256_160_f_lt dec_up_160_256_160_fl_lt "${slim_aco_shaders[@]}" --matrix-loads "${OPENRR_ACO_MATRIX_LOADS:-vector8}" --shared-cmat "${OPENRR_ACO_SHARED_CMAT:-off}"
+        --precision "${OPENRR_ACO_PRECISION:-global}" --precision-split --precision-native-only pooled_history2_lt post_f_lt post_f_lx d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx enc0_attr_f_lt enc0_attr_f_lx enc0_attr_f_w_lt enc0_attr_f_w_lx "${k32steady_aco_shaders[@]}" post_dlt_f_lt post_dlt_f_lx dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl_lt dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl_lt dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl_lt enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl_lt dec_up_128_128_160_fl_lt dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_dfn_128_128_f_lt dec_dfn_128_128_fl_lt dec_dfn_160_256_fl_lt dec_dfn_160_256_f_lt enc_stage_160_256_0_fl_lt enc_stage_160_256_0_f_lt enc_stage_160_256_160_fl_lt enc_stage_160_256_160_f_lt dec_up_160_256_160_f_lt dec_up_160_256_160_fl_lt "${slim_aco_shaders[@]}" --matrix-loads "${OPENRR_ACO_MATRIX_LOADS:-vector8}" --shared-cmat "${OPENRR_ACO_SHARED_CMAT:-off}"
         "$stage/OtterRR/shaders"
         --jobs "$jobs"
         --cmat-address-shaders dec_dfn_128_128_f dec_dfn_128_128_f_lt dec_dfn_128_128_fl dec_dfn_128_128_fl_lt dec_dfn_160_256_f dec_dfn_160_256_f_lt dec_dfn_160_256_fl dec_dfn_160_256_fl_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt dec_dfn_96_128_f dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl dec_dfn_96_128_fl_lt dec_head_32_64_f dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt dec_up_128_128_160_f dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_up_128_128_160_fl dec_up_128_128_160_fl_lt dec_up_160_256_160_f dec_up_160_256_160_f_lt dec_up_160_256_160_fl dec_up_160_256_160_fl_lt dec_up_32_64_64_f dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_up_96_128_128_f dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl dec_up_96_128_128_fl_lt enc0_stage_32_64_f enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx enc_stage_128_128_160_f enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl enc_stage_128_128_160_fl_lt enc_stage_160_256_0_f enc_stage_160_256_0_f_lt enc_stage_160_256_0_fl enc_stage_160_256_0_fl_lt enc_stage_160_256_160_f enc_stage_160_256_160_f_lt enc_stage_160_256_160_fl enc_stage_160_256_160_fl_lt enc_stage_64_64_96_f enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx enc_stage_96_128_128_f enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl enc_stage_96_128_128_fl_lt "${slim_aco_shaders[@]}"
-        --sticky-fp16-ovfl-shaders d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx enc0_attr_f_lt enc0_attr_f_lx enc0_attr_f_w_lt enc0_attr_f_w_lx dec_dfn_128_128_f_lt dec_dfn_128_128_fl_lt dec_dfn_160_256_f_lt dec_dfn_160_256_fl_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl_lt dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_up_128_128_160_fl_lt dec_up_160_256_160_f_lt dec_up_160_256_160_fl_lt dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl_lt enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl_lt enc_stage_160_256_0_f_lt enc_stage_160_256_0_fl_lt enc_stage_160_256_160_f_lt enc_stage_160_256_160_fl_lt enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl_lt "${slim_aco_shaders[@]}"
-        --wave64-shaders post_f post_f_lt post_f_lx post_dlt_f post_dlt_f_lt post_dlt_f_lx d3d_enc0_attr_f d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx d3d_downsample d3d_downsample_lt d3d_downsample_tl d3d_downsample_tl_lt d3d_ae pooled_history2_lt downsample downsample_lt
+        --sticky-fp16-ovfl-shaders d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx enc0_attr_f_lt enc0_attr_f_lx enc0_attr_f_w_lt enc0_attr_f_w_lx "${k32steady_aco_shaders[@]}" dec_dfn_128_128_f_lt dec_dfn_128_128_fl_lt dec_dfn_160_256_f_lt dec_dfn_160_256_fl_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl_lt dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_up_128_128_160_fl_lt dec_up_160_256_160_f_lt dec_up_160_256_160_fl_lt dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl_lt enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl_lt enc_stage_160_256_0_f_lt enc_stage_160_256_0_fl_lt enc_stage_160_256_160_f_lt enc_stage_160_256_160_fl_lt enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl_lt "${slim_aco_shaders[@]}"
+        --wave64-shaders post_f_lt post_f_lx post_dlt_f_lt post_dlt_f_lx d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx d3d_enc0_attr_f_k32steady_lt d3d_downsample_lt d3d_downsample_tl_lt d3d_ae pooled_history2_lt downsample_lt
     )
     for aco_target in gfx1201 gfx1200; do
         DRIRC_CONFIGDIR="$PWD/build/mesa-comparison/mesa-263-drirc/drirc" \

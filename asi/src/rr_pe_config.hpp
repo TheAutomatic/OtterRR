@@ -13,7 +13,8 @@ struct Config {
     std::string backend = "auto";                  // auto, d3d12, vulkan
     std::string coexist_split = "auto";            // auto, off
     int mode = 1;                                  // 0 fidelity (alias: legacy), 1 standard (old fast/2 migrates to standard + performance)
-    int preset = 2;                                // OnrRrPreset: 0 full, 1 quality, 2 balanced (default), 3 performance, 4 ultra_performance
+    int preset = 2;                                // OnrRrPreset: 0 full, 1 quality, 2 balanced (default), 3 performance, 4 ultra_performance, 5 v2_experimental
+    bool more_presets = false;                     // Show additional presets (Fidelity, Quality, Performance) in UI dropdown
     std::string vk_input_layout = "shader_read";   // shader_read, general
     std::optional<bool> hardware_depth = std::nullopt; // nullopt = auto, true = HW, false = linear
 

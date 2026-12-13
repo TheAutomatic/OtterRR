@@ -202,7 +202,11 @@ static int test_key_parsing() {
             openrr::pe::performance_preset_level("quality") != 1 ||
             openrr::pe::performance_preset_level("balanced") != 2 ||
             openrr::pe::performance_preset_level("performance") != 3 ||
-            openrr::pe::performance_preset_level("ultra_performance") != 4) {
+            openrr::pe::performance_preset_level("ultra_performance") != 4 ||
+            openrr::pe::performance_preset_level("v2_experimental") != 5 ||
+            openrr::pe::performance_preset_level("v2") != 5 ||
+            std::string(openrr::pe::performance_preset_key(5)) != "v2_experimental" ||
+            ultra_cfg.more_presets) {
             std::fprintf(stderr, "FAIL: OpenRR mode/preset migration or parsing failed\n");
             return 1;
         }
@@ -1502,7 +1506,7 @@ static int test_d3d12_gpu_and_engine() {
         }
 
         const char* dlssd = std::getenv("OPENRR_DLSSD");
-        if (!dlssd || !*dlssd) dlssd = "C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll";
+        if (!dlssd || !*dlssd) dlssd = "";
         if (std::filesystem::exists(dlssd)) {
             onr::Weights w;
             if (!onr::build_weights(std::filesystem::path(dlssd).wstring(), w, err)) {
@@ -2957,6 +2961,300 @@ static int test_d3d12_gpu_and_engine() {
                 }
                 std::printf("[PASS] WP-B4 in-range DRS (f.reset=false): blk[3]=%.4f vs reset %.4f, keep_vs_steady=%.4f < reset_vs_steady=%.4f (max=%.4f, nf=0, Mode5+double-resize OK)\n",
                             blk_keep[3], blk_reset[3], diff_keep_steady, diff_reset_steady, max_abs_diff);
+            }
+
+            // ---- OtterRR v2 P0 Live GPU Verification (ONRV2C1 H96/H64 + Async Lite + Mode5 DL=4/3/2 + Late Opt Guide + DRS + DfnEdit/Supersample) ----
+            if (std::filesystem::exists(onr::u8_to_path(spv_dir) / L"enc_l2_1p_2w_lt.spv")) {
+                static auto make_v2_blob = [](uint16_t dec0_hid, const uint8_t base_sha[32]) -> std::vector<uint8_t> {
+                    uint64_t payload_bytes = 0;
+                    const auto specs = onr::onrv2c1_canonical_layout(dec0_hid, &payload_bytes);
+                    const uint32_t dir_offset = uint32_t(sizeof(onr::OnrV2C1Header));
+                    const uint64_t dir_bytes = uint64_t(specs.size()) * sizeof(onr::OnrSlimDirEntry);
+                    const uint64_t payload_offset = (uint64_t(dir_offset) + dir_bytes + 255ull) & ~255ull;
+                    std::vector<uint8_t> buf(size_t(payload_offset + payload_bytes), 0);
+                    onr::OnrV2C1Header hdr{};
+                    std::memcpy(hdr.magic, "ONRV2C1\0", 8);
+                    hdr.format_ver = 1u;
+                    hdr.flags = onr::kV2RequiredFlags | onr::kV2FlagL2InplaceOk;
+                    hdr.l1_hid = 96u;
+                    hdr.l2_hid = 144u;
+                    hdr.l3_hid = 192u;
+                    hdr.dec0_hid = dec0_hid;
+                    hdr.tensor_count = uint16_t(specs.size());
+                    hdr.s_dfn_enc1_f16 = 0x409Eu;
+                    hdr.s_dfn_dec1_f16 = 0x4026u;
+                    hdr.s_skip_dec1_f16 = 0xB77Eu;
+                    hdr.s_dfn_enc2_f16 = 0x3C00u;
+                    hdr.s_dfn_dec2_f16 = 0x3C00u;
+                    hdr.s_skip_dec2_f16 = 0xB800u;
+                    hdr.s_dfn_enc3_f16 = 0x3C00u;
+                    hdr.s_dfn_dec3_f16 = 0x3C00u;
+                    hdr.s_skip_dec3_f16 = 0xB800u;
+                    hdr.s_dfn_dec0_f16 = 0x3C00u;
+                    hdr.s_skip_dec0_f16 = 0xB800u;
+                    hdr.head_k_scale = 8.0f;
+                    hdr.head_k_tanh = 1.0f;
+                    hdr.dir_offset = dir_offset;
+                    hdr.payload_offset = payload_offset;
+                    hdr.payload_bytes = payload_bytes;
+                    const char* tag = (dec0_hid == 64u) ? "v2_c1plus_unit_h64" : "v2_c1plus_unit_h96";
+                    std::memcpy(hdr.profile_tag, tag, std::strlen(tag));
+                    if (base_sha) std::memcpy(hdr.base_payload_sha256, base_sha, 32);
+                    uint8_t* payload = buf.data() + payload_offset;
+                    for (size_t i = 0; i < specs.size(); ++i) {
+                        const auto& sp = specs[i];
+                        onr::OnrSlimDirEntry de{};
+                        std::memcpy(de.name, sp.name, std::strlen(sp.name));
+                        de.dtype = sp.dtype;
+                        de.rank = sp.rank;
+                        de.dims[0] = sp.dims[0];
+                        de.dims[1] = sp.dims[1];
+                        de.dims[2] = sp.dims[2];
+                        de.offset_rel = sp.offset_rel;
+                        de.byte_size = sp.byte_size;
+                        std::memcpy(buf.data() + dir_offset + i * sizeof(de), &de, sizeof(de));
+                        uint8_t* dst = payload + sp.offset_rel;
+                        if (sp.zero_col_end > sp.zero_col_begin) {
+                            for (uint32_t r = 0; r < sp.dims[0]; ++r) {
+                                for (uint32_t c = 0; c < sp.row_bytes; ++c) {
+                                    if (c >= sp.zero_col_begin && c < sp.zero_col_end) continue;
+                                    dst[size_t(r) * sp.row_bytes + c] = uint8_t(0x28u);
+                                }
+                            }
+                        } else if (sp.zero_row_end > sp.zero_row_begin) {
+                            const uint32_t total_rows = sp.dims[0];
+                            for (uint32_t r = 0; r < total_rows; ++r) {
+                                if (r >= sp.zero_row_begin && r < sp.zero_row_end) continue;
+                                uint8_t* row = dst + size_t(r) * sp.row_bytes;
+                                if (sp.dtype == onr::kSlimDtypeE4M3FN) {
+                                    std::memset(row, 0x28, sp.row_bytes);
+                                } else {
+                                    row[0] = 0x00u; row[1] = 0x34u;
+                                }
+                            }
+                        } else {
+                            const uint64_t active_bytes = sp.active_rows ? (uint64_t(sp.active_rows) * sp.row_bytes) : sp.byte_size;
+                            if (sp.dtype == onr::kSlimDtypeE4M3FN) {
+                                std::memset(dst, 0x28, size_t(active_bytes));
+                            } else {
+                                for (uint64_t b = 0; b < active_bytes; b += 2) {
+                                    dst[b] = 0x00u;
+                                    dst[b + 1] = 0x34u;
+                                }
+                            }
+                        }
+                    }
+                    BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+                               buf.data() + dir_offset, ULONG(buf.size() - dir_offset),
+                               hdr.payload_sha256, 32);
+                    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+                    return buf;
+                };
+
+                char tmp_v2[MAX_PATH] = {};
+                GetTempPathA(MAX_PATH, tmp_v2);
+                const std::filesystem::path v2_dir = std::filesystem::path(tmp_v2) / ("openrr_v2_gpu_test_" + std::to_string(GetCurrentProcessId()));
+                std::error_code ec_v2;
+                std::filesystem::create_directories(v2_dir, ec_v2);
+                const std::filesystem::path p_h96 = v2_dir / "unit_h96.onrv2c1";
+                const std::filesystem::path p_h64 = v2_dir / "unit_h64.onrv2c1";
+                const std::filesystem::path p_bad = v2_dir / "unit_bad.onrv2c1";
+                const uint8_t* bsha = w.has_base_payload_sha256 ? w.base_payload_sha256 : nullptr;
+                auto b_h96 = make_v2_blob(96u, bsha);
+                auto b_h64 = make_v2_blob(64u, bsha);
+                auto b_bad = b_h96;
+                b_bad[7000] ^= 0x01u;
+                auto write_bin = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+                    std::ofstream f(p, std::ios::binary);
+                    f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+                };
+                write_bin(p_h96, b_h96);
+                write_bin(p_h64, b_h64);
+                write_bin(p_bad, b_bad);
+
+                // Negative fail-closed init check
+                {
+                    onr::Engine eng_bad;
+                    eng_bad.set_v2_weights_path(p_bad.wstring());
+                    if (eng_bad.init(d3d, k_fast, w) || eng_bad.last_init_error().empty()) {
+                        std::fprintf(stderr, "FAIL: Engine::init accepted tampered ONRV2C1\n");
+                        std::filesystem::remove_all(v2_dir, ec_v2);
+                        k_lite.unload(d3d); k_fast.unload(d3d); dev->Release();
+                        return 1;
+                    }
+                    eng_bad.destroy();
+                }
+
+                // Load v2 lite kernels into dedicated Kernels instance
+                onr::Kernels k_v2;
+                std::vector<std::string> v2_stems = onr::Engine::kernel_names(w, true);
+                const char* extra_v2[] = {
+                    "enc0_stage_32_64_k32_f", "enc0_attr_f_k32steady",
+                    "enc_slim_1p_4w_shqk", "dec_slim_1p_4w_nolf_shqk",
+                    "enc_l2_1p_2w", "dec_l2_1p_2w",
+                    "enc_l3_1p_1w", "dec_l3_1p_1w",
+                    "enc_stage_160_256_160_f_relu", "enc_stage_160_256_0_f_relu",
+                    "dec_up_160_256_160_f_relu", "dec_dfn_160_256_f_relu",
+                    "dec0_half_1p_4w_h96", "dec0_half_1p_4w_h64"
+                };
+                for (const char* s : extra_v2) v2_stems.push_back(s);
+                k_v2.load_lite(d3d, spv_dir, v2_stems, "_lt");
+
+                const onr::I2 vr_a{128, 64}, vr_b{127, 63}, vr_sup{200, 100}, v_out{128, 64};
+                const size_t v_max_px = size_t(vr_sup.x) * vr_sup.y;
+                const size_t v_opx = size_t(v_out.x) * v_out.y;
+                onr::Buffer v_col = d3d.create(v_max_px * 8);
+                onr::Buffer v_alb = d3d.create(v_max_px * 4);
+                onr::Buffer v_spc = d3d.create(v_max_px * 4);
+                onr::Buffer v_nrm = d3d.create(v_max_px * 8);
+                onr::Buffer v_rgh = d3d.create(v_max_px * 2);
+                onr::Buffer v_dep = d3d.create(v_max_px * 4);
+                onr::Buffer v_mv  = d3d.create(v_max_px * 4);
+                onr::Buffer v_hit = d3d.create(v_max_px * 2);
+                onr::Buffer v_sss = d3d.create(v_max_px * 4);
+                onr::Buffer v_dfn = d3d.create(v_max_px * 8);
+                onr::Buffer v_outb = d3d.create(v_opx * 8);
+                d3d.fill(v_col, 0x38003800u);
+                d3d.fill(v_alb, 0x808080FFu);
+                d3d.fill(v_spc, 0x404040FFu);
+                d3d.fill(v_nrm, 0x3C000000u);
+                d3d.fill(v_rgh, 0x38003800u);
+                d3d.fill(v_dep, 0x3F800000u);
+                d3d.fill(v_mv,  0x00000000u);
+                d3d.fill(v_hit, 0x3C003C00u);
+                d3d.fill(v_sss, 0x3F000000u);
+                d3d.fill(v_dfn, 0x38003800u);
+                onr::Guides vg{v_col.addr, v_alb.addr, v_spc.addr, v_nrm.addr, v_rgh.addr, v_dep.addr, v_mv.addr, v_hit.addr};
+                auto check_v2_out = [&](const char* stage) -> bool {
+                    std::vector<uint16_t> px(v_opx * 4);
+                    d3d.download(v_outb, px.data(), px.size() * 2);
+                    size_t nf = 0;
+                    for (uint16_t h : px) if ((h & 0x7C00u) == 0x7C00u) ++nf;
+                    if (nf != 0) {
+                        std::fprintf(stderr, "FAIL: v2 live GPU %s emitted %zu non-finite halfs\n", stage, nf);
+                        return false;
+                    }
+                    return true;
+                };
+
+                bool v2_gpu_ok = true;
+                {
+                    onr::Engine eng;
+                    eng.set_v2_weights_path(p_h96.wstring());
+                    if (!eng.init(d3d, k_fast, w, vk.info().fp8_coopmat)) {
+                        std::fprintf(stderr, "FAIL: v2 H96 Engine::init failed: %s\n", eng.last_init_error().c_str());
+                        v2_gpu_ok = false;
+                    }
+                    eng.set_fast(true);
+                    eng.set_fp8_ok(vk.info().fp8_coopmat);
+                    // 1. Async Lite startup: frame 0 BEFORE set_lite (must allocate dec0_l_[2] and succeed!)
+                    if (v2_gpu_ok) {
+                        eng.resize(vr_a, v_out, vr_sup);
+                        onr::EngineFrame ef{};
+                        ef.render = vr_a; ef.output = v_out; ef.reset = true;
+                        d3d.begin_own(); eng.record(ef, vg, v_outb.addr); d3d.submit_own();
+                        v2_gpu_ok = check_v2_out("async_lite_startup_f0");
+                    }
+                    // 2. Enable Lite + Mode 5 transitions: DL=4, DL=3, DL=2 for 10 frames each (past 4-frame guard)
+                    if (v2_gpu_ok) {
+                        eng.set_lite(&k_v2);
+                        eng.set_lite_on(true);
+                        if (eng.sized_for_mode()) {
+                            std::fprintf(stderr, "FAIL: v2 sized_for_mode() stayed true after enabling Lite\n");
+                            v2_gpu_ok = false;
+                        }
+                        eng.resize(vr_a, v_out, vr_sup);
+                        for (int dl : {4, 3, 2}) {
+                            eng.set_deep(5, dl, 2, 4);
+                            eng.set_deep_on(true);
+                            eng.resize(vr_a, v_out, vr_sup);
+                            for (int fi = 0; fi < 10 && v2_gpu_ok; ++fi) {
+                                onr::EngineFrame ef{};
+                                ef.render = vr_a; ef.output = v_out; ef.reset = (fi == 0);
+                                d3d.begin_own(); eng.record(ef, vg, v_outb.addr); d3d.submit_own();
+                            }
+                            if (v2_gpu_ok) v2_gpu_ok = check_v2_out(dl == 4 ? "mode5_DL4" : dl == 3 ? "mode5_DL3" : "mode5_DL2");
+                        }
+                    }
+                    // 3. Late optional guide (sss) after steady frames + in-cap DRS shrink (128x64 -> 127x63)
+                    if (v2_gpu_ok) {
+                        onr::EngineFrame ef{};
+                        ef.render = vr_a; ef.output = v_out; ef.sss = v_sss.addr;
+                        d3d.begin_own(); eng.record(ef, vg, v_outb.addr); d3d.submit_own();
+                        v2_gpu_ok = check_v2_out("late_opt_guide_sss");
+                        if (v2_gpu_ok) {
+                            eng.resize(vr_b, v_out, vr_sup);
+                            ef.render = vr_b; ef.reset = false;
+                            d3d.begin_own(); eng.record(ef, vg, v_outb.addr); d3d.submit_own();
+                            v2_gpu_ok = check_v2_out("late_opt_guide_drs_shrink");
+                        }
+                    }
+                    // 4. DfnEdit::loop + DfnEdit::display + display_history + supersample (render*3 > internal*2)
+                    if (v2_gpu_ok) {
+                        eng.resize(vr_a, v_out, vr_sup);
+                        onr::EngineFrame ef{};
+                        ef.render = vr_a; ef.output = v_out;
+                        onr::DfnImport imp{v_dfn.addr, uint32_t(vr_a.x) * 8u, 1u};
+                        d3d.begin_own();
+                        eng.record_net(ef, vg, v_dfn.addr, uint32_t(vr_a.x) * 8u, onr::DfnEdit::loop, true);
+                        eng.record_post(ef, v_outb.addr, onr::DfnEdit::loop, imp);
+                        d3d.submit_own();
+                        v2_gpu_ok = check_v2_out("dfn_edit_loop");
+                        if (v2_gpu_ok) {
+                            d3d.begin_own();
+                            eng.record_net(ef, vg, v_dfn.addr, uint32_t(vr_a.x) * 8u, onr::DfnEdit::display, true);
+                            eng.record_post(ef, v_outb.addr, onr::DfnEdit::display, imp);
+                            d3d.submit_own();
+                            v2_gpu_ok = check_v2_out("dfn_edit_display");
+                        }
+                        if (v2_gpu_ok) {
+                            // display_history() is now true even with DfnEdit::none
+                            d3d.begin_own(); eng.record(ef, vg, v_outb.addr); d3d.submit_own();
+                            v2_gpu_ok = check_v2_out("display_history_active");
+                            eng.drop_display_history();
+                        }
+                        if (v2_gpu_ok) {
+                            // vr_sup = 200x100 vs v_out = 128x64 (internal = 192x96): 200*3=600 > 192*2=384!
+                            eng.resize(vr_sup, v_out, vr_sup);
+                            ef.render = vr_sup;
+                            d3d.begin_own(); eng.record(ef, vg, v_outb.addr); d3d.submit_own();
+                            v2_gpu_ok = check_v2_out("supersample_fallback");
+                        }
+                    }
+                    eng.destroy();
+                }
+                // 5. H64 ONRV2C1 live GPU smoke
+                if (v2_gpu_ok) {
+                    onr::Engine eng64;
+                    eng64.set_v2_weights_path(p_h64.wstring());
+                    if (!eng64.init(d3d, k_fast, w, vk.info().fp8_coopmat)) {
+                        std::fprintf(stderr, "FAIL: v2 H64 Engine::init failed: %s\n", eng64.last_init_error().c_str());
+                        v2_gpu_ok = false;
+                    } else {
+                        eng64.set_fast(true);
+                        eng64.set_fp8_ok(vk.info().fp8_coopmat);
+                        eng64.set_lite(&k_v2);
+                        eng64.set_lite_on(true);
+                        eng64.set_deep(5, 3, 2, 4);
+                        eng64.set_deep_on(true);
+                        eng64.resize(vr_a, v_out, vr_a);
+                        for (int fi = 0; fi < 8; ++fi) {
+                            onr::EngineFrame ef{};
+                            ef.render = vr_a; ef.output = v_out; ef.reset = (fi == 0);
+                            d3d.begin_own(); eng64.record(ef, vg, v_outb.addr); d3d.submit_own();
+                        }
+                        v2_gpu_ok = check_v2_out("h64_mode5_DL3");
+                        eng64.destroy();
+                    }
+                }
+                for (onr::Buffer* b : {&v_col, &v_alb, &v_spc, &v_nrm, &v_rgh, &v_dep, &v_mv, &v_hit, &v_sss, &v_dfn, &v_outb}) d3d.destroy(*b);
+                k_v2.unload(d3d);
+                std::filesystem::remove_all(v2_dir, ec_v2);
+                if (!v2_gpu_ok) {
+                    k_lite.unload(d3d); k_fast.unload(d3d); dev->Release();
+                    return 1;
+                }
+                std::printf("[PASS] OtterRR v2 live GPU P0 transition suite (ONRV2C1 H96/H64 + fail-closed + async Lite + Mode5 DL=4/3/2 + late opt-guide DRS + DfnEdit/display_history/supersample, 0 NaN/throw)\n");
             }
 
             // ---- Async capture writer thread lifecycle, .onrcap integrity, non-replacing rename, resize/destroy drain & OnrRrIsCaptureBusy ----
@@ -5202,7 +5500,7 @@ static int test_v017_stage10() {
             std::fprintf(stderr, "FAIL: OnrRrSetFp8/GetFp8 null check failed\n");
             return 1;
         }
-        const std::filesystem::path dlssd = L"C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll";
+        const char* dlssd_env = std::getenv("ONR_RR_DLSSD"); const std::filesystem::path dlssd = (dlssd_env && *dlssd_env) ? onr::u8_to_path(dlssd_env) : std::filesystem::path{};
         wchar_t self_exe[MAX_PATH]{};
         std::filesystem::path bdir = "build/asi";
         if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
@@ -5483,7 +5781,7 @@ static int test_v017_stage10() {
 extern "C" size_t onr_test_gpu_sample_count(void* context);
 
 static int test_stage10_final_audit() {
-    const std::filesystem::path dlssd = L"C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll";
+    const char* dlssd_env = std::getenv("ONR_RR_DLSSD"); const std::filesystem::path dlssd = (dlssd_env && *dlssd_env) ? onr::u8_to_path(dlssd_env) : std::filesystem::path{};
     wchar_t self_exe[MAX_PATH]{};
     std::filesystem::path bdir = "build/asi";
     if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
@@ -6145,7 +6443,7 @@ static int test_stage10_r2_fixes() {
     const char* dlssd_env = std::getenv("OPENRR_DLSSD");
     const fs::path dlssd = (dlssd_env && *dlssd_env)
         ? fs::path(dlssd_env)
-        : fs::path("C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll");
+        : fs::path{};
     if (!fs::exists(shader_dir)) {
         std::printf("[SKIP] test_stage10_r2_fixes: stage shaders missing\n");
         return 0;
@@ -8548,7 +8846,7 @@ static int test_luid_fallback_and_sampler_status() {
     {
         static_assert(ONR_RR_DIRECT_STATUS_SIZE_V1 < sizeof(OnrRrDirectStatus),
                       "OnrRrDirectStatus v2 tail must extend beyond v1 size");
-        const std::filesystem::path dlssd = L"C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll";
+        const char* dlssd_env = std::getenv("ONR_RR_DLSSD"); const std::filesystem::path dlssd = (dlssd_env && *dlssd_env) ? onr::u8_to_path(dlssd_env) : std::filesystem::path{};
         wchar_t self_exe[MAX_PATH]{};
         std::filesystem::path bdir = "build/asi";
         if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
@@ -9472,7 +9770,7 @@ static int test_onrslim1_loader() {
                     real_w.payload.size(), real_w.file_sha256_hex.c_str());
     }
 
-    // Verify bundled v1.0.0 patches (ultra_perf_l1.onrslim1 & p3_1.onrwdiff) when present beside test stage/repo.
+    // Verify bundled patches (ultra_perf.onrslim1 & balanced.onrwdiff) when present beside test stage/repo.
     {
         namespace fs = std::filesystem;
         std::vector<fs::path> patch_dirs;
@@ -9486,7 +9784,7 @@ static int test_onrslim1_loader() {
         fs::path found_dir;
         std::error_code ec;
         for (const auto& d : patch_dirs) {
-            if (fs::is_regular_file(d / L"ultra_perf_l1.onrslim1", ec)) {
+            if (fs::is_regular_file(d / L"ultra_perf.onrslim1", ec)) {
                 found_dir = d;
                 break;
             }
@@ -9494,27 +9792,30 @@ static int test_onrslim1_loader() {
         if (!found_dir.empty()) {
             onr::OnrSlimWeights bw{};
             std::string berr;
-            const auto slim_file = found_dir / L"ultra_perf_l1.onrslim1";
+            const auto slim_file = found_dir / L"ultra_perf.onrslim1";
             if (!onr::load_onrslim1(slim_file.wstring(), bw, berr, kStockBaseSha)) {
-                std::fprintf(stderr, "FAIL: bundled ultra_perf_l1.onrslim1 failed validation: %s\n", berr.c_str());
+                std::fprintf(stderr, "FAIL: bundled ultra_perf.onrslim1 failed validation: %s\n", berr.c_str());
                 return 1;
             }
             if (!bw.base_sha_checked || bw.header.c_dim != 64 || bw.header.num_heads != 2 || bw.header.mlp_hid != 96 ||
                 bw.lf_on || (bw.header.flags & onr::kSlimFlagOnePass) == 0u ||
                 bw.header.shift_dec_even != 0 || bw.header.shift_dec_odd != 0 ||
-                bw.file_sha256_hex != "1a003411cea9b4e585d544a0327312a4ef293956660dd6a10da20735c5611fdd") {
-                std::fprintf(stderr, "FAIL: bundled ultra_perf_l1.onrslim1 metadata/SHA-256 mismatch (sha=%s)\n",
-                             bw.file_sha256_hex.c_str());
+                bw.profile_tag != "otterrr_ultra_perf" ||
+                bw.file_sha256_hex != "8b6d3c3cc19a2ee0c0deb899dc85927b9fc8b1641efb91fd7176b022048b0035") {
+                std::fprintf(stderr, "FAIL: bundled ultra_perf.onrslim1 metadata/SHA-256 mismatch (tag=%s sha=%s)\n",
+                             bw.profile_tag.c_str(), bw.file_sha256_hex.c_str());
                 return 1;
             }
-            const auto p31_probe = onr::probe_onrwdiff_header((found_dir / L"p3_1.onrwdiff").wstring());
-            if (!p31_probe.valid ||
-                p31_probe.base_payload_sha256 != "f0791e4269f2165075f9129aab09d07303b6a3238db6333ab04b70f92e58f660") {
-                std::fprintf(stderr, "FAIL: bundled p3_1.onrwdiff header probe failed: %s\n", p31_probe.error.c_str());
+            const auto bal_probe = onr::probe_onrwdiff_header((found_dir / L"balanced.onrwdiff").wstring());
+            if (!bal_probe.valid ||
+                bal_probe.profile_tag != "otterrr_balanced" ||
+                bal_probe.base_payload_sha256 != "f0791e4269f2165075f9129aab09d07303b6a3238db6333ab04b70f92e58f660") {
+                std::fprintf(stderr, "FAIL: bundled balanced.onrwdiff header probe failed: %s (tag=%s)\n",
+                             bal_probe.error.c_str(), bal_probe.profile_tag.c_str());
                 return 1;
             }
-            std::printf("[PASS] Bundled v1.0.0 patches verified (ultra_perf_l1.onrslim1 sha=%.12s, p3_1.onrwdiff profile=%s)\n",
-                        bw.file_sha256_hex.c_str(), p31_probe.profile_tag.c_str());
+            std::printf("[PASS] Bundled patches verified (ultra_perf.onrslim1 tag=%s sha=%.12s, balanced.onrwdiff profile=%s)\n",
+                        bw.profile_tag.c_str(), bw.file_sha256_hex.c_str(), bal_probe.profile_tag.c_str());
         }
     }
 
@@ -9676,6 +9977,180 @@ static int test_onrslim1_loader() {
     return 0;
 }
 
+static std::vector<uint8_t> build_synth_onrv2c1(uint16_t dec0_hid, const uint8_t base_sha[32]) {
+    uint64_t payload_bytes = 0;
+    const auto specs = onr::onrv2c1_canonical_layout(dec0_hid, &payload_bytes);
+    const uint32_t dir_offset = uint32_t(sizeof(onr::OnrV2C1Header));
+    const uint64_t dir_bytes = uint64_t(specs.size()) * sizeof(onr::OnrSlimDirEntry);
+    const uint64_t payload_offset = (uint64_t(dir_offset) + dir_bytes + 255ull) & ~255ull;
+    std::vector<uint8_t> buf(size_t(payload_offset + payload_bytes), 0);
+
+    onr::OnrV2C1Header hdr{};
+    std::memcpy(hdr.magic, "ONRV2C1\0", 8);
+    hdr.format_ver = 1u;
+    hdr.flags = onr::kV2RequiredFlags | onr::kV2FlagL2InplaceOk;
+    hdr.l1_hid = 96u;
+    hdr.l2_hid = 144u;
+    hdr.l3_hid = 192u;
+    hdr.dec0_hid = dec0_hid;
+    hdr.tensor_count = uint16_t(specs.size());
+    hdr.s_dfn_enc1_f16 = 0x409Eu;
+    hdr.s_dfn_dec1_f16 = 0x4026u;
+    hdr.s_skip_dec1_f16 = 0xB77Eu;
+    hdr.s_dfn_enc2_f16 = 0x4000u;
+    hdr.s_dfn_dec2_f16 = 0x4000u;
+    hdr.s_skip_dec2_f16 = 0xB800u;
+    hdr.s_dfn_enc3_f16 = 0x4000u;
+    hdr.s_dfn_dec3_f16 = 0x4000u;
+    hdr.s_skip_dec3_f16 = 0xB800u;
+    hdr.s_dfn_dec0_f16 = 0x4000u;
+    hdr.s_skip_dec0_f16 = 0xB800u;
+    hdr.head_k_scale = 8.0f;
+    hdr.head_k_tanh = 1.0f;
+    hdr.dir_offset = dir_offset;
+    hdr.payload_offset = payload_offset;
+    hdr.payload_bytes = payload_bytes;
+    const char* tag = (dec0_hid == 64u) ? "v2_c1plus_synth_h64" : "v2_c1plus_synth_h96";
+    std::memcpy(hdr.profile_tag, tag, std::strlen(tag));
+    if (base_sha) std::memcpy(hdr.base_payload_sha256, base_sha, 32);
+
+    uint8_t* payload = buf.data() + payload_offset;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        const auto& sp = specs[i];
+        onr::OnrSlimDirEntry de{};
+        std::memcpy(de.name, sp.name, std::strlen(sp.name));
+        de.dtype = sp.dtype;
+        de.rank = sp.rank;
+        de.dims[0] = sp.dims[0];
+        de.dims[1] = sp.dims[1];
+        de.dims[2] = sp.dims[2];
+        de.offset_rel = sp.offset_rel;
+        de.byte_size = sp.byte_size;
+        std::memcpy(buf.data() + dir_offset + i * sizeof(de), &de, sizeof(de));
+
+        uint8_t* dst = payload + sp.offset_rel;
+        if (sp.zero_col_end > sp.zero_col_begin) {
+            for (uint32_t r = 0; r < sp.dims[0]; ++r) {
+                for (uint32_t c = 0; c < sp.row_bytes; ++c) {
+                    if (c >= sp.zero_col_begin && c < sp.zero_col_end) continue;
+                    dst[size_t(r) * sp.row_bytes + c] = 0x38u;
+                }
+            }
+        } else if (sp.zero_row_end > sp.zero_row_begin) {
+            for (uint32_t r = 0; r < sp.dims[0]; ++r) {
+                if (r >= sp.zero_row_begin && r < sp.zero_row_end) continue;
+                uint8_t* row = dst + size_t(r) * sp.row_bytes;
+                if (sp.dtype == onr::kSlimDtypeE4M3FN) {
+                    std::memset(row, 0x38, sp.row_bytes);
+                } else {
+                    row[0] = 0x00u; row[1] = 0x38u;
+                }
+            }
+        } else {
+            const uint64_t active_bytes = sp.active_rows ? (uint64_t(sp.active_rows) * sp.row_bytes) : sp.byte_size;
+            if (sp.dtype == onr::kSlimDtypeE4M3FN) {
+                std::memset(dst, 0x38, size_t(active_bytes));
+            } else {
+                for (uint64_t b = 0; b < active_bytes; b += 2) {
+                    dst[b] = 0x00u;
+                    dst[b + 1] = 0x38u;
+                }
+            }
+        }
+    }
+
+    test_bcrypt_sha256(buf.data() + dir_offset, buf.size() - dir_offset, hdr.payload_sha256);
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    return buf;
+}
+
+static void rehash_onrv2c1(std::vector<uint8_t>& buf) {
+    onr::OnrV2C1Header hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    test_bcrypt_sha256(buf.data() + hdr.dir_offset, buf.size() - hdr.dir_offset, hdr.payload_sha256);
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+}
+
+static int test_onrv2c1_loader() {
+    static constexpr uint8_t kStockBaseSha[32] = {
+        0xf0, 0x79, 0x1e, 0x42, 0x69, 0xf2, 0x16, 0x50,
+        0x75, 0xf9, 0x12, 0x9a, 0xab, 0x09, 0xd0, 0x73,
+        0x03, 0xb6, 0xa3, 0x23, 0x8d, 0xb6, 0x33, 0x3a,
+        0xb0, 0x4b, 0x70, 0xf9, 0x2e, 0x58, 0xf6, 0x60,
+    };
+
+    const auto valid_h96 = build_synth_onrv2c1(96u, kStockBaseSha);
+    const auto valid_h64 = build_synth_onrv2c1(64u, kStockBaseSha);
+    if (valid_h96.size() != 6656ull + 929280ull || valid_h64.size() != 6656ull + 922880ull) {
+        std::fprintf(stderr, "FAIL: ONRV2C1 synthetic sizes mismatch: h96=%zu h64=%zu\n",
+                     valid_h96.size(), valid_h64.size());
+        return 1;
+    }
+
+    onr::OnrV2C1Weights w96{}, w64{};
+    std::string err;
+    if (!onr::parse_onrv2c1(valid_h96.data(), valid_h96.size(), w96, err, kStockBaseSha)) {
+        std::fprintf(stderr, "FAIL: valid H96 ONRV2C1 rejected: %s\n", err.c_str());
+        return 1;
+    }
+    if (!onr::parse_onrv2c1(valid_h64.data(), valid_h64.size(), w64, err, kStockBaseSha)) {
+        std::fprintf(stderr, "FAIL: valid H64 ONRV2C1 rejected: %s\n", err.c_str());
+        return 1;
+    }
+    if (w96.entries.size() != 99 || w96.payload.size() != 929280 || !w96.base_sha_checked ||
+        !w96.find("enc0.embed_b_k32") || w96.find("enc0.embed_b_k32")->offset_rel != 18432ull ||
+        !w96.find("enc1.w_mrg_in") || w96.find("enc1.w_mrg_in")->offset_rel != 18688ull ||
+        !w96.find("enc2.w_qkv") || w96.find("enc2.w_qkv")->offset_rel != 154368ull ||
+        !w96.find("enc3.w_qkv") || w96.find("enc3.w_qkv")->offset_rel != 421120ull ||
+        !w96.find("dec0.w_mrg_in") || w96.find("dec0.w_mrg_in")->offset_rel != 877824ull ||
+        w64.payload.size() != 922880 || !w64.find("dec0.b_head_tail") ||
+        w64.find("dec0.b_head_tail")->offset_rel != 877824ull + 44800ull) {
+        std::fprintf(stderr, "FAIL: ONRV2C1 parsed section offsets mismatch\n");
+        return 1;
+    }
+
+    auto expect_fail = [&](const char* label, const std::vector<uint8_t>& bad, const uint8_t* exp_base = nullptr) -> bool {
+        const uint8_t* base_chk = exp_base ? exp_base : kStockBaseSha;
+        onr::OnrV2C1Weights sentinel = w96;
+        std::string ferr;
+        if (onr::parse_onrv2c1(bad.data(), bad.size(), sentinel, ferr, base_chk)) {
+            std::fprintf(stderr, "FAIL: ONRV2C1 negative case '%s' unexpectedly succeeded\n", label);
+            return false;
+        }
+        if (ferr.empty() || sentinel.file_sha256_hex != w96.file_sha256_hex || sentinel.entries.size() != 99) {
+            std::fprintf(stderr, "FAIL: ONRV2C1 negative case '%s' corrupted output or left empty err\n", label);
+            return false;
+        }
+        return true;
+    };
+
+    { auto b = valid_h96; b[6] = '2'; if (!expect_fail("bad_magic", b)) return 1; }
+    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.format_ver = 2; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_version", b)) return 1; }
+    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.flags |= 0x80u; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("unknown_flag", b)) return 1; }
+    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.flags &= ~onr::kV2FlagDec0Half; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("missing_req_flag", b)) return 1; }
+    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.dec0_hid = 128; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_dec0_hid", b)) return 1; }
+    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.s_dfn_dec0_f16 = 0x7E00u; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("nan_f16_scalar", b)) return 1; }
+    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.head_k_scale = std::numeric_limits<float>::infinity(); std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("inf_f32_scalar", b)) return 1; }
+    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.diff_bytes = 16; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("nonzero_diff_bytes", b)) return 1; }
+    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.reserved[63] = 1; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("nonzero_reserved", b)) return 1; }
+    { auto b = valid_h96; b[6656 + 123] ^= 0x01u; if (!expect_fail("payload_bitflip_no_rehash", b)) return 1; }
+    { uint8_t wrong[32]; std::memcpy(wrong, kStockBaseSha, 32); wrong[0] ^= 1u; if (!expect_fail("wrong_base_sha", valid_h96, wrong)) return 1; }
+    { auto b = valid_h96; b[6656 + 12288 + 20] = 0x38u; rehash_onrv2c1(b); if (!expect_fail("nonzero_k32_unused_col", b)) return 1; }
+    { auto b = valid_h96; b[6656 + w96.find("enc1.w_qkv")->offset_rel + 64 * 64] = 0x38u; rehash_onrv2c1(b); if (!expect_fail("nonzero_l1_shqk_kslot", b)) return 1; }
+    { auto b = valid_h96; b[6656 + w96.find("dec1.b_qkv")->offset_rel + 64 * 2] = 0x38u; rehash_onrv2c1(b); if (!expect_fail("nonzero_dec1_shqk_kslot", b)) return 1; }
+    { auto b = valid_h96; b[6656 + w96.find("enc2.w_dfn")->offset_rel + 3 * 96] = 0x38u; rehash_onrv2c1(b); if (!expect_fail("nonzero_enc2_dfn_pad", b)) return 1; }
+    { auto b = valid_h96; b[6656 + w96.find("dec0.w_head_tail")->offset_rel + 8 * 64] = 0x38u; rehash_onrv2c1(b); if (!expect_fail("nonzero_dec0_tail_pad", b)) return 1; }
+    { auto b = valid_h96; b[6656 + w96.find("enc2.w_qkv")->offset_rel + 7] = 0x7Fu; rehash_onrv2c1(b); if (!expect_fail("e4m3_nan", b)) return 1; }
+    { auto b = valid_h96; b[6656 + w96.find("dec0.rpb")->offset_rel + 2] = 0x00u; b[6656 + w96.find("dec0.rpb")->offset_rel + 3] = 0x7Cu; rehash_onrv2c1(b); if (!expect_fail("fp16_inf", b)) return 1; }
+    { auto b = valid_h96; b[6656 + 18624] = 0x01u; rehash_onrv2c1(b); if (!expect_fail("nonzero_sec_align_pad", b)) return 1; }
+    { auto b = valid_h96; b[6656 + 929279] = 0x01u; rehash_onrv2c1(b); if (!expect_fail("nonzero_trailing_pad", b)) return 1; }
+    { auto b = valid_h96; b.pop_back(); if (!expect_fail("truncated", b)) return 1; }
+    { auto b = valid_h96; b.push_back(0); if (!expect_fail("trailing_byte", b)) return 1; }
+
+    std::printf("[PASS] ONRV2C1 v1 loader positive (H96/H64, 99 canonical tensors) & 22 fail-closed negative tests passed\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -9704,6 +10179,7 @@ int main() {
     if (test_language_loader() != 0) return 1;
     if (test_onrw_tensor_validation() != 0) return 1;
     if (test_onrslim1_loader() != 0) return 1;
+    if (test_onrv2c1_loader() != 0) return 1;
     if (test_nvapi_gpu_info_fallback() != 0) return 1;
     if (test_vk_unspoof_and_rdna3_pick() != 0) return 1;
     if (test_v017_stage10() != 0) return 1;
@@ -9734,14 +10210,139 @@ int main() {
             std::fprintf(stderr, "FAIL: strip_weights_source_version mismatch\n");
             return 1;
         }
-        if (openrr::pe::is_preset_fallback_note("p3_1_1205_w1_s0") ||
-            openrr::pe::is_preset_fallback_note("q4a_v2") ||
+        if (openrr::pe::is_preset_fallback_note("otterrr_balanced") ||
+            openrr::pe::is_preset_fallback_note("otterrr_performance") ||
             !openrr::pe::is_preset_fallback_note("fallback to Full (HeadFA build failed)") ||
             !openrr::pe::is_preset_fallback_note("0-step Mode 5 L2 (HeadFA kernels unavailable)")) {
             std::fprintf(stderr, "FAIL: is_preset_fallback_note classification mismatch\n");
             return 1;
         }
         std::printf("[PASS] weights_source version suffix stripping and preset fallback note classification\n");
+    }
+    {
+        // Regression test (P0 D3D12 mid-frame hang):
+        // (a) D3dDevice reports creates_zeroed_buffers() == true (OS-zeroed DEFAULT heaps, no redundant clear_range_/submit_own()).
+        // (b) Mid-frame K32 -> 48B (note_wide_attr / SSS guide appearing) on an existing fast arena relayouts in-place
+        //     with last_resize_allocated() == false (zero buffer reallocation, zero submit_own()).
+        struct MockZeroedGpu : public onr::Gpu {
+            bool zeroed = true;
+            int create_calls = 0;
+            int fill_calls = 0;
+            int batch_calls = 0;
+            uint64_t next_addr = 0x100000000ull;
+            bool creates_zeroed_buffers() const override { return zeroed; }
+            onr::Buffer create(VkDeviceSize sz) override {
+                ++create_calls;
+                onr::Buffer b{};
+                b.addr = next_addr;
+                b.size = sz;
+                next_addr += ((sz + 4095ull) & ~4095ull);
+                return b;
+            }
+            onr::Buffer create_unzeroed(VkDeviceSize sz) override { return create(sz); }
+            void destroy(onr::Buffer& b) override { b = {}; }
+            onr::Buffer create_readback(VkDeviceSize, void**) override { return {}; }
+            void destroy_readback(onr::Buffer& b) override { b = {}; }
+            void upload(const onr::Buffer&, const void*, VkDeviceSize, VkDeviceSize) override {}
+            void download(const onr::Buffer&, void*, VkDeviceSize, VkDeviceSize) override {}
+            void fill(const onr::Buffer&, uint32_t) override { ++fill_calls; }
+            void fill(const onr::Buffer&, VkDeviceSize, VkDeviceSize, uint32_t) override { ++fill_calls; }
+            void begin_batch() override { ++batch_calls; }
+            void end_batch() override { ++batch_calls; }
+            onr::Kernel load(const std::string&, uint32_t) override { return {}; }
+            void destroy(onr::Kernel&) override {}
+            void dispatch(const onr::Kernel&, const void*, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+            void dispatch_indirect(const onr::Kernel&, const void*, uint32_t, const onr::Buffer&, VkDeviceSize) override {}
+            void update(const onr::Buffer&, VkDeviceSize, VkDeviceSize, const void*) override {}
+            void copy_recorded(const onr::Buffer&, VkDeviceSize, const onr::Buffer&, VkDeviceSize, VkDeviceSize) override {}
+            void barrier() override {}
+            void barrier_wide() override {}
+            void stamp() override {}
+            uint32_t queries() const override { return 0; }
+            onr::Image alias_image(const onr::Buffer&, uint32_t, uint32_t, VkFormat, uint32_t) override { return {}; }
+            void destroy(onr::Image& i) override { i = {}; }
+            VkSampler sampler(bool, bool) override { return VK_NULL_HANDLE; }
+            void destroy(VkSampler) override {}
+            void set_texture(uint32_t, const onr::Image&, VkSampler) override {}
+        };
+        MockZeroedGpu gpu;
+        onr::Weights w{};
+        for (int s = 0; s < 6; ++s) { w.enc[s].b.C = 64; w.enc[s].Co = 64; }
+        for (int l = 0; l < 5; ++l) { w.dec0[l].b.C = 64; w.dec1[l].b.C = 64; }
+        onr::Engine eng;
+        eng.init_for_test_resize(&gpu, &w, /*v2_k32_steady=*/false);
+        eng.set_fast(true);
+        // First resize at 4KQ (2560x1440 -> 3840x2160) with zeroed GPU: must not call fill() or begin_batch()/end_batch().
+        eng.resize({2560, 1440}, {3840, 2160}, {2560, 1440});
+        if (gpu.fill_calls != 0 || gpu.batch_calls != 0) {
+            std::fprintf(stderr, "FAIL: zeroed GPU still called fill(%d) or batch(%d) in Engine::resize\n", gpu.fill_calls, gpu.batch_calls);
+            return 1;
+        }
+        // Non-v2 mode (v2_k32_steady_ == false): note_wide_attr() must be a clean no-op (sized_for_mode() stays true).
+        eng.note_wide_attr();
+        if (!eng.sized_for_mode()) {
+            std::fprintf(stderr, "FAIL: non-v2 note_wide_attr() should be a no-op\n");
+            return 1;
+        }
+
+        // Real K32 (32B/px) -> 48B/px SSS OFF -> ON -> OFF -> ON round-trip:
+        // Enable FP8 + lite + K32 steady kernels + embed weights so initial resize genuinely allocates K32 layout.
+        onr::Kernels lk_k32;
+        lk_k32.insert_for_test("enc0_stage_32_64_k32_f");
+        lk_k32.insert_for_test("enc0_attr_f_k32steady");
+        MockZeroedGpu gpu_v2;
+        onr::Engine eng_v2;
+        eng_v2.init_for_test_resize(&gpu_v2, &w, /*v2_k32_steady=*/true);
+        eng_v2.set_fast(true);
+        eng_v2.setup_k32_steady_for_test(&lk_k32);
+        if (!eng_v2.want_k32_attr_layout()) {
+            std::fprintf(stderr, "FAIL: v2 test setup did not enter want_k32_attr_layout()\n");
+            return 1;
+        }
+        eng_v2.resize({2560, 1440}, {3840, 2160}, {2560, 1440});
+        if (!eng_v2.sized_k32_attr_for_test() || gpu_v2.fill_calls != 0 || gpu_v2.batch_calls != 0) {
+            std::fprintf(stderr, "FAIL: v2 initial resize did not size K32 layout cleanly (k32=%d fill=%d batch=%d)\n",
+                         eng_v2.sized_k32_attr_for_test() ? 1 : 0, gpu_v2.fill_calls, gpu_v2.batch_calls);
+            return 1;
+        }
+        const int creates_after_init = gpu_v2.create_calls;
+        // (1) SSS OFF -> ON: note_wide_attr() drops K32 -> 48B; resize() must relayout in-place with 0 allocs and 0 fill/batch.
+        eng_v2.note_wide_attr();
+        if (eng_v2.want_k32_attr_layout() || eng_v2.sized_for_mode()) {
+            std::fprintf(stderr, "FAIL: v2 note_wide_attr() did not transition out of K32 (want_k32=%d sized=%d)\n",
+                         eng_v2.want_k32_attr_layout() ? 1 : 0, eng_v2.sized_for_mode() ? 1 : 0);
+            return 1;
+        }
+        eng_v2.resize({2560, 1440}, {3840, 2160}, {2560, 1440});
+        if (eng_v2.sized_k32_attr_for_test() || eng_v2.last_resize_allocated() ||
+            gpu_v2.create_calls != creates_after_init || !eng_v2.sized_for_mode() ||
+            gpu_v2.fill_calls != 0 || gpu_v2.batch_calls != 0) {
+            std::fprintf(stderr, "FAIL: mid-frame K32->48B SSS OFF->ON failed (k32=%d alloc=%d creates=%d->%d sized=%d fill=%d batch=%d)\n",
+                         eng_v2.sized_k32_attr_for_test() ? 1 : 0, eng_v2.last_resize_allocated() ? 1 : 0,
+                         creates_after_init, gpu_v2.create_calls, eng_v2.sized_for_mode() ? 1 : 0,
+                         gpu_v2.fill_calls, gpu_v2.batch_calls);
+            return 1;
+        }
+        // (2) SSS ON -> OFF (wide attr stays latched so sized_for_mode() remains true).
+        if (!eng_v2.sized_for_mode()) {
+            std::fprintf(stderr, "FAIL: SSS ON->OFF unexpectedly invalidated sized_for_mode()\n");
+            return 1;
+        }
+        // (3) SSS OFF -> ON again (repeat note_wide_attr; stays latched with 0 allocs and 0 fill/batch).
+        eng_v2.note_wide_attr();
+        if (!eng_v2.sized_for_mode()) {
+            std::fprintf(stderr, "FAIL: repeat SSS OFF->ON unexpectedly invalidated sized_for_mode()\n");
+            return 1;
+        }
+        eng_v2.resize({2560, 1440}, {3840, 2160}, {2560, 1440});
+        if (eng_v2.last_resize_allocated() || gpu_v2.create_calls != creates_after_init ||
+            gpu_v2.fill_calls != 0 || gpu_v2.batch_calls != 0) {
+            std::fprintf(stderr, "FAIL: SSS round-trip caused realloc/fill/batch (alloc=%d creates=%d->%d fill=%d batch=%d)\n",
+                         eng_v2.last_resize_allocated() ? 1 : 0, creates_after_init, gpu_v2.create_calls,
+                         gpu_v2.fill_calls, gpu_v2.batch_calls);
+            return 1;
+        }
+        std::printf("[PASS] D3D12 zeroed-buffer make/resize skips fill/batch and mid-frame K32(32B)->48B SSS OFF->ON->OFF->ON relayouts in-place (0 allocs)\n");
     }
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;

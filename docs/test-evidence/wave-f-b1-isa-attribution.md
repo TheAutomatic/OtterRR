@@ -69,8 +69,8 @@
 ## 4. 离线复现命令
 
 ```bash
-python3 /home/kenny/work/OpenRR/build/wave-e/isa_audit.py --sticky-fp16-ovfl \
-  /home/kenny/work/OpenRR/build/wave-e/baseline-stage/openrr-amd/shaders/enc_stage_64_64_96_f_lt.spv \
-  /home/kenny/work/OpenRR/build/wave-e/baseline-stage/openrr-amd/shaders/enc_stage_96_128_128_f_lt.spv \
-  /home/kenny/work/OpenRR/build/wave-e/baseline-stage/openrr-amd/shaders/enc_stage_128_128_160_f_lt.spv
+python3 <USER_HOME>/work/OpenRR/build/wave-e/isa_audit.py --sticky-fp16-ovfl \
+  <USER_HOME>/work/OpenRR/build/wave-e/baseline-stage/openrr-amd/shaders/enc_stage_64_64_96_f_lt.spv \
+  <USER_HOME>/work/OpenRR/build/wave-e/baseline-stage/openrr-amd/shaders/enc_stage_96_128_128_f_lt.spv \
+  <USER_HOME>/work/OpenRR/build/wave-e/baseline-stage/openrr-amd/shaders/enc_stage_128_128_160_f_lt.spv
 ```

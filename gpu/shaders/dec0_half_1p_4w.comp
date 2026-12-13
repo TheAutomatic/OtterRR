@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// OtterRR v2 Single-Pass Half-Res Dec0 (Dec0-Half-1P, C=64, 4-Window/WG, 2-Win/Wave, 0 B LDS, 0 barriers):
+// Replaces dec_up_32_64_64 + dec_head_32_64 (eliminating the 112.5 MiB dec0_l_[0].tensor round-trip):
+//   Phase 1: Invertible 2x2 PixelUnshuffle of full-res enc0.tensor (4x32=128 -> 64) + fuse y_hi (dec1_l_[1].tensor, 64)
+//   Phase 2: 2-Win/Wave 4x4 ReLU^2 Attention (2 heads, d_h=32, shift=0, 0 LDS, 0 barriers)
+//   Phase 3: 2-Win/Wave Pointwise 1x1 ReLU^2 Gated-MLP (compile-time DEC0_HID in {64, 96})
+//   Phase 4: Compact 5-tile Subpixel Head (64 -> 4x18: 4 main 16x64 tiles + 1 shared 16x64 tail tile)
+//            + 4x full-res head_px (full-res enc0.dfn skip, bilinear dec1_l_[1].dfn, tile16 + mvf + hidden)
+// 1 WG = 2 Wave32s (64 threads) = 8x8 half-res super-tile = 16x16 full-res pixels.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "onr_common.glsl"
+#define LT_POST_PAIR 1
+#include "onr_post.glsl"
+#include "onr_slim.glsl"
+
+#ifndef DEC0_HID
+#define DEC0_HID 96u
+#endif
+
+layout(local_size_x = 64) in;
+
+// Canonical 256-byte-aligned weight offsets inside pc.w_base (matches Engine::v2_init_weights)
+const uint64_t OFF_W_MRG_IN    = 0ul;
+const uint64_t OFF_B_MRG_IN    = 8192ul;
+const uint64_t OFF_W_QKV       = 8448ul;
+const uint64_t OFF_B_QKV       = 20736ul;
+const uint64_t OFF_RPB         = 21248ul;
+const uint64_t OFF_W_PROJ      = 22272ul;
+const uint64_t OFF_B_PROJ      = 26368ul;
+const uint64_t OFF_W_FC1       = 26624ul;
+const uint64_t OFF_B_FC1       = OFF_W_FC1 + uint64_t(2u * DEC0_HID * 64u);
+const uint64_t OFF_W_FC2       = (OFF_B_FC1 + uint64_t(4u * DEC0_HID) + 255ul) & ~255ul;
+const uint64_t OFF_B_FC2       = OFF_W_FC2 + uint64_t(64u * DEC0_HID);
+const uint64_t OFF_W_HEAD_MAIN = OFF_B_FC2 + 256ul;
+const uint64_t OFF_B_HEAD_MAIN = OFF_W_HEAD_MAIN + 4096ul;
+const uint64_t OFF_W_HEAD_TAIL = OFF_B_HEAD_MAIN + 256ul;
+const uint64_t OFF_B_HEAD_TAIL = OFF_W_HEAD_TAIL + 1024ul;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t enc0;       // enc_l_[0].tensor (full-res pad, C=32, planar-32 E4M3)
+    uint64_t y_hi;       // dec1_l_[1].tensor (half-res, C=64, planar-32 E4M3)
+    uint64_t below_dfn;  // dec1_l_[1].dfn (half-res, rgba16f)
+    uint64_t skip_dfn;   // enc_l_[0].dfn (full-res pad, rgba16f)
+    uint64_t dfn_out;    // dec1_l_[0].dfn (full-res pad, rgba16f) or 0 when unused
+    uint64_t tile;       // tile_ (16 B/px LT_TILE16, render-res)
+    uint64_t mvf;        // mvf_ (4 B/px rgba8 unorm, render-res)
+    uint64_t hidden;     // hidden_[cur] (4 B/px rgba8 snorm, render-res)
+    uint64_t w_base;     // unified 256B-aligned Dec0-Half-1P weight buffer
+    ivec2 in_size;       // full-res pad (W0, H0)
+    ivec2 hi_size;       // half-res pad (W1, H1)
+    int out_w;           // render width
+    int out_h;           // render height
+    uint s_skip;         // fp16 bits of s_skip (dec0[0].s98)
+    uint s_dfn;          // fp16 bits of s_dfn (dec1[0].s_dfn)
+    float k_scale;       // head_k_scale
+    float k_tanh;        // head_k_tanh
+} pc;
+
+uint dec0_unorm8(float16_t v) {
+    return uint(clamp(float(v), 0.0, 1.0) * 255.0 + 0.5);
+}
+
+uint dec0_snorm8(float16_t v) {
+    return uint(int(clamp(float(v), -1.0, 1.0) * 127.0 + (v < 0.0hf ? -0.5 : 0.5))) & 0xffu;
+}
+
+float dec0_tanh_f32(float x) {
+    float cx = clamp(x, -20.0, 20.0);
+    return 1.0 - 2.0 / (exp2(cx * 2.8853900817779268) + 1.0);
+}
+
+void dec0_head_px(ivec2 p, float16_t dv[18]) {
+    if (p.y >= pc.out_h) return;
+    uint pi_pad = uint(p.y * pc.in_size.x + p.x);
+    float16_t sd = uint16BitsToFloat16(uint16_t(pc.s_dfn));
+    float16_t g3 = slim_sigmoid16_f32(float(dv[3]));
+    precise float16_t omg = 1.0hf - g3;
+    f16vec3 u = slim_upsample_below_dfn(pc.below_dfn, p, pc.hi_size);
+    f16vec4 sk = AT32(F16x4Buf, pc.skip_dfn, pi_pad, 8u).v[0];
+    f16vec4 o;
+    [[unroll]] for (int c = 0; c < 3; ++c) {
+        float16_t g = slim_sigmoid16_f32(float(dv[c]));
+        precise float16_t gs = g * sd;
+        precise float16_t ug = u[c] * gs;
+        precise float16_t tt = ug * g3;
+        precise float16_t oc = fma(sk[c], omg, tt);
+        o[c] = min(oc, 65504.0hf);
+    }
+    precise float16_t ow = sk.w * omg;
+    o.w = min(ow, 65504.0hf);
+    if (pc.dfn_out != 0ul) AT32(F16x4Buf, pc.dfn_out, pi_pad, 8u).v[0] = o;
+    if (p.x >= pc.out_w) return;
+
+    uint pi_out = uint(p.y * pc.out_w + p.x);
+    uint aj0 = dec0_unorm8(slim_sigmoid16_f32(float(dv[4])));
+    uint aj1 = dec0_unorm8(slim_sigmoid16_f32(float(dv[5])));
+    uint aj2 = dec0_unorm8(slim_sigmoid16_f32(float(dv[6])));
+
+    float16_t m0 = dv[10], m1 = dv[11], m2 = dv[12], m3 = dv[13];
+    float16_t mx = max(max(m0, m2), max(m1, m3));
+    float16_t e0 = float16_t(exp2(float((m0 - mx) * 1.4423828125hf)));
+    float16_t e1 = float16_t(exp2(float((m1 - mx) * 1.4423828125hf)));
+    float16_t e2 = float16_t(exp2(float((m2 - mx) * 1.4423828125hf)));
+    float16_t e3 = float16_t(exp2(float((m3 - mx) * 1.4423828125hf)));
+    precise float16_t s02 = e0 + e2, s13 = e1 + e3, se = s02 + s13;
+    float16_t r = float16_t(1.0 / float(se));
+    u8vec4 mv = u8vec4(
+        uint8_t(dec0_unorm8(e0 * r)),
+        uint8_t(dec0_unorm8(e1 * r)),
+        uint8_t(dec0_unorm8(e2 * r)),
+        uint8_t(dec0_unorm8(e3 * r))
+    );
+    AT32(U8x4Buf, pc.mvf, pi_out, 4u).v[0] = mv;
+
+    u8vec4 hh = u8vec4(
+        uint8_t(dec0_snorm8(float16_t(dec0_tanh_f32(float(dv[14]))))),
+        uint8_t(dec0_snorm8(float16_t(dec0_tanh_f32(float(dv[15]))))),
+        uint8_t(dec0_snorm8(float16_t(dec0_tanh_f32(float(dv[16]))))),
+        uint8_t(dec0_snorm8(float16_t(dec0_tanh_f32(float(dv[17])))))
+    );
+    AT32(U8x4Buf, pc.hidden, pi_out, 4u).v[0] = hh;
+
+    precise float a = float(slim_sigmoid16_f32(float(clamp(dv[7], -20.0hf, 20.0hf)))) * pc.k_scale;
+    precise float b = float(slim_sigmoid16_f32(float(clamp(dv[8], -20.0hf, 20.0hf)))) * pc.k_scale;
+    precise float tt = float(dv[9]) * pc.k_tanh;
+    float th = dec0_tanh_f32(tt);
+    precise float aa = a * a, bb = b * b, ab = a * b, abt = ab * th;
+
+    vec3 en = post_encode(vec3(o.xyz));
+    precise float t0 = float(float16_t(aa)) * fbits(0xbf38a8c1u);
+    precise float t1 = float(float16_t(bb)) * fbits(0xbf38a8c1u);
+    precise float t2 = float(float16_t(abt)) * fbits(0xbfb8a8c1u);
+    uint ajw = aj0 | (aj1 << 8u) | (aj2 << 16u);
+    uvec4 pk = uvec4(
+        packFloat2x16(f16vec2(float16_t(en.x), float16_t(en.y))),
+        packFloat2x16(f16vec2(float16_t(en.z), float16_t(t0))),
+        packFloat2x16(f16vec2(float16_t(t1), float16_t(t2))),
+        ajw
+    );
+    AT32(U32x4Buf, pc.tile, pi_out, 16u).v[0] = pk;
+}
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint ln = gl_SubgroupInvocationID;
+    uint hh = ln >> 4;
+    uint col = ln & 15u;
+
+    int nsx = pc.hi_size.x >> 3;
+    int sid = int(gl_WorkGroupID.x);
+    ivec2 stile = ivec2(sid % nsx, sid / nsx);
+    if (stile.x * 16 >= pc.out_w || stile.y * 16 >= pc.out_h) return;
+
+    // Fixed shift = 0: each wave owns 2 disjoint 4x4 half-res windows (8x4 half-res = 16x8 full-res)
+    ivec2 pa = stile * 8 + ivec2(int(col & 3u),     int(sg) * 4 + int(col >> 2));
+    ivec2 pb = stile * 8 + ivec2(int(col & 3u) + 4, int(sg) * 4 + int(col >> 2));
+
+    const uint64_t w_mrg_in = pc.w_base + OFF_W_MRG_IN;
+    const uint64_t b_mrg_in = pc.w_base + OFF_B_MRG_IN;
+
+    // Phase 1: Invertible 2x2 PixelUnshuffle of full-res enc0 (128->64) + fuse y_hi (64)
+    QB8 xa0, xa1, xa2, xa3;
+    QB8 xb0, xb1, xb2, xb3;
+    {
+        QC8 ya0 = slim_bias_col(b_mrg_in, 0u),  ya1 = slim_bias_col(b_mrg_in, 16u);
+        QC8 ya2 = slim_bias_col(b_mrg_in, 32u), ya3 = slim_bias_col(b_mrg_in, 48u);
+        QC8 yb0 = ya0, yb1 = ya1, yb2 = ya2, yb3 = ya3;
+        U32x4RO xv = U32x4RO(pc.enc0);
+        [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
+            ivec2 o = ivec2(int(q & 1u), int(q >> 1));
+            uvec4 wa = xv.v[slim_plane_u4(2 * pa + o, 0u, hh, pc.in_size)];
+            uvec4 wb = xv.v[slim_plane_u4(2 * pb + o, 0u, hh, pc.in_size)];
+            QB8 baa0, baa1, bab0, bab1;
+            SLIM_UNPACK_PLANE(baa0, baa1, wa)
+            SLIM_UNPACK_PLANE(bab0, bab1, wb)
+            uint k0 = q * 32u;
+            QA8 m0, m1, m2, m3;
+            coopMatLoad(m0, E4View(w_mrg_in).v, 0u  * 128u + k0, 128u, ROW);
+            coopMatLoad(m1, E4View(w_mrg_in).v, 16u * 128u + k0, 128u, ROW);
+            coopMatLoad(m2, E4View(w_mrg_in).v, 32u * 128u + k0, 128u, ROW);
+            coopMatLoad(m3, E4View(w_mrg_in).v, 48u * 128u + k0, 128u, ROW);
+            MMA(ya0, m0, baa0) MMA(yb0, m0, bab0)
+            MMA(ya1, m1, baa0) MMA(yb1, m1, bab0)
+            MMA(ya2, m2, baa0) MMA(yb2, m2, bab0)
+            MMA(ya3, m3, baa0) MMA(yb3, m3, bab0)
+            coopMatLoad(m0, E4View(w_mrg_in).v, 0u  * 128u + k0 + 16u, 128u, ROW);
+            coopMatLoad(m1, E4View(w_mrg_in).v, 16u * 128u + k0 + 16u, 128u, ROW);
+            coopMatLoad(m2, E4View(w_mrg_in).v, 32u * 128u + k0 + 16u, 128u, ROW);
+            coopMatLoad(m3, E4View(w_mrg_in).v, 48u * 128u + k0 + 16u, 128u, ROW);
+            MMA(ya0, m0, baa1) MMA(yb0, m0, bab1)
+            MMA(ya1, m1, baa1) MMA(yb1, m1, bab1)
+            MMA(ya2, m2, baa1) MMA(yb2, m2, bab1)
+            MMA(ya3, m3, baa1) MMA(yb3, m3, bab1)
+        }
+        float s_skip_f = float(uint16BitsToFloat16(uint16_t(pc.s_skip)));
+        U32x4RO yv = U32x4RO(pc.y_hi);
+        #define DEC0_FUSE_SKIP(out_b_, ya_c_, u_b_) { \
+            [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
+                vec2 u2_ = vec2(fe4m3vec2((u_b_)[i_], (u_b_)[i_ + 1])); \
+                vec2 s2_ = vec2((ya_c_)[i_], (ya_c_)[i_ + 1]); \
+                precise vec2 t2_ = fma(s2_, vec2(s_skip_f), u2_); \
+                fe4m3vec2 q2_ = slim_qe4_pair32(t2_); \
+                (out_b_)[i_] = q2_.x; (out_b_)[i_ + 1] = q2_.y; \
+            } }
+        {
+            uvec4 ua0 = yv.v[slim_plane_u4(pa, 0u, hh, pc.hi_size)];
+            uvec4 ub0 = yv.v[slim_plane_u4(pb, 0u, hh, pc.hi_size)];
+            QB8 bua0, bua1, bub0, bub1;
+            SLIM_UNPACK_PLANE(bua0, bua1, ua0)
+            SLIM_UNPACK_PLANE(bub0, bub1, ub0)
+            DEC0_FUSE_SKIP(xa0, ya0, bua0) DEC0_FUSE_SKIP(xa1, ya1, bua1)
+            DEC0_FUSE_SKIP(xb0, yb0, bub0) DEC0_FUSE_SKIP(xb1, yb1, bub1)
+        }
+        {
+            uvec4 ua1 = yv.v[slim_plane_u4(pa, 1u, hh, pc.hi_size)];
+            uvec4 ub1 = yv.v[slim_plane_u4(pb, 1u, hh, pc.hi_size)];
+            QB8 bua2, bua3, bub2, bub3;
+            SLIM_UNPACK_PLANE(bua2, bua3, ua1)
+            SLIM_UNPACK_PLANE(bub2, bub3, ub1)
+            DEC0_FUSE_SKIP(xa2, ya2, bua2) DEC0_FUSE_SKIP(xa3, ya3, bua3)
+            DEC0_FUSE_SKIP(xb2, yb2, bub2) DEC0_FUSE_SKIP(xb3, yb3, bub3)
+        }
+    }
+
+    // Phase 2: 2-Win/Wave 4x4 ReLU^2 Attention (2 heads, d_h=32, 0 LDS, 0 barriers)
+    QB8 xma0, xma1, xma2, xma3;
+    QB8 xmb0, xmb1, xmb2, xmb3;
+    SLIM_ATTN_4X4_2T(xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3,
+                     pc.w_base + OFF_W_QKV, pc.w_base + OFF_B_QKV, pc.w_base + OFF_RPB,
+                     pc.w_base + OFF_W_PROJ, pc.w_base + OFF_B_PROJ,
+                     xma0, xma1, xma2, xma3, xmb0, xmb1, xmb2, xmb3)
+
+    // Phase 3: 2-Win/Wave Pointwise 1x1 ReLU^2 Gated-MLP (compile-time DEC0_HID in {64, 96})
+    QB8 ha0, ha1, ha2, ha3;
+    QB8 hb0, hb1, hb2, hb3;
+    SLIM_1P_MLP_2T_FIXED(DEC0_HID, xma0, xma1, xma2, xma3, xmb0, xmb1, xmb2, xmb3,
+                         pc.w_base + OFF_W_FC1, pc.w_base + OFF_B_FC1,
+                         pc.w_base + OFF_W_FC2, pc.w_base + OFF_B_FC2,
+                         ha0, ha1, ha2, ha3, hb0, hb1, hb2, hb3)
+
+    // Phase 4: Compact 5-Tile Subpixel Head (64 -> 4x18) + 4x full-res head_px
+    // First compute shared 5th tail tile (rows 2*sub..2*sub+1 = ch 16..17 for sub=0..3) once (8 WMMAs total).
+    uvec4 t_pk;
+    {
+        const uint64_t w_tail = pc.w_base + OFF_W_HEAD_TAIL;
+        const uint64_t b_tail = pc.w_base + OFF_B_HEAD_TAIL;
+        QC8 ta = slim_bias_col(b_tail, 0u);
+        QC8 tb = ta;
+        QA8 wt0, wt1;
+        coopMatLoad(wt0, E4View(w_tail).v, 0u,  64u, ROW);
+        coopMatLoad(wt1, E4View(w_tail).v, 16u, 64u, ROW);
+        MMA(ta, wt0, ha0) MMA(tb, wt0, hb0) MMA(ta, wt1, ha1) MMA(tb, wt1, hb1)
+        coopMatLoad(wt0, E4View(w_tail).v, 32u, 64u, ROW);
+        coopMatLoad(wt1, E4View(w_tail).v, 48u, 64u, ROW);
+        MMA(ta, wt0, ha2) MMA(tb, wt0, hb2) MMA(ta, wt1, ha3) MMA(tb, wt1, hb3)
+        MH hta = MH(ta), htb = MH(tb);
+        // hh == 0 holds rows 0..7 = (sub0 ch16..17, sub1 ch16..17, sub2 ch16..17, sub3 ch16..17) for pa & pb.
+        // Shuffle pb's 4 tail pairs from hh==0 to hh==1 once so hh==0 owns pa and hh==1 owns pb across sub=0..3.
+        uvec4 tb_pk = uvec4(
+            packFloat2x16(f16vec2(htb[0], htb[1])),
+            packFloat2x16(f16vec2(htb[2], htb[3])),
+            packFloat2x16(f16vec2(htb[4], htb[5])),
+            packFloat2x16(f16vec2(htb[6], htb[7]))
+        );
+        uvec4 tb_sh = uvec4(
+            subgroupShuffleXor(tb_pk.x, 16u),
+            subgroupShuffleXor(tb_pk.y, 16u),
+            subgroupShuffleXor(tb_pk.z, 16u),
+            subgroupShuffleXor(tb_pk.w, 16u)
+        );
+        t_pk = (hh != 0u) ? tb_sh : uvec4(
+            packFloat2x16(f16vec2(hta[0], hta[1])),
+            packFloat2x16(f16vec2(hta[2], hta[3])),
+            packFloat2x16(f16vec2(hta[4], hta[5])),
+            packFloat2x16(f16vec2(hta[6], hta[7]))
+        );
+    }
+
+    const uint64_t w_main = pc.w_base + OFF_W_HEAD_MAIN;
+    const uint64_t b_main = pc.w_base + OFF_B_HEAD_MAIN;
+    bool hi = hh != 0u;
+    ivec2 p_base = 2 * (hi ? pb : pa);
+
+    [[dont_unroll]] for (uint sub = 0u; sub < 4u; ++sub) {
+        QC8 ma = slim_bias_col(b_main, sub * 16u);
+        QC8 mb = ma;
+        uint wm_off = sub * 16u * 64u;
+        QA8 wm0, wm1;
+        coopMatLoad(wm0, E4View(w_main).v, wm_off + 0u,  64u, ROW);
+        coopMatLoad(wm1, E4View(w_main).v, wm_off + 16u, 64u, ROW);
+        MMA(ma, wm0, ha0) MMA(mb, wm0, hb0) MMA(ma, wm1, ha1) MMA(mb, wm1, hb1)
+        coopMatLoad(wm0, E4View(w_main).v, wm_off + 32u, 64u, ROW);
+        coopMatLoad(wm1, E4View(w_main).v, wm_off + 48u, 64u, ROW);
+        MMA(ma, wm0, ha2) MMA(mb, wm0, hb2) MMA(ma, wm1, ha3) MMA(mb, wm1, hb3)
+        MH hma = MH(ma), hmb = MH(mb);
+
+        // Exchange 4 packed f16vec2 words across hh=0/1 (HEAD2R):
+        // hh==0 receives hma[8..15] from hh==1; hh==1 receives hmb[0..7] from hh==0.
+        uvec4 sw;
+        [[unroll]] for (int k = 0; k < 4; ++k) {
+            sw[k] = hi ? packFloat2x16(f16vec2(hma[2 * k], hma[2 * k + 1]))
+                       : packFloat2x16(f16vec2(hmb[2 * k], hmb[2 * k + 1]));
+        }
+        uvec4 rw = uvec4(
+            subgroupShuffleXor(sw.x, 16u),
+            subgroupShuffleXor(sw.y, 16u),
+            subgroupShuffleXor(sw.z, 16u),
+            subgroupShuffleXor(sw.w, 16u)
+        );
+        float16_t dv[18];
+        [[unroll]] for (int k = 0; k < 4; ++k) {
+            f16vec2 r = unpackFloat2x16(rw[k]);
+            dv[2 * k]     = hi ? r.x : hma[2 * k];
+            dv[2 * k + 1] = hi ? r.y : hma[2 * k + 1];
+            dv[8 + 2 * k] = hi ? hmb[2 * k] : r.x;
+            dv[9 + 2 * k] = hi ? hmb[2 * k + 1] : r.y;
+        }
+        uint tw = (sub == 0u) ? t_pk.x : (sub == 1u) ? t_pk.y : (sub == 2u) ? t_pk.z : t_pk.w;
+        f16vec2 t2 = unpackFloat2x16(tw);
+        dv[16] = t2.x;
+        dv[17] = t2.y;
+
+        dec0_head_px(p_base + ivec2(int(sub & 1u), int(sub >> 1)), dv);
+    }
+}

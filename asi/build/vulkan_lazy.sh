@@ -80,5 +80,5 @@ void rr_vk_use_loader(int yes) {
 C
 } > "$out/vulkan_lazy.c"
 "$cc" -c "$out/vulkan_lazy.s" -o "$out/vulkan_lazy_s.o"
-"$cc" -O2 -c "$out/vulkan_lazy.c" -o "$out/vulkan_lazy_c.o"
+"$cc" -O2 -ffile-prefix-map="$PWD"=otterrr -fdebug-prefix-map="$PWD"=otterrr -c "$out/vulkan_lazy.c" -o "$out/vulkan_lazy_c.o"
 echo "Vulkan entry points resolved at run time: $(echo "$undefined" | grep -c . || true)"

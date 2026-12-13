@@ -89,6 +89,7 @@ inline const char* preset_name(uint32_t p) {
     case 2u: return "Balanced";
     case 3u: return "Performance";
     case 4u: return "Ultra Performance";
+    case 5u: return "v2.0 (Exp)";
     default: return "Unknown";
     }
 }

@@ -44,7 +44,7 @@ set(LX_DEFS_post LT_POST_PAIR=1 LT_POST_HW=1 LT_POST_LDS=1 LT_POST_EXPO=1 LT_POS
 set(LX_DEFS_post_dlt LT_POST_PAIR=1 LT_DLT_PAIR=1 LT_POST_HW=1 LT_POST_LDS=1 LT_POST_EXPO=1 LT_POST_W16=1 LT_POST_CUM=0.80)
 set(LT_ENGINE_DEEP "2,4,2,4")
 # 4-Dec per-head Fixed Attention (_f_hfa_lt): coexists with standard _f_lt inside one shaders/ bundle.
-# Used by Balanced (P3-1), Performance (Q4a_v2_long), and Ultra Performance (Q6b + Mode 5 L2).
+# Used by Balanced, Performance, and Ultra Performance (compat Mode 5 L2) presets.
 set(HFA_DEFS_dec_up_32_64_64 LT_FAR=3 LT_FAR1=3 LT_Q16=1 LT_VO=1 LT_SYM=1 LT_GELU=0.31 LT_UP8=1 LT_EXP=1 LT_RCP=1 LT_HM=1 LT_MLP8=1 LT_E8RAW=1 LT_W1_ELO_LDS=1 LT_FIXED_ATTN_HEAD=1)
 set(HFA_DEFS_dec_head_32_64 LT_FAR=2 LT_FAR1=2 LT_Q16=1 LT_VO=1 LT_SYM=1 LT_GELU=0.31 LT_EXP=1 LT_RCP=1 LT_HM=1 LT_MLP8=1 LT_E8RAW=1 LT_W1_ELO_LDS=1 LT_FIXED_ATTN_HEAD=0 LT_TILE16=1)
 set(HFA_DEFS_dec_up_64_64_96 LT_UP8=1 LT_EXP=1 LT_RCP=1 LT_HM=1 LT_MLP8=1 FP8QV=1 LT_E8RAW=1 LT_PV8=1 LT_W2_QK8=1 LT_W2_SYM=2 LDS_MIN=4864 LT_W2_WOUT8=1 LT_XOUT_F32=1 LT_FIXED_ATTN_HEAD=0)

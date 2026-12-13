@@ -8,7 +8,7 @@
 > - Stage 0.1 lossless baseline: `a8b4544` (merged into `wave-f`)  
 > - Final lossless `wave-f` HEAD: **`wave-f @ 649963b`** (`Stage 0.1 a8b4544 + Probe #2 649963b`; `build/s3-accepted/` atomically refreshed & SHA-256 verified)  
 > - Locked FP8 surgery branch: **`exp/wave-f-fp8-surgery @ 0b47c8a`** (each winning stage as an independent commit; rejected Stage 1-v2 `67c54c9` excluded)  
-> **Zero-Residual & Hygiene Guarantee**: Every silicon run enforced delete-before-run freshness, non-empty sanity hash/mean verification, zero `LLPC` fallbacks, zero `scratch`, and **`0` residual `.bin` / `.rgba16f` pixel dumps across all `/mnt/c/work/wave-f-eval/s4-*` run-ids**. **`HIST10` remains 100% archived and untouched.**
+> **Zero-Residual & Hygiene Guarantee**: Every silicon run enforced delete-before-run freshness, non-empty sanity hash/mean verification, zero `LLPC` fallbacks, zero `scratch`, and **`0` residual `.bin` / `.rgba16f` pixel dumps across all `<EVAL_ROOT>/s4-*` run-ids**. **`HIST10` remains 100% archived and untouched.**
 
 ---
 
@@ -347,7 +347,7 @@ Computed live via `gfx12_isa_audit.py --strict` (`decode_errors=0`) across all 1
 - **32-Frame Streaming Flicker & 3-Frame HDR Overflow**:
   - `exp-new1`: Flicker **4/4 PASS**; HDR **4/4 (12/12) PASS** (`0` NF, min recovery `Reinhard 61.22 dB >= 35`, max `p99_rel 2.29% <= 5%`).
   - `exp-fast2`: Flicker **4/4 PASS**; HDR **4/4 (12/12) PASS** (`0` NF, min recovery `Reinhard 63.73 dB >= 35`, max `p99_rel 1.63% <= 5%`).
-- **`gfx1200` Offline Build & Static Gates**: `106+106` `spirv-val`, `0` `shaders-gfx11` FP8 leaks, `23/23` `test_aco_build_policy.py`, `test_pal_binary` PASS on `100/100` `gfx1201` + `100/100` `gfx1200` (`4` w64, **`0` scratch**), **`0` residual `.bin`/`.rgba16f` pixel dumps across all `/mnt/c/work/wave-f-eval/s4-*` run-ids** verified.
+- **`gfx1200` Offline Build & Static Gates**: `106+106` `spirv-val`, `0` `shaders-gfx11` FP8 leaks, `23/23` `test_aco_build_policy.py`, `test_pal_binary` PASS on `100/100` `gfx1201` + `100/100` `gfx1200` (`4` w64, **`0` scratch**), **`0` residual `.bin`/`.rgba16f` pixel dumps across all `<EVAL_ROOT>/s4-*` run-ids** verified.
 
 ---
 

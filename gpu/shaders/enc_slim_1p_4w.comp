@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Wave H-2.3 ArmE-1P Single-Pass EncL1 (v3 tuned 4-Window/WG 2x2 super-tile, 2-Win/Wave, 192 VGPR / 8w/SIMD):
+// Wave H-2.3 L1 slim Single-Pass EncL1 (v3 tuned 4-Window/WG 2x2 super-tile, 2-Win/Wave, 192 VGPR / 8w/SIMD):
 // Entry 2x2 PatchMerge (128->64, readonly enc0, 8-acc WMMA ILP) ->
 // 2-Win/Wave 4x4 Shifted-Window ReLU^2 Attn (strictly isolated per window) ->
 // 2-Win/Wave Pointwise 1x1 Gated-MLP (NO DW3x3, 4-acc interleaved u/v & 8-acc fc2, j+=16 compact loop) ->

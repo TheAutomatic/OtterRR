@@ -9,7 +9,7 @@ namespace onr {
 
 static uint32_t subgroup_of(const std::string& n) {
     if (getenv("ONR_W32") && n.find(getenv("ONR_W32")) != std::string::npos) return 32;   // measurements
-    return n.rfind("enc_", 0) == 0 || n.rfind("enc0_stage", 0) == 0 || n.rfind("dec_", 0) == 0 || n.rfind("probe_wmma", 0) == 0 || n.rfind("probe_rate", 0) == 0 ? 32 : 0;
+    return n.rfind("enc_", 0) == 0 || n.rfind("enc0_stage", 0) == 0 || n.rfind("dec_", 0) == 0 || n.rfind("dec0_", 0) == 0 || n.rfind("probe_wmma", 0) == 0 || n.rfind("probe_rate", 0) == 0 ? 32 : 0;
 }
 
 // every compiled kernel of the directory; the network kernels need 32-lane subgroups (cooperative matrices)

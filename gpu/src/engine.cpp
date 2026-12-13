@@ -10,6 +10,9 @@
 #endif
 
 #include "opennr_rr/engine.hpp"
+#ifdef OPENRR_DEV_SAFETENSORS
+#include "v2_safetensors.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +26,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <thread>
 
@@ -182,7 +186,7 @@ std::array<uint32_t, 272> enc0_block(const Enc0BlockInput& in) {
 
 Buffer Engine::make(size_t bytes) {
     Buffer b = dev_->create_unzeroed(bytes + 64);
-    dev_->fill(b, 0);
+    if (!dev_->creates_zeroed_buffers()) dev_->fill(b, 0);
     return b;
 }
 
@@ -423,9 +427,37 @@ void Engine::upload_stage(const StageWeights& s, StageBufs& b, bool pack_fp8) {
     U(b.up_b, s.up_b);
 }
 
-bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8) {
-    dev_ = &dev, k_ = &k, w_ = &w;
+bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w_in, bool pack_fp8) {
+    dev_ = &dev, k_ = &k;
     last_init_error_.clear();
+    v2_st_weights_.reset();
+    const Weights* w_ptr = &w_in;
+#ifdef OPENRR_DEV_SAFETENSORS
+    {
+        std::wstring st_path = v2_weights_override_path_;
+        if (st_path.empty()) {
+#ifdef _WIN32
+            if (const wchar_t* ew = _wgetenv(L"ONR_RR_V2_WEIGHTS"); ew && *ew) st_path = ew;
+#else
+            if (const char* es = std::getenv("ONR_RR_V2_WEIGHTS"); es && *es) st_path = std::filesystem::path(es).wstring();
+#endif
+        }
+        if (!st_path.empty() && is_safetensors_path(st_path)) {
+            v2_st_weights_ = std::make_unique<Weights>(w_in);
+            V2SafetensorsMeta st_meta{};
+            std::string st_err;
+            if (!apply_v2_safetensors_native_overlay(st_path, *v2_st_weights_, st_meta, st_err)) {
+                last_init_error_ = "[openrr v2] ERROR: safetensors native overlay failed: " + st_err;
+                diag_log("%s", last_init_error_.c_str());
+                v2_st_weights_.reset();
+                return false;
+            }
+            w_ptr = v2_st_weights_.get();
+        }
+    }
+#endif
+    const Weights& w = *w_ptr;
+    w_ = w_ptr;
     std::vector<uint8_t> blob;
     std::vector<Buffer*> refs;
     blob.reserve(24ull << 20);
@@ -486,7 +518,26 @@ bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8) {
         if (const char* q = getenv("ONR_RR_DEEP_PART")) deep_part_ = atoi(q), deep_pair_ = false;
     }
     cap_init();
+    v2_scales_ = {};
+    v2_scales_.s_dfn_enc2 = w.enc[2].s_dfn;
+    v2_scales_.s_dfn_dec2 = w.dec1[2].s_dfn;
+    v2_scales_.s_skip_dec2 = w.dec0[2].s98;
+    v2_scales_.s_dfn_enc3 = w.enc[3].s_dfn;
+    v2_scales_.s_dfn_dec3 = w.dec1[3].s_dfn;
+    v2_scales_.s_skip_dec3 = w.dec0[3].s98;
+    v2_scales_.s_dfn_dec0 = w.dec1[0].s_dfn;
+    v2_scales_.s_skip_dec0 = w.dec0[0].s98;
+    v2_scales_.head_k_scale = w.head_k_scale;
+    v2_scales_.head_k_tanh = w.head_k_tanh;
     if (!slim_init_weights()) {
+        destroy();
+        return false;
+    }
+    v2_dec0_half_ = v2_dec0_half_env_enabled();
+    v2_dec0_hid_ = v2_dec0_hid_env();
+    v2_k32_steady_ = v2_k32_steady_env_enabled();
+    v2_l1_qk_ = v2_l1_qk_env_enabled();
+    if (!v2_init_weights(w, pack_fp8)) {
         destroy();
         return false;
     }
@@ -555,6 +606,35 @@ void Engine::destroy() {
     slim_wb_ = {};
     slim_w_ = {};
     slim_ = {};
+    v2_loaded_ = false;
+    v2_profile_tag_.clear();
+    v2_l2_wb_ = {};
+    v2_l3_wb_ = {};
+    v2_l2e_addr_ = v2_l2d_addr_ = 0;
+    v2_l3e_addr_ = v2_l3d_addr_ = 0;
+    v2_l2_mode_ = 0;
+    v2_l2_inplace_ = false;
+    v2_l3_mode_ = 0;
+    v2_deep_relu_ = false;
+    last_b1p_bytes_ = 0;
+    v2_dec0_wb_ = {};
+    embed_w_k32steady_ = {};
+    embed_b_k32steady_ = {};
+    v2_dec0_half_ = false;
+    v2_dec0_hid_ = 96;
+    v2_k32_steady_ = false;
+    v2_l1_qk_ = false;
+    v2_dec0_layout_active_ = false;
+    v2_l2_layout_active_ = false;
+    v2_wide_attr_seen_ = false;
+    v2_arena_used_ = false;
+    v2_arena_deferred_reclaim_ = false;
+    v2_scales_ = {};
+    sized_dec0_half_ = false;
+    sized_v2_l2_ = false;
+    sized_k32_attr_ = false;
+    sized_wide_attr_ = false;
+    planned_edit_ = DfnEdit::none;
     alloc_render_ = alloc_output_ = {};
     dev_ = nullptr;
 }
@@ -590,11 +670,17 @@ std::vector<std::string> Engine::kernel_names(const Weights& w, bool fast) {
 //   R1 up  the post's colour (post .. downsample)
 // The levels on row flags (enc2 .. dec2_1) run without barriers: they never share bytes with each other.
 size_t Engine::fast_layout(I2 pad, size_t rp, size_t ip, uint64_t base) {
+    return fast_layout_for(pad, rp, ip, base, want_dec0_half_layout(), want_v2_l2_layout(), want_k32_attr_layout());
+}
+
+size_t Engine::fast_layout_for(I2 pad, size_t rp, size_t ip, uint64_t base,
+                               bool dec0_lay, bool l2_lay, bool k32_lay) {
     auto A = [](size_t n) { return (n + 64 + 255) & ~size_t(255); };
     auto at = [&](size_t off, size_t n) { Buffer b{}; b.addr = base + off, b.size = n; return b; };
     auto px = [&](int l) { I2 z = shr(pad, l); return size_t(z.x) * z.y; };
-    const size_t p0 = px(0), p1 = px(1), t24 = A(rp * 24), t8 = A(rp * 8), t4 = A(rp * 4);
-    const size_t r0 = std::max(A(p0 * w_->enc[0].b.C), t24 + 2 * t4), r1 = r0, img = A(p0 * 8), r2 = r1 + A(p0 * 8);
+    const size_t p0 = px(0), p1 = px(1), t24 = A(rp * 24), t16 = A(rp * 16), t8 = A(rp * 8), t4 = A(rp * 4);
+    const size_t r0 = dec0_lay ? A(p0 * w_->enc[0].b.C) : std::max(A(p0 * w_->enc[0].b.C), t24 + 2 * t4);
+    const size_t r1 = r0, img = A(p0 * 8), r2 = r1 + A(p0 * 8);
     tile_ = at(0, rp * 24), ajab_ = at(t24, rp * 4), mvf_ = at(t24 + t4, rp * 4), aniso_ = {}, fix_ = {};
     enc_l_[0].tensor = at(0, p0 * w_->enc[0].b.C), enc_l_[0].dfn = at(r1, p0 * 8), enc_l_[0].pooled = {};
     img_ = at(r2, p0 * 8), dec1_l_[0].dfn = at(r2, p0 * 8), dec1_l_[0].tensor = {};
@@ -609,9 +695,9 @@ size_t Engine::fast_layout(I2 pad, size_t rp, size_t ip, uint64_t base) {
     size_t b = pool;
     auto B = [&](size_t n) { Buffer r = at(x + b, n); b += A(n); return r; };
     if (slim_.enabled) {
-        // ArmE-1P zero-delta Arena reorder (Delta arena_bytes == 0; R2 untouched):
-        // Single-pass DecL1ArmE-1P reads dec1_l_[2].tensor AND writes dec1_l_[1].dfn in the SAME dispatch.
-        // enc0.dfn_pool [0, pool) is dead after EncL1ArmE-1P + barrier, so packing enc2..enc5 + dec0_2 from 0,
+        // L1 slim zero-delta Arena reorder (Delta arena_bytes == 0; R2 untouched):
+        // Single-pass DecL1Slim reads dec1_l_[2].tensor AND writes dec1_l_[1].dfn in the SAME dispatch.
+        // enc0.dfn_pool [0, pool) is dead after EncL1Slim + barrier, so packing enc2..enc5 + dec0_2 from 0,
         // then enc1.pooled/dfn_pool, then dec1_l_[2].tensor keeps dec1_l_[2].tensor strictly below dec1_l_[1].dfn
         // across 32x32..3840x2160 while keeping enc1.pooled/dfn_pool strictly above enc0.dfn_pool and xn unchanged.
         size_t b1p = 0;
@@ -620,9 +706,18 @@ size_t Engine::fast_layout(I2 pad, size_t rp, size_t ip, uint64_t base) {
             enc_l_[s].tensor = B1p(px(s) * w_->enc[s].b.C), enc_l_[s].dfn = B1p(px(s) * 8);
             enc_l_[s].pooled = B1p(px(s) / 4 * std::max(w_->enc[s].Co, 32)), enc_l_[s].dfn_pool = B1p(px(s) / 4 * 8);
         }
-        dec0_l_[2].tensor = B1p(px(2) * w_->dec0[2].b.C);
+        if (l2_lay) {
+            dec0_l_[2].tensor = {};
+        } else {
+            dec0_l_[2].tensor = B1p(px(2) * w_->dec0[2].b.C);
+        }
         enc_l_[1].pooled = B1p(p1 / 4 * std::max(w_->enc[1].Co, 32)), enc_l_[1].dfn_pool = B1p(p1 / 4 * 8);
-        dec1_l_[2].tensor = B1p(px(2) * w_->dec1[2].b.C);
+        if (l2_lay && v2_l2_inplace_) {
+            dec1_l_[2].tensor = enc_l_[2].tensor;
+        } else {
+            dec1_l_[2].tensor = B1p(px(2) * w_->dec1[2].b.C);
+        }
+        last_b1p_bytes_ = b1p;
         b = b1p + pool;
     } else {
         enc_l_[1].pooled = B(p1 / 4 * std::max(w_->enc[1].Co, 32)), enc_l_[1].dfn_pool = B(p1 / 4 * 8);
@@ -630,11 +725,67 @@ size_t Engine::fast_layout(I2 pad, size_t rp, size_t ip, uint64_t base) {
             enc_l_[s].tensor = B(px(s) * w_->enc[s].b.C), enc_l_[s].dfn = B(px(s) * 8);
             enc_l_[s].pooled = B(px(s) / 4 * std::max(w_->enc[s].Co, 32)), enc_l_[s].dfn_pool = B(px(s) / 4 * 8);
         }
-        dec0_l_[2].tensor = B(px(2) * w_->dec0[2].b.C), dec1_l_[2].tensor = B(px(2) * w_->dec1[2].b.C);
+        dec0_l_[2].tensor = l2_lay ? Buffer{} : B(px(2) * w_->dec0[2].b.C);
+        dec1_l_[2].tensor = (l2_lay && v2_l2_inplace_) ? enc_l_[2].tensor : B(px(2) * w_->dec1[2].b.C);
     }
-    const size_t d00 = A(p0 * w_->dec0[0].b.C), d01 = A(p1 * w_->dec0[1].b.C), attr = A(p0 * 48);
+    const size_t d00 = A(p0 * w_->dec0[0].b.C), d01 = A(p1 * w_->dec0[1].b.C);
+    const size_t attr_stride_px = k32_lay ? 32u : 48u;
+    const size_t attr = A(p0 * attr_stride_px);
+    const size_t f4 = A(ip * 4), f2 = A(ip * 2), f42 = f4 + f2;
+    if (dec0_lay) {
+        // Dec0-Half-1P frg@0 layout (Red-Team P0-C1-3 fix):
+        //   - Post writes frg_+fb_ at [0, f42) after Dec0 finishes (enc0.tensor/dfn are 100% dead).
+        //   - Dec0-Half-1P reads enc0.tensor [0, r0), enc0.dfn [r1, r2), dec1[1].dfn, dec1[1].tensor,
+        //     and writes tile16+mvf_ at [off_tm, off_tm + tm) where off_tm = max(x, f42).
+        //   - arena_end = max(x + xn_x, off_tm + tm + d1 + t1) guarantees 4K Ultra-Perf NEVER overflows dec1[1]!
+        const size_t tm = t16 + t4;
+        const size_t off_tm = std::max(x, f42);
+        const size_t xn_x = std::max({pool + attr, b + t1, d01 + d1 + t1, t8 + t1});
+        const size_t arena_end = std::max(x + xn_x, off_tm + tm + d1 + t1);
+        enc_l_[0].dfn_pool = at(x, p0 / 4 * 8);
+        attr_ = at(x + pool, p0 * attr_stride_px);
+        tile_ = at(off_tm, rp * 16);
+        mvf_ = at(off_tm + t16, rp * 4);
+        ajab_ = {};
+        aniso_ = {};
+        dec0_l_[0].tensor = {};
+        dec0_l_[1].tensor = at(x, p1 * w_->dec0[1].b.C);
+        enc_l_[1].tensor = at(arena_end - t1, p1 * w_->enc[1].b.C);
+        dec1_l_[1].tensor = at(arena_end - t1, p1 * w_->dec1[1].b.C);
+        dec1_l_[1].dfn = at(arena_end - t1 - d1, p1 * 8);
+        frg_ = at(0, ip * 4);
+        fb_ = at(f4, ip * 2);
+        if (base) {
+            if ((arena_.size && arena_end > arena_.size) ||
+                off_tm < x || off_tm < f42 ||
+                (off_tm + tm > (dec1_l_[1].dfn.addr - base)) ||
+                (dec1_l_[1].dfn.addr + d1 > dec1_l_[1].tensor.addr) ||
+                (x + pool + attr > arena_end)) {
+                throw std::runtime_error("Dec0-Half-1P Arena zero-aliasing invariant violated");
+            }
+            if (slim_.enabled) {
+                const uint64_t enc0_pool_end = enc_l_[0].dfn_pool.addr + A(enc_l_[0].dfn_pool.size);
+                const uint64_t enc1_pool_end = enc_l_[1].dfn_pool.addr + A(enc_l_[1].dfn_pool.size);
+                const uint64_t dec2_end = dec1_l_[2].tensor.addr + A(dec1_l_[2].tensor.size);
+                const uint64_t enc1_dfn_end = enc_l_[1].dfn.addr + A(enc_l_[1].dfn.size);
+                const uint64_t dec2_dfn_end = dec1_l_[2].dfn.addr + A(dec1_l_[2].dfn.size);
+                const bool l2_in_place_ok = (l2_lay && v2_l2_inplace_ &&
+                                             dec1_l_[2].tensor.addr == enc_l_[2].tensor.addr &&
+                                             dec2_end <= enc_l_[1].pooled.addr);
+                if (enc_l_[1].tensor.addr != dec1_l_[1].tensor.addr ||
+                    enc_l_[1].tensor.size != p1 * 64 || dec1_l_[1].tensor.size != p1 * 64 ||
+                    enc0_pool_end > enc_l_[1].pooled.addr ||
+                    (!l2_in_place_ok && enc1_pool_end > dec1_l_[2].tensor.addr) ||
+                    dec2_end > dec1_l_[1].dfn.addr ||
+                    enc1_dfn_end > base + x || dec2_dfn_end > base + x) {
+                    throw std::runtime_error("Dec0-Half-1P + L1 slim Arena invariant violated");
+                }
+            }
+        }
+        return arena_end;
+    }
     const size_t xn = std::max({pool + attr, b + t1, d00 + d1 + t1, d01 + d1 + t1, t8 + t1});
-    enc_l_[0].dfn_pool = at(x, p0 / 4 * 8), attr_ = at(x + pool, p0 * 48);
+    enc_l_[0].dfn_pool = at(x, p0 / 4 * 8), attr_ = at(x + pool, p0 * attr_stride_px);
     enc_l_[1].tensor = at(x + xn - t1, p1 * w_->enc[1].b.C), dec1_l_[1].tensor = at(x + xn - t1, p1 * w_->dec1[1].b.C);
     dec1_l_[1].dfn = at(x + xn - t1 - d1, p1 * 8);
     dec0_l_[0].tensor = at(x, p0 * w_->dec0[0].b.C), dec0_l_[1].tensor = at(x, p1 * w_->dec0[1].b.C);
@@ -646,46 +797,108 @@ size_t Engine::fast_layout(I2 pad, size_t rp, size_t ip, uint64_t base) {
         const uint64_t dec0_0_end = dec0_l_[0].tensor.addr + A(dec0_l_[0].tensor.size);
         const uint64_t enc1_dfn_end = enc_l_[1].dfn.addr + A(enc_l_[1].dfn.size);
         const uint64_t dec2_dfn_end = dec1_l_[2].dfn.addr + A(dec1_l_[2].dfn.size);
+        const bool l2_in_place_ok = (l2_lay && v2_l2_inplace_ &&
+                                     dec1_l_[2].tensor.addr == enc_l_[2].tensor.addr &&
+                                     dec2_end <= enc_l_[1].pooled.addr);
         if (enc_l_[1].tensor.addr != dec1_l_[1].tensor.addr ||
             enc_l_[1].tensor.size != p1 * 64 || dec1_l_[1].tensor.size != p1 * 64 ||
             enc0_pool_end > enc_l_[1].pooled.addr ||
-            enc1_pool_end > dec1_l_[2].tensor.addr ||
+            (!l2_in_place_ok && enc1_pool_end > dec1_l_[2].tensor.addr) ||
             dec2_end > dec1_l_[1].dfn.addr ||
             dec1_l_[1].dfn.addr + d1 > dec1_l_[1].tensor.addr ||
             dec0_0_end > dec1_l_[1].dfn.addr ||
             enc1_dfn_end > base + x || dec2_dfn_end > base + x) {
-            throw std::runtime_error("ArmE-1P Arena zero-aliasing / in-place invariant violated");
+            throw std::runtime_error("L1 slim Arena zero-aliasing / in-place invariant violated");
         }
     }
-    const size_t f4 = A(ip * 4);
     frg_ = at(r1, ip * 4), fb_ = at(r1 + f4, ip * 2);
-    return std::max(x + xn, r1 + f4 + A(ip * 2));
+    return std::max(x + xn, r1 + f42);
 }
 
 void Engine::resize(I2 render, I2 output, I2 max_render) {
     I2 cap = {std::max({render.x, max_render.x, alloc_render_.x}),
               std::max({render.y, max_render.y, alloc_render_.y})};
     const bool out_changed = output.x != alloc_output_.x || output.y != alloc_output_.y;
-    const bool need_alloc = sized_.empty() || out_changed || sized_fast_ != fast_ ||
-                            cap.x > alloc_render_.x || cap.y > alloc_render_.y;
     const bool want_opt = want_hist_opt();
     const bool need_hist = out_changed || !history_sized() || sized_hist_opt_ != want_opt;
-    last_resize_allocated_ = need_alloc || need_hist;
     if (out_changed) {
         drop_display_history();
         drop_transparency_history();
-    } else if (need_alloc) {
-        nr_frame_ = ~0ull;
-        tl_last_ = to_last_ = false;
     }
     const bool render_changed = (render.x != render_.x || render.y != render_.y);
-    if (render_changed || need_alloc) deep_since_ = 0;
     render_ = render, output_ = output;
     deep_wrote_ = deep_wb_[0] = deep_wb_[1] = ~0ull;
     internal_ = {output.x * 3 / 2, output.y * 3 / 2};
     ds_ = half_up(internal_), ds2_ = half_up(ds_);
     pad_ = {(render.x + 31) & ~31, (render.y + 31) & ~31};
     const size_t rp = size_t(render.x) * render.y, ip = size_t(internal_.x) * internal_.y;
+    if (need_hist) {
+        for (auto& i : hist_img_) dev_->destroy(i);
+        for (auto& h : hist_) if (h.addr) dev_->destroy(h);
+        hist_opt_ = false;
+        if (want_opt) {
+            for (int i = 0; i < 2; ++i)
+                hist_img_[i] = dev_->create_rw_image(uint32_t(internal_.x), uint32_t(internal_.y), VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+            if (hist_img_[0].img && hist_img_[1].img) {
+                for (int i = 0; i < 2; ++i) {
+                    dev_->set_texture(uint32_t(i), hist_img_[i], hist_smp_);
+                    dev_->set_storage_image(uint32_t(i), hist_img_[i]);
+                }
+                hist_opt_ = true;
+            } else {
+                for (auto& i : hist_img_) dev_->destroy(i);
+            }
+        }
+        if (!hist_opt_) {
+            const bool use_batch = !dev_->creates_zeroed_buffers();
+            if (use_batch) dev_->begin_batch();
+            struct BatchScope {
+                Gpu* d;
+                ~BatchScope() {
+                    if (d) {
+                        try { d->end_batch(); } catch (...) {}
+                    }
+                }
+            } batch{use_batch ? dev_ : nullptr};
+            for (int i = 0; i < 2; ++i) hist_[i] = make(ip * 8);
+            batch.d = nullptr;
+            if (use_batch) dev_->end_batch();
+            for (int i = 0; i < 2; ++i) {
+                hist_img_[i] = dev_->alias_image(hist_[i], uint32_t(internal_.x), uint32_t(internal_.y), VK_FORMAT_R16G16B16A16_SFLOAT, 8);
+                if (hist_img_[i].img) dev_->set_texture(uint32_t(i), hist_img_[i], hist_smp_);
+            }
+        }
+        sized_hist_opt_ = want_opt;
+    }
+    const bool want_dec0 = want_dec0_half_layout_for(render, output, planned_edit_);
+    const bool want_l2 = want_v2_l2_layout();
+    const bool want_k32 = want_k32_attr_layout();
+    const bool layout_mode_changed =
+        sized_dec0_half_ != want_dec0 ||
+        sized_v2_l2_ != want_l2 ||
+        sized_k32_attr_ != want_k32 ||
+        sized_wide_attr_ != v2_wide_attr_seen_;
+    bool can_relayout_inplace = false;
+    if (fast_ && sized_fast_ && !sized_.empty() && !out_changed &&
+        cap.x <= alloc_render_.x && cap.y <= alloc_render_.y &&
+        !v2_arena_deferred_reclaim_ && layout_mode_changed && arena_.addr) {
+        const I2 apad_chk = {(cap.x + 31) & ~31, (cap.y + 31) & ~31};
+        const size_t arp_chk = size_t(cap.x) * cap.y;
+        const size_t need_arena = fast_layout_for(apad_chk, arp_chk, ip, 0, want_dec0, want_l2, want_k32);
+        if (arena_.size >= need_arena + 64) {
+            can_relayout_inplace = true;
+        }
+    }
+    const bool need_alloc = sized_.empty() || out_changed || sized_fast_ != fast_ ||
+                            (layout_mode_changed && !can_relayout_inplace) ||
+                            v2_arena_deferred_reclaim_ ||
+                            cap.x > alloc_render_.x || cap.y > alloc_render_.y;
+    last_resize_allocated_ = need_alloc || need_hist;
+    if (!out_changed && need_alloc) {
+        nr_frame_ = ~0ull;
+        tl_last_ = to_last_ = false;
+    }
+    if (render_changed || need_alloc || can_relayout_inplace) deep_since_ = 0;
     if (need_alloc) {
         for (auto& b : sized_) dev_->destroy(b);
         sized_.clear();
@@ -694,7 +907,8 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
         const I2 apad = {(cap.x + 31) & ~31, (cap.y + 31) & ~31};
         const size_t arp = size_t(cap.x) * cap.y;
         auto S = [&](size_t n) { Buffer b = make(n); sized_.push_back(b); return b; };
-        dev_->begin_batch();
+        const bool use_batch = !dev_->creates_zeroed_buffers();
+        if (use_batch) dev_->begin_batch();
         struct BatchScope {
             Gpu* d;
             ~BatchScope() {
@@ -702,9 +916,9 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
                     try { d->end_batch(); } catch (...) {}
                 }
             }
-        } batch{dev_};
+        } batch{use_batch ? dev_ : nullptr};
         if (fast_) {
-            arena_ = S(fast_layout(apad, arp, ip, 0));
+            arena_ = S(fast_layout_for(apad, arp, ip, 0, want_dec0, want_l2, want_k32));
         } else {
             for (int s = 0; s < 6; ++s) {
                 I2 z = shr(apad, s);
@@ -743,47 +957,25 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
         for (int i = 0; i < 6; ++i) p_enc_[i] = {};
         for (int i = 0; i < 5; ++i) p_dec0_[i] = p_dec1_[i] = {};
         batch.d = nullptr;
-        dev_->end_batch();
+        if (use_batch) dev_->end_batch();
         sized_fast_ = fast_;
+        sized_dec0_half_ = want_dec0;
+        sized_v2_l2_ = want_l2;
+        sized_k32_attr_ = want_k32;
+        sized_wide_attr_ = v2_wide_attr_seen_;
+        v2_dec0_layout_active_ = fast_ && want_dec0;
+        v2_l2_layout_active_ = fast_ && want_l2;
+        v2_arena_used_ = false;
+        v2_arena_deferred_reclaim_ = false;
+    } else if (can_relayout_inplace) {
+        sized_dec0_half_ = want_dec0;
+        sized_v2_l2_ = want_l2;
+        sized_k32_attr_ = want_k32;
+        sized_wide_attr_ = v2_wide_attr_seen_;
+        v2_dec0_layout_active_ = fast_ && want_dec0;
+        v2_l2_layout_active_ = fast_ && want_l2;
     }
-    if (need_hist) {
-        for (auto& i : hist_img_) dev_->destroy(i);
-        for (auto& h : hist_) if (h.addr) dev_->destroy(h);
-        hist_opt_ = false;
-        if (want_opt) {
-            for (int i = 0; i < 2; ++i)
-                hist_img_[i] = dev_->create_rw_image(uint32_t(internal_.x), uint32_t(internal_.y), VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
-            if (hist_img_[0].img && hist_img_[1].img) {
-                for (int i = 0; i < 2; ++i) {
-                    dev_->set_texture(uint32_t(i), hist_img_[i], hist_smp_);
-                    dev_->set_storage_image(uint32_t(i), hist_img_[i]);
-                }
-                hist_opt_ = true;
-            } else {
-                for (auto& i : hist_img_) dev_->destroy(i);
-            }
-        }
-        if (!hist_opt_) {
-            dev_->begin_batch();
-            struct BatchScope {
-                Gpu* d;
-                ~BatchScope() {
-                    if (d) {
-                        try { d->end_batch(); } catch (...) {}
-                    }
-                }
-            } batch{dev_};
-            for (int i = 0; i < 2; ++i) hist_[i] = make(ip * 8);
-            batch.d = nullptr;
-            dev_->end_batch();
-            for (int i = 0; i < 2; ++i) {
-                hist_img_[i] = dev_->alias_image(hist_[i], uint32_t(internal_.x), uint32_t(internal_.y), VK_FORMAT_R16G16B16A16_SFLOAT, 8);
-                if (hist_img_[i].img) dev_->set_texture(uint32_t(i), hist_img_[i], hist_smp_);
-            }
-        }
-        sized_hist_opt_ = want_opt;
-    }
-    if (fast_) fast_layout(pad_, rp, ip, arena_.addr);
+    if (fast_) fast_layout_for(pad_, rp, ip, arena_.addr, v2_dec0_layout_active_, v2_l2_layout_active_, sized_k32_attr_);
     if (cap_.enabled) {
         cap_.active_slot = -1;
         if ((need_alloc || need_hist) && cap_.io) {
@@ -857,6 +1049,95 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     const bool odd = (frame_ & 1) != 0;
     frame_lite_ = lite_on_ && lk_ && fast_;
     const I2 sh_enc = odd ? I2{6, 2} : I2{2, 6}, sh_a = odd ? I2{0, 4} : I2{4, 0}, sh_b = odd ? I2{4, 0} : I2{0, 4};
+    const bool dg = g.direct && direct_guides_ok();
+
+    // Unified pre-frame kernel & Arena eligibility resolution (BEFORE recording any GPU commands):
+    // guarantees Arena layout and dispatch NEVER disagree across Lite startup, late optional guides,
+    // DfnEdit, display_history, ONRCAP, or odd-resolution/supersampling frames (0 mid-frame throw).
+    static_assert(offsetof(Enc0AttrPC, ds) == 80 && offsetof(Enc0AttrPC, ds2) == 88 && offsetof(Enc0AttrPC, ds2_size) == 176,
+                  "Enc0AttrPC ds/ds2 offsets must match spirv_enc0_attr_no_ds2");
+    const std::string fx = sfx();
+    std::string attr_k = dg ? "d3d_enc0_attr_f" : "enc0_attr" + fx;
+    std::string stage_k = "enc0_stage_32_64" + fx;
+    const bool want_wide = f.depth_of_field || f.responsivity;
+    const bool has_opt_attr = want_wide || f.sss || f.color_before_transparency;
+    const bool v2_stock_enc2 = v2_active() && v2_stock_enc2_;
+    const bool v2_stock_enc3 = v2_active() && v2_stock_enc3_;
+    const bool v2_stock_dec0 = v2_active() && v2_stock_dec0_;
+    const bool v2_hfa_dec0 = v2_active() && v2_hfa_dec0_;
+    const bool v2_hfa_dec1_only = v2_active() && v2_hfa_dec1_only_;
+    const bool v2_enc2_relu = v2_active() && v2_enc2_relu_;
+    const bool v2_l0_mlp_relu = v2_active() && v2_l0_mlp_relu_;
+    const bool wide = want_wide && fast_ && K.has(attr_k + "_w") && K.has(stage_k + "_w");
+    if (wide) attr_k += "_w", stage_k += "_w";
+    if (v2_l0_mlp_relu && frame_lite_ && lk_ && lk_->has(stage_k + "_relu")) stage_k += "_relu";
+    const bool pair_lite = frame_lite_ && lk_ && lk_->has(attr_k) && lk_->has(stage_k);
+    const bool pair_e8 = pair_lite && fp8_ok_;
+    const std::string attr_k32s_k = dg ? "d3d_enc0_attr_f_k32steady" : "enc0_attr_f_k32steady";
+    std::string k32_k = "enc0_stage_32_64_k32" + fx;
+    if (v2_l0_mlp_relu && frame_lite_ && lk_ && lk_->has(k32_k + "_relu")) k32_k += "_relu";
+    const bool use_k32_steady = v2_k32_steady_ && pair_e8 && !has_opt_attr && !cap_.enabled &&
+                                embed_w_k32steady_.addr != 0 && lk_->has(attr_k32s_k) && lk_->has(k32_k);
+    const Kernel& attr_kernel = use_k32_steady ? (*lk_)[attr_k32s_k] : (pair_lite ? *lk_ : K)[attr_k];
+
+    const bool use_v2_l2_req = want_v2_l2_layout();
+    const bool use_v2_l3 = want_v2_l3_active();
+    const bool post_will_be_lite = frame_lite_ && fast_ && sampler_ && hist_img_[0].img && hist_img_[1].img &&
+                                   int64_t(f.render.x) * 3 <= int64_t(internal_.x) * 2 &&
+                                   int64_t(f.render.y) * 3 <= int64_t(internal_.y) * 2 &&
+                                   lk_ && lk_->has("post_f");
+    const bool can_dec0_half = v2_dec0_half_ && !v2_stock_dec0 && post_will_be_lite && !cap_.enabled &&
+                               edit == DfnEdit::none && !display_history() &&
+                               lk_->has(v2_dec0_kernel()) && v2_dec0_wb_.addr != 0;
+
+    if (fast_) {
+        bool need_relayout = false;
+        if (v2_dec0_layout_active_ && !can_dec0_half) {
+            v2_dec0_layout_active_ = false;
+            sized_dec0_half_ = false;
+            planned_edit_ = edit;
+            need_relayout = true;
+        }
+        if (v2_l2_layout_active_ && !use_v2_l2_req) {
+            v2_l2_layout_active_ = false;
+            sized_v2_l2_ = false;
+            need_relayout = true;
+        }
+        if (pair_e8 && !use_k32_steady && sized_k32_attr_) {
+            v2_wide_attr_seen_ = true;
+            sized_k32_attr_ = false;
+            need_relayout = true;
+        }
+        if (need_relayout) {
+            const I2 apad = {(alloc_render_.x + 31) & ~31, (alloc_render_.y + 31) & ~31};
+            const size_t arp = size_t(alloc_render_.x) * alloc_render_.y;
+            const size_t rp = size_t(f.render.x) * f.render.y;
+            const size_t ip = size_t(internal_.x) * internal_.y;
+            const size_t need_bytes = fast_layout_for(apad, arp, ip, 0,
+                                                      v2_dec0_layout_active_, v2_l2_layout_active_, sized_k32_attr_);
+            if (arena_.size < need_bytes) {
+                if (!v2_arena_used_) {
+                    for (auto it = sized_.begin(); it != sized_.end(); ++it) {
+                        if (it->addr == arena_.addr) {
+                            dev_->destroy(*it);
+                            sized_.erase(it);
+                            break;
+                        }
+                    }
+                } else {
+                    v2_arena_deferred_reclaim_ = true;
+                }
+                arena_ = make(need_bytes);
+                sized_.push_back(arena_);
+            }
+            if (!v2_arena_deferred_reclaim_) sized_wide_attr_ = v2_wide_attr_seen_;
+            fast_layout_for(pad_, rp, ip, arena_.addr,
+                            v2_dec0_layout_active_, v2_l2_layout_active_, sized_k32_attr_);
+        }
+    }
+    const bool use_v2_l2 = v2_l2_layout_active_ && use_v2_l2_req;
+    const bool use_v2_dec0 = v2_dec0_layout_active_ && can_dec0_half;
+
     if (clear_post_state) {
         memcpy(prev_w2v_, f.world_to_view, sizeof prev_w2v_);
         memcpy(prev_v2c_, f.view_to_clip, sizeof prev_v2c_);
@@ -884,11 +1165,10 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     auto blk = enc0_block(bi);
     if (clear_post_state) d.fill(expo_[old], 0, 4, 0);
     d.update(prm_, 0, kBlockBytes, blk.data());
-    const bool dg = g.direct && direct_guides_ok();
     if (dg) d.update(gtab_, 0, sizeof(GuideTable), g.direct);
     // the small levels (enc2 .. dec2_1) on row flags instead of barriers (the _fl kernels), while level 2 has at most
     // 240 window rows (onr_flow.glsl FLOW_ROWS; the shifts add at most one)
-    bool flow = flow_on_ && fast_ && (pad_.y >> 2) / 8 + 1 <= 240;
+    bool flow = flow_on_ && fast_ && !use_v2_l2 && !use_v2_l3 && (pad_.y >> 2) / 8 + 1 <= 240;
     for (const auto& n : flow_kernel_names()) flow = flow && K.has(n);
     // the deep levels from an earlier frame (set_deep): reuse skips them this frame, late reads the previous frame's
     const int DL = deep_level_;
@@ -906,7 +1186,8 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
             }
         } else if (deep_mode_ == 5) {
             if (!p_enc_[DL].tensor.addr) {
-                auto add_b = [&](size_t bytes) { Buffer b = dev_->create(bytes); sized_.push_back(b); return b; };
+                uint64_t m5_bytes = 0;
+                auto add_b = [&](size_t bytes) { Buffer b = dev_->create(bytes); sized_.push_back(b); m5_bytes += uint64_t(b.size); return b; };
                 for (int s = DL; s <= 5; ++s) {
                     const I2 z = shr(apad, s);
                     const size_t px = size_t(z.x) * z.y;
@@ -920,9 +1201,14 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
                 for (int l = DL; l <= 4; ++l) {
                     const I2 z = shr(apad, l);
                     const size_t px = size_t(z.x) * z.y;
-                    p_dec0_[l].tensor = add_b(px * W.dec0[l].b.C + 64);
+                    p_dec0_[l].tensor = (l == 3 && use_v2_l3) ? Buffer{} : add_b(px * W.dec0[l].b.C + 64);
                     p_dec1_[l].tensor = add_b(px * W.dec1[l].b.C + 64);
                     p_dec1_[l].dfn = add_b(px * 8 + 64);
+                }
+                if (use_v2_l2 || use_v2_l3 || v2_deep_relu_) {
+                    diag_log("[openrr v2] Mode 5 lazy persistent alloc=%llu B (DL=%d p_dec0_3=%d b1p_bytes=%llu)",
+                             (unsigned long long)m5_bytes, DL, (DL <= 3 && !use_v2_l3) ? 1 : 0,
+                             (unsigned long long)last_b1p_bytes_);
                 }
                 deep_wrote_ = ~0ull;
             }
@@ -959,22 +1245,6 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     } else if (flow) {
         d.fill(flow_, 0, 10 * 1280 * 4, 0);
     }
-
-    // Resolve the exact enc0_attr / enc0_stage_32_64 kernels for this frame before launch 0 so pooled_history2
-    // is skipped strictly according to the selected enc0_attr kernel object's LT_ATTR_NODS2 capability.
-    static_assert(offsetof(Enc0AttrPC, ds) == 80 && offsetof(Enc0AttrPC, ds2) == 88 && offsetof(Enc0AttrPC, ds2_size) == 176,
-                  "Enc0AttrPC ds/ds2 offsets must match spirv_enc0_attr_no_ds2");
-    const std::string fx = sfx();
-    std::string attr_k = dg ? "d3d_enc0_attr_f" : "enc0_attr" + fx;
-    std::string stage_k = "enc0_stage_32_64" + fx;
-    const bool want_wide = f.depth_of_field || f.responsivity;
-    const bool wide = want_wide && fast_ && K.has(attr_k + "_w") && K.has(stage_k + "_w");
-    if (wide) attr_k += "_w", stage_k += "_w";
-    // Native OCP E4M3 attributes (_lt/_lx) share a 48 B layout across normal and wide paths.
-    // Pair writer/reader kernel sets so a partial lk_ never mixes E4M3 and e5m3 records.
-    const bool pair_lite = frame_lite_ && lk_ && lk_->has(attr_k) && lk_->has(stage_k);
-    const bool pair_e8 = pair_lite && fp8_ok_;
-    const Kernel& attr_kernel = (pair_lite ? *lk_ : K)[attr_k];
 
     // launches 0 and 1: DownsampledHistory2 and the exposure (one dispatch; its last block leaves acc_ at +0)
     // Skip pooled_history2 only when the selected enc0_attr kernel object was compiled with LT_ATTR_NODS2
@@ -1017,37 +1287,40 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
             a.attr = attr_wide_.addr;
         }
     }
-    const std::string k32_k = "enc0_stage_32_64_k32" + fx;
-    const bool reset_k32 = reset_net && pair_e8 && !wide && lk_->has(k32_k) && !f.sss && !f.color_before_transparency && !f.depth_of_field && !f.responsivity;
+    const bool reset_k32 = !use_k32_steady && reset_net && pair_e8 && !wide && lk_->has(k32_k) && !f.sss && !f.color_before_transparency && !f.depth_of_field && !f.responsivity;
     if (reset_k32) a.hist_off |= 4u;
     const uint32_t attr_wg = attr_kernel.local_size_x ? attr_kernel.local_size_x : 64u;
     d.dispatch(attr_kernel, &a, sizeof a, div_up(uint32_t(pad_.x * pad_.y), attr_wg), 1);
     d.barrier();
     if (cap_.enabled) {
         const Buffer& cap_attr_src = (wide && !pair_e8) ? attr_wide_ : attr_;
-        const uint32_t cap_attr_stride = pair_e8 ? (reset_k32 ? 32u : 48u) : (fast_ ? (wide ? 64u : 48u) : 96u);
-        const uint32_t cap_attr_bytes = pair_e8 ? uint32_t(size_t(pad_.x) * pad_.y * (reset_k32 ? 32u : 48u))
+        const uint32_t cap_attr_stride = pair_e8 ? ((reset_k32 || use_k32_steady) ? 32u : 48u) : (fast_ ? (wide ? 64u : 48u) : 96u);
+        const uint32_t cap_attr_bytes = pair_e8 ? uint32_t(size_t(pad_.x) * pad_.y * ((reset_k32 || use_k32_steady) ? 32u : 48u))
                                                 : (fast_ ? uint32_t(size_t(pad_.x) * pad_.y * (wide ? 64u : 48u))
                                                          : uint32_t(size_t(f.render.x) * f.render.y * 96u));
-        cap_begin_frame(f, reset_post, pair_e8, wide, reset_k32, cap_attr_src, cap_attr_stride, cap_attr_bytes, cur, old);
+        cap_begin_frame(f, reset_post, pair_e8, wide, reset_k32 || use_k32_steady, cap_attr_src, cap_attr_stride, cap_attr_bytes, cur, old);
     }
     {
         const StageWeights& s = W.enc[0];
         const StageBufs& b = enc_[0];
         Enc0StagePC e{};
-        e.s = EncStagePC{block_pc(s, b, 0, enc_l_[0].tensor.addr, pad_, sh_enc), b.dfn_w.addr, b.dfn_b.addr, embed_w_.addr, embed_b_.addr,
+        e.s = EncStagePC{block_pc(s, b, 0, enc_l_[0].tensor.addr, pad_, sh_enc), b.dfn_w.addr, b.dfn_b.addr,
+                         use_k32_steady ? embed_w_k32steady_.addr : embed_w_.addr,
+                         (use_k32_steady && embed_b_k32steady_.addr) ? embed_b_k32steady_.addr : embed_b_.addr,
                          img_.addr, enc_l_[0].dfn.addr, enc_l_[0].dfn_pool.addr, 0, s.s_dfn, I2{}};
-        e.attr = (wide && !pair_e8) ? attr_wide_.addr : attr_.addr, e.lut = lut_.addr, e.frame8 = uint32_t(frame_ % 8), e.img_h = f.render.y, e.img_w = f.render.x;
-        d.dispatch((pair_lite ? *lk_ : K)[reset_k32 ? k32_k : stage_k], &e, sizeof e, windows(e.s.b), 1);
+        e.attr = a.attr, e.lut = lut_.addr, e.frame8 = uint32_t(frame_ % 8), e.img_h = f.render.y, e.img_w = f.render.x;
+        d.dispatch((pair_lite ? *lk_ : K)[(reset_k32 || use_k32_steady) ? k32_k : stage_k], &e, sizeof e, windows(e.s.b), 1);
         d.barrier();
     }
     // enc1..enc5
     const bool deep = frame_lite_ && deep_on_ && deep_mode_;
     const bool deep_half = deep && (deep_mode_ == 5);
-    const bool use_hfa = frame_lite_ && headfa_4dec_ && lk_;
+    const bool use_hfa = frame_lite_ && (headfa_4dec_ || v2_hfa_dec0) && lk_;
     const bool use_slim = frame_lite_ && slim_.enabled;
-    if (use_slim && (!lk_ || !lk_->has("enc_slim_1p_4w") || !lk_->has("dec_slim_1p_4w_nolf"))) {
-        throw std::runtime_error("ArmE-1P slim weights active but slim kernels are not loaded");
+    const char* slim_enc_k = v2_l1_qk_ ? "enc_slim_1p_4w_shqk" : "enc_slim_1p_4w";
+    const char* slim_dec_k = v2_l1_qk_ ? "dec_slim_1p_4w_nolf_shqk" : "dec_slim_1p_4w_nolf";
+    if (use_slim && (!lk_ || !lk_->has(slim_enc_k) || !lk_->has(slim_dec_k))) {
+        throw std::runtime_error("L1 slim slim weights active but slim kernels are not loaded");
     }
     const bool odd_frame = (frame_ & 1u) != 0u;
     auto half_patch = [&](EncBlockPC& b, int* out_rows = nullptr) -> uint32_t {
@@ -1069,7 +1342,9 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     auto enc_k = [&](int s, bool fl) {
         const StageWeights& sw = W.enc[s];
         const StageBufs& b = enc_[s];
-        const Level& lo = (deep_half && (s - 1) >= DL) ? p_enc_[s - 1] : enc_l_[s - 1];
+        // When L2-1P runs full-frame at s==2, its outputs reside in transient enc_l_[2] even at DL==2.
+        const bool prev_is_v2_l2 = (s == 3 && use_v2_l2 && !v2_stock_enc2);
+        const Level& lo = (!prev_is_v2_l2 && deep_half && (s - 1) >= DL) ? p_enc_[s - 1] : enc_l_[s - 1];
         const Level& dst = (deep_half && s >= DL) ? p_enc_[s] : enc_l_[s];
         uint64_t x = s == 1 ? lo.tensor.addr : lo.pooled.addr;
         EncStagePC p{block_pc(sw, b, x, dst.tensor.addr, shr(pad_, s), s == 5 ? sh_a : sh_enc), b.dfn_w.addr, b.dfn_b.addr,
@@ -1078,7 +1353,10 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         if (fl) p.b.mask = flow_.addr;
         if (deep && deep_mode_ <= 3 && DL == 5 && s == 5) p.b.y = deep_t_[dw].addr, p.dfn_out = deep_d_[dw].addr;
         const uint32_t groups = (deep_half && s >= DL) ? half_patch(p.b) : windows(p.b);
-        run(d, "enc_stage_" + dims(sw.b) + "_" + std::to_string(sw.Co) + (fl ? "_fl" : fx), &p, sizeof p, groups);
+        std::string kn = "enc_stage_" + dims(sw.b) + "_" + std::to_string(sw.Co) + (fl ? "_fl" : fx);
+        if (v2_enc2_relu && frame_lite_ && !fl && s == 2 && lk_ && lk_->has(kn + "_relu")) kn += "_relu";
+        if (v2_deep_relu_ && frame_lite_ && !fl && s >= 4 && lk_ && lk_->has(kn + "_relu")) kn += "_relu";
+        run(d, kn, &p, sizeof p, groups);
     };
     // decN_0 over the tensor bt of the level below, decN_1 over its DFN image bd
     auto up_k = [&](int l, bool fl, uint64_t bt) {
@@ -1103,6 +1381,8 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         if (deep_half && l >= DL && half_active && l >= 1) u.live_h = rows;
         std::string kn = "dec_up_" + dims(s0.b) + "_" + std::to_string(s0.Cp) + (fl ? "_fl" : fx);
         if (use_hfa && !fl && l <= 1 && lk_->has(kn + "_hfa")) kn += "_hfa";
+        if (v2_l0_mlp_relu && frame_lite_ && !fl && l == 0 && lk_ && lk_->has(kn + "_relu")) kn += "_relu";
+        if (v2_deep_relu_ && frame_lite_ && !fl && l >= 4 && lk_ && lk_->has(kn + "_relu")) kn += "_relu";
         run(d, kn, &u, sizeof u, groups);
     };
     auto dfn_k = [&](int l, bool fl, uint64_t bd) {
@@ -1118,7 +1398,10 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         p.below = bd, p.skip = skip_d, p.dfn_out = dst_d;
         p.lo_size = shr(z, 1), p.s_dfn = s1.s_dfn, p.out_h = l ? z.y : f.render.y;
         std::string kn = (l ? "dec_dfn_" : "dec_head_") + dims(s1.b) + (fl ? "_fl" : fx);
-        if (use_hfa && !fl && l <= 1 && lk_->has(kn + "_hfa")) kn += "_hfa";
+        const bool use_hfa_dfn = use_hfa || (frame_lite_ && v2_hfa_dec1_only && l == 0 && lk_);
+        if (use_hfa_dfn && !fl && l <= 1 && lk_->has(kn + "_hfa")) kn += "_hfa";
+        if (v2_l0_mlp_relu && frame_lite_ && !fl && l == 0 && lk_ && lk_->has(kn + "_relu")) kn += "_relu";
+        if (v2_deep_relu_ && frame_lite_ && !fl && l >= 4 && lk_ && lk_->has(kn + "_relu")) kn += "_relu";
         if (!l) {
             p.ajab = ajab_.addr, p.mvf = mvf_.addr, p.hidden = hidden_[cur].addr, p.aniso = aniso_.addr;
             p.k_scale = W.head_k_scale, p.k_tanh = W.head_k_tanh, p.out_w = f.render.x;
@@ -1145,7 +1428,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     int l_next = 4;
     uint64_t bt = (deep_half && 5 >= DL) ? p_enc_[5].tensor.addr : enc_l_[5].tensor.addr;
     uint64_t bd = (deep_half && 5 >= DL) ? p_enc_[5].dfn.addr : enc_l_[5].dfn.addr;
-    if (late && DL == 4 && deep_pair_) {
+    if (late && DL == 4 && deep_pair_ && !use_v2_l2 && !use_v2_l3) {
         // the deep levels beside the two decoder levels above them, which read the previous frame's level 4: no kernel of
         // a pair reads what the other writes, so each pair runs without a barrier inside (the deep one launched first)
         for (int s = 1; s <= 3; ++s) {
@@ -1158,7 +1441,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         dfn_k(4, false, bd), dfn_k(2, false, dec1_l_[3].dfn.addr), d.barrier();
         bt = dec1_l_[2].tensor.addr, bd = dec1_l_[2].dfn.addr;
         l_next = 1;
-    } else if (late && DL == 5 && deep_pair_) {
+    } else if (late && DL == 5 && deep_pair_ && !use_v2_l2 && !use_v2_l3) {
         // enc5 beside dec4_0, which reads the previous frame's enc5 (dec4_1 too)
         for (int s = 1; s <= 4; ++s) {
             if (s == 1 && use_slim) record_slim_enc1(d, odd_frame);
@@ -1176,6 +1459,16 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
                 record_slim_enc1(d, odd_frame);
                 continue;
             }
+            if (s == 2 && use_v2_l2 && !v2_stock_enc2) {
+                record_v2_enc2(d, odd_frame);
+                continue;
+            }
+            if (s == 3 && use_v2_l3 && !v2_stock_enc3) {
+                const bool l3_persist = deep_half && 3 >= DL;
+                const Level& l2_src = (!(use_v2_l2 && !v2_stock_enc2) && deep_half && 2 >= DL) ? p_enc_[2] : enc_l_[2];
+                record_v2_enc3(d, odd_frame, l2_src, l3_persist, l3_persist && half_active && v2_l3_mode_ == 1);
+                continue;
+            }
             const bool fl = flow && s >= 2;
             enc_k(s, fl);
             // before a skipped level the decoder no longer waits for this one through the levels between: a barrier
@@ -1189,10 +1482,32 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
             if (l == DL) bt = deep_t_[dr].addr, bd = deep_d_[dr].addr;
             continue;
         }
+        if (l == 3 && use_v2_l3) {
+            const bool l3_persist = deep_half && 3 >= DL;
+            const bool deep_save = deep && deep_mode_ <= 3 && DL == 3;
+            record_v2_dec3(d, bt, bd, l3_persist, l3_persist && half_active && v2_l3_mode_ == 1,
+                           deep_save ? deep_t_[dw].addr : 0ull, deep_save ? deep_d_[dw].addr : 0ull);
+            bt = deep_save ? deep_t_[drt].addr : (l3_persist ? p_dec1_[3].tensor.addr : dec1_l_[3].tensor.addr);
+            bd = deep_save ? deep_d_[drd].addr : (l3_persist ? p_dec1_[3].dfn.addr : dec1_l_[3].dfn.addr);
+            continue;
+        }
+        if (l == 2 && use_v2_l2) {
+            record_v2_dec2(d, bt, bd);
+            bt = dec1_l_[2].tensor.addr;
+            bd = dec1_l_[2].dfn.addr;
+            continue;
+        }
         if (l == 1 && use_slim) {
             record_slim_dec1(d, odd_frame, bt, bd);
             bt = dec1_l_[1].tensor.addr;
             bd = dec1_l_[1].dfn.addr;
+            continue;
+        }
+        if (l == 0 && use_v2_dec0) {
+            tile_late_ = false;
+            tile16_ = true;
+            record_v2_dec0_half(d, bt, bd, dfn_out ? dec1_l_[0].dfn.addr : 0ull, cur);
+            d.barrier();
             continue;
         }
         const bool fl = flow && l >= 2;
@@ -1210,6 +1525,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         DfnExportPC e{dec1_l_[0].dfn.addr, blk_.addr, dfn_out, f.render, pad_.x, dfn_pitch, dfn_half ? 1u : 0u};
         d.dispatch((frame_lite_ && lk_->has("dfn_export") ? *lk_ : K)["dfn_export"], &e, sizeof e, div_up(f.render.x, 16), div_up(f.render.y, 16));
     }
+    v2_arena_used_ = true;
 }
 
 void Engine::record_post(const EngineFrame& f, uint64_t out, DfnEdit edit, const DfnImport& in) {
@@ -2424,6 +2740,21 @@ std::wstring get_slim_weights_env_path() {
     return {};
 }
 
+std::wstring get_v2_weights_env_path() {
+#ifdef OPENRR_DEV_SAFETENSORS
+#ifdef _WIN32
+    if (const wchar_t* w = _wgetenv(L"ONR_RR_V2_WEIGHTS"); w && *w) {
+        return std::wstring(w);
+    }
+#else
+    if (const char* s = std::getenv("ONR_RR_V2_WEIGHTS"); s && *s) {
+        return std::filesystem::path(s).wstring();
+    }
+#endif
+#endif
+    return {};
+}
+
 std::string slim_path_to_u8(const std::filesystem::path& p) {
     const auto u8 = p.u8string();
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
@@ -2443,6 +2774,10 @@ void Engine::diag_log(const char* fmt, ...) const {
 
 bool Engine::slim_env_enabled() {
     return !get_slim_weights_env_path().empty();
+}
+
+bool Engine::v2_weights_env_enabled() {
+    return !get_v2_weights_env_path().empty();
 }
 
 std::vector<std::string> Engine::slim_required_stems() {
@@ -2470,7 +2805,7 @@ bool Engine::slim_init_weights() {
     if (sw.header.c_dim != 64 || sw.header.num_heads != 2 || sw.header.mlp_hid != 96 ||
         sw.lf_on || (sw.header.flags & kSlimFlagOnePass) == 0u ||
         sw.header.shift_dec_even != 0 || sw.header.shift_dec_odd != 0) {
-        last_init_error_ = "[openrr slim] ERROR: unsupported ONRSLIM1 profile (production runtime supports ArmE-1P C=64, H=2, hid=96, LF-off, dec_shift=0)";
+        last_init_error_ = "[openrr slim] ERROR: unsupported ONRSLIM1 profile (production runtime supports L1 slim C=64, H=2, hid=96, LF-off, dec_shift=0)";
         diag_log("%s", last_init_error_.c_str());
         return false;
     }
@@ -2577,10 +2912,12 @@ void Engine::record_slim_enc1(Gpu& d, bool odd) {
         slim_w_.enc_rpb, slim_w_.enc_w_proj, slim_w_.enc_b_proj,
         slim_w_.enc_w_fc1, slim_w_.enc_b_fc1, slim_w_.enc_w_fc2, slim_w_.enc_b_fc2,
         slim_w_.enc_w_dfn, slim_w_.enc_b_dfn, slim_w_.enc_w_mrg_out, slim_w_.enc_b_mrg_out,
-        sz0, sz1, sz2, sh, nwx, nwy, slim_.hid, kSlimSdfnEnc1, 0u
+        sz0, sz1, sz2, sh, nwx, nwy, slim_.hid, v2_scales_.s_dfn_enc1, 0u
     };
     const uint32_t groups = uint32_t(((nwx + 1) / 2) * ((nwy + 1) / 2));
-    lk_->run(d, "enc_slim_1p_4w", &pc, sizeof pc, groups);
+    const char* kn = v2_l1_qk_ ? "enc_slim_1p_4w_shqk" : "enc_slim_1p_4w";
+    if (!lk_ || !lk_->has(kn)) throw std::runtime_error(std::string("missing slim kernel: ") + kn);
+    lk_->run(d, kn, &pc, sizeof pc, groups);
     d.barrier();
 }
 
@@ -2588,7 +2925,7 @@ void Engine::record_slim_dec1(Gpu& d, bool odd, uint64_t bt, uint64_t bd) {
     const I2 sz1 = shr(pad_, 1), sz2 = shr(pad_, 2);
     const size_t p1 = size_t(sz1.x) * sz1.y;
     const int32_t sh = odd ? int32_t(slim_.shift_dec_odd) : int32_t(slim_.shift_dec_even);
-    if (sh != 0) throw std::runtime_error("ArmE-1P requires shift_dec == 0");
+    if (sh != 0) throw std::runtime_error("L1 slim requires shift_dec == 0");
     const uint64_t dec2_bytes = size_t(sz2.x) * sz2.y * 96;
     const uint64_t dec2_dfn_bytes = size_t(sz2.x) * sz2.y * 8;
     const uint64_t dfn_bytes = p1 * 8;
@@ -2601,7 +2938,7 @@ void Engine::record_slim_dec1(Gpu& d, bool odd, uint64_t bt, uint64_t bd) {
         iv_ov(bd, bd + dec2_dfn_bytes, dec1_l_[1].tensor.addr, dec1_l_[1].tensor.addr + top_bytes) ||
         iv_ov(bd, bd + dec2_dfn_bytes, enc_l_[1].dfn.addr, enc_l_[1].dfn.addr + dfn_bytes) ||
         (dec1_l_[1].dfn.addr + dfn_bytes > dec1_l_[1].tensor.addr)) {
-        throw std::runtime_error("DecL1ArmE-1P runtime physical-interval invariant violated");
+        throw std::runtime_error("DecL1Slim runtime physical-interval invariant violated");
     }
     SlimDec1pPC pc{
         bt, dec1_l_[1].tensor.addr, 0ull,
@@ -2610,11 +2947,839 @@ void Engine::record_slim_dec1(Gpu& d, bool odd, uint64_t bt, uint64_t bd) {
         slim_w_.dec_rpb, slim_w_.dec_w_proj, slim_w_.dec_b_proj,
         slim_w_.dec_w_fc1, slim_w_.dec_b_fc1, slim_w_.dec_w_fc2, slim_w_.dec_b_fc2,
         slim_w_.dec_w_dfn, slim_w_.dec_b_dfn,
-        sz2, sz1, slim_.hid, kSlimSSkip, kSlimSdfnDec1, 0u
+        sz2, sz1, slim_.hid, v2_scales_.s_skip_dec1, v2_scales_.s_dfn_dec1, 0u
     };
     const uint32_t groups = uint32_t((sz1.x / 8) * (sz1.y / 8));
-    lk_->run(d, "dec_slim_1p_4w_nolf", &pc, sizeof pc, groups);
+    const char* kn = v2_l1_qk_ ? "dec_slim_1p_4w_nolf_shqk" : "dec_slim_1p_4w_nolf";
+    if (!lk_ || !lk_->has(kn)) throw std::runtime_error(std::string("missing slim kernel: ") + kn);
+    lk_->run(d, kn, &pc, sizeof pc, groups);
     d.barrier();
+}
+
+namespace {
+
+int v2_parse_env_int(const char* name) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return 0;
+    return std::atoi(s);
+}
+
+bool env_flag_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0;
+}
+
+// Deterministic SplitMix64 + Box-Muller Gaussian generator for realistic non-zero E4M3/FP16 benchmark weights.
+struct V2DetRng {
+    uint64_t state;
+    bool has_spare = false;
+    double spare = 0.0;
+
+    explicit V2DetRng(uint64_t seed) : state(seed) {}
+
+    uint64_t next_u64() {
+        uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        return z ^ (z >> 31);
+    }
+
+    double next_u01() {
+        // Strictly in (0, 1) to keep log() finite.
+        const uint64_t r = next_u64() >> 11;
+        return (double(r) + 0.5) * (1.0 / 9007199254740992.0);
+    }
+
+    float next_gauss(float mean, float stddev) {
+        if (has_spare) {
+            has_spare = false;
+            return float(mean + stddev * spare);
+        }
+        const double u1 = next_u01();
+        const double u2 = next_u01();
+        const double mag = std::sqrt(-2.0 * std::log(u1));
+        const double ang = 6.28318530717958647692 * u2;
+        spare = mag * std::sin(ang);
+        has_spare = true;
+        return float(mean + stddev * (mag * std::cos(ang)));
+    }
+};
+
+// Canonical byte offsets (must match gpu/shaders/include/onr_slim_v2.glsl).
+constexpr size_t kOffL2eWQkv    = 0;
+constexpr size_t kOffL2eBQkv    = 27648;
+constexpr size_t kOffL2eRpb     = 28416;
+constexpr size_t kOffL2eWProj   = 29952;
+constexpr size_t kOffL2eBProj   = 39168;
+constexpr size_t kOffL2eWFc1    = 39424;
+constexpr size_t kOffL2eBFc1    = 67072;
+constexpr size_t kOffL2eWFc2    = 67840;
+constexpr size_t kOffL2eBFc2    = 81664;
+constexpr size_t kOffL2eWDfn    = 81920;
+constexpr size_t kOffL2eBDfn    = 83456;
+constexpr size_t kOffL2eWMrgOut = 83712;
+constexpr size_t kOffL2eBMrgOut = 132864;
+constexpr size_t kSizeL2eBlob   = 133120;
+
+constexpr size_t kOffL2dWUp     = 0;
+constexpr size_t kOffL2dBUp     = 49152;
+constexpr size_t kOffL2dWQkv    = 49920;
+constexpr size_t kOffL2dBQkv    = 77568;
+constexpr size_t kOffL2dRpb     = 78336;
+constexpr size_t kOffL2dWProj   = 79872;
+constexpr size_t kOffL2dBProj   = 89088;
+constexpr size_t kOffL2dWFc1    = 89344;
+constexpr size_t kOffL2dBFc1    = 116992;
+constexpr size_t kOffL2dWFc2    = 117760;
+constexpr size_t kOffL2dBFc2    = 131584;
+constexpr size_t kOffL2dWDfn    = 131840;
+constexpr size_t kOffL2dBDfn    = 133376;
+constexpr size_t kSizeL2dBlob   = 133632;
+
+constexpr size_t kOffL3eWQkv    = 0;
+constexpr size_t kOffL3eBQkv    = 49152;
+constexpr size_t kOffL3eRpb     = 49920;
+constexpr size_t kOffL3eWProj   = 51968;
+constexpr size_t kOffL3eBProj   = 68352;
+constexpr size_t kOffL3eWFc1    = 68608;
+constexpr size_t kOffL3eBFc1    = 117760;
+constexpr size_t kOffL3eWFc2    = 118528;
+constexpr size_t kOffL3eBFc2    = 143104;
+constexpr size_t kOffL3eWDfn    = 143360;
+constexpr size_t kOffL3eBDfn    = 145408;
+constexpr size_t kOffL3eWMrgOut = 145664;
+constexpr size_t kOffL3eBMrgOut = 227584;
+constexpr size_t kSizeL3eBlob   = 228096;
+
+constexpr size_t kOffL3dWUp     = 0;
+constexpr size_t kOffL3dBUp     = 81920;
+constexpr size_t kOffL3dWQkv    = 82944;
+constexpr size_t kOffL3dBQkv    = 132096;
+constexpr size_t kOffL3dRpb     = 132864;
+constexpr size_t kOffL3dWProj   = 134912;
+constexpr size_t kOffL3dBProj   = 151296;
+constexpr size_t kOffL3dWFc1    = 151552;
+constexpr size_t kOffL3dBFc1    = 200704;
+constexpr size_t kOffL3dWFc2    = 201472;
+constexpr size_t kOffL3dBFc2    = 226048;
+constexpr size_t kOffL3dWDfn    = 226304;
+constexpr size_t kOffL3dBDfn    = 228352;
+constexpr size_t kSizeL3dBlob   = 228608;
+
+void v2_fill_e4m3_gauss(uint8_t* dst, size_t n, float stddev, V2DetRng& rng, size_t& nz_out) {
+    for (size_t i = 0; i < n; ++i) {
+        const float v = std::clamp(rng.next_gauss(0.0f, stddev), -4.0f, 4.0f);
+        const uint8_t code = e4m3_rne(f2h(v));
+        if ((code & 0x7fu) == 0x7fu) throw std::runtime_error("v2_fill_e4m3_gauss produced NaN code");
+        dst[i] = code;
+        if ((code & 0x7fu) != 0u) ++nz_out;
+    }
+}
+
+void v2_fill_f16_gauss(uint8_t* dst, size_t count, float mean, float stddev, V2DetRng& rng) {
+    uint16_t* p = reinterpret_cast<uint16_t*>(dst);
+    for (size_t i = 0; i < count; ++i) {
+        const float v = std::clamp(rng.next_gauss(mean, stddev), -4.0f, 4.0f);
+        const uint16_t h = f2h(v);
+        if ((h & 0x7c00u) == 0x7c00u) throw std::runtime_error("v2_fill_f16_gauss produced non-finite fp16");
+        p[i] = h;
+    }
+}
+
+void v2_fill_rpb_gauss(uint8_t* dst, size_t heads, V2DetRng& rng) {
+    uint16_t* p = reinterpret_cast<uint16_t*>(dst);
+    for (size_t h = 0; h < heads; ++h) {
+        for (size_t r = 0; r < 16; ++r) {
+            for (size_t c = 0; c < 16; ++c) {
+                const float mean = (r == c) ? 0.55f : 0.15f;
+                const float v = std::clamp(rng.next_gauss(mean, 0.25f), -3.0f, 3.0f);
+                p[h * 256 + r * 16 + c] = f2h(v);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+#ifdef OPENRR_DEV_SAFETENSORS
+bool Engine::v2_dec0_half_env_enabled() { return env_flag_on("ONR_RR_V2_DEC0_HALF"); }
+
+uint32_t Engine::v2_dec0_hid_env() {
+    const char* v = std::getenv("ONR_RR_V2_DEC0_HID");
+    if (v && std::atoi(v) == 64) return 64u;
+    return 96u;
+}
+
+bool Engine::v2_k32_steady_env_enabled() { return env_flag_on("ONR_RR_V2_K32_STEADY"); }
+
+bool Engine::v2_l1_qk_env_enabled() { return env_flag_on("ONR_RR_V2_L1_QK"); }
+
+static bool v2_parse_env_bool_default(const char* name, bool def) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return def;
+    return std::atoi(s) != 0;
+}
+#else
+bool Engine::v2_dec0_half_env_enabled() { return false; }
+uint32_t Engine::v2_dec0_hid_env() { return 96u; }
+bool Engine::v2_k32_steady_env_enabled() { return false; }
+bool Engine::v2_l1_qk_env_enabled() { return false; }
+#endif
+
+std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std::wstring& bundled_v2_path, bool bundled_a_pp) {
+    std::vector<std::string> stems;
+    auto add_unique = [&](const std::string& s) {
+        if (std::find(stems.begin(), stems.end(), s) == stems.end()) stems.push_back(s);
+    };
+    const std::wstring env_v2 = get_v2_weights_env_path();
+    const std::wstring v2_path = !env_v2.empty() ? env_v2 : bundled_v2_path;
+    const bool use_bundled_defaults = env_v2.empty() && !bundled_v2_path.empty() && bundled_a_pp;
+    if (!v2_path.empty()) {
+        uint16_t dec0_hid = 96u;
+#ifdef OPENRR_DEV_SAFETENSORS
+        bool want_hfa_dec0 = v2_parse_env_bool_default("ONR_RR_V2_HFA_DEC0", use_bundled_defaults);
+        bool want_hfa_dec1_only = false;
+        bool want_enc2_relu = v2_parse_env_bool_default("ONR_RR_V2_ENC2_RELU", false);
+        bool want_l0_mlp_relu = v2_parse_env_bool_default("ONR_RR_V2_L0_MLP_RELU", false);
+        if (is_safetensors_path(v2_path)) {
+            V2SafetensorsMeta st_meta{};
+            std::string st_err;
+            if (probe_v2_safetensors_meta(v2_path, st_meta, st_err)) {
+                dec0_hid = st_meta.dec0_hid;
+                want_hfa_dec0 = st_meta.hfa_dec0;
+                want_hfa_dec1_only = st_meta.hfa_dec1_only;
+                want_enc2_relu = st_meta.enc2_relu;
+                want_l0_mlp_relu = st_meta.l0_mlp_relu;
+            }
+        } else {
+            probe_onrv2c1_dec0_hid(v2_path, dec0_hid);
+        }
+        const int env_l2 = v2_parse_env_int("ONR_RR_V2_L2_1P");
+        if (env_l2 == 1) {
+            add_unique("enc_l2_1p_1w");
+            add_unique("dec_l2_1p_1w");
+        } else {
+            add_unique("enc_l2_1p_2w");
+            add_unique("dec_l2_1p_2w");
+        }
+#else
+        bool want_hfa_dec0 = use_bundled_defaults;
+        bool want_hfa_dec1_only = false;
+        bool want_enc2_relu = false;
+        bool want_l0_mlp_relu = false;
+        probe_onrv2c1_dec0_hid(v2_path, dec0_hid);
+        add_unique("enc_l2_1p_2w");
+        add_unique("dec_l2_1p_2w");
+#endif
+        add_unique("enc_l3_1p_1w");
+        add_unique("dec_l3_1p_1w");
+        add_unique("enc_stage_160_256_160_f_relu");
+        add_unique("enc_stage_160_256_0_f_relu");
+        add_unique("dec_up_160_256_160_f_relu");
+        add_unique("dec_dfn_160_256_f_relu");
+        add_unique(dec0_hid == 64u ? "dec0_half_1p_4w_h64" : "dec0_half_1p_4w_h96");
+        add_unique("enc0_attr_f_k32steady");
+        if (direct_guides) add_unique("d3d_enc0_attr_f_k32steady");
+        add_unique("enc_slim_1p_4w_shqk");
+        add_unique("dec_slim_1p_4w_nolf_shqk");
+        if (want_hfa_dec0) {
+            add_unique("dec_up_32_64_64_f_hfa");
+            add_unique("dec_head_32_64_f_hfa");
+        } else if (want_hfa_dec1_only) {
+            add_unique("dec_head_32_64_f_hfa");
+        }
+        if (want_enc2_relu) {
+            add_unique("enc_stage_96_128_128_f_relu");
+        }
+        if (want_l0_mlp_relu) {
+            add_unique("enc0_stage_32_64_f_relu");
+            add_unique("enc0_stage_32_64_f_w_relu");
+            add_unique("enc0_stage_32_64_k32_f_relu");
+            add_unique("dec_up_32_64_64_f_hfa_relu");
+            add_unique("dec_head_32_64_f_hfa_relu");
+        }
+        return stems;
+    }
+#ifdef OPENRR_DEV_SAFETENSORS
+    const int l2 = v2_parse_env_int("ONR_RR_V2_L2_1P");
+    if (l2 == 1) {
+        add_unique("enc_l2_1p_1w");
+        add_unique("dec_l2_1p_1w");
+    } else if (l2 == 2) {
+        add_unique("enc_l2_1p_2w");
+        add_unique("dec_l2_1p_2w");
+    }
+    const int l3 = v2_parse_env_int("ONR_RR_V2_L3_1P");
+    if (l3 != 0) {
+        add_unique("enc_l3_1p_1w");
+        add_unique("dec_l3_1p_1w");
+    }
+    if (v2_parse_env_int("ONR_RR_V2_DEEP_RELU") != 0) {
+        add_unique("enc_stage_160_256_160_f_relu");
+        add_unique("enc_stage_160_256_0_f_relu");
+        add_unique("dec_up_160_256_160_f_relu");
+        add_unique("dec_dfn_160_256_f_relu");
+    }
+    if (v2_dec0_half_env_enabled()) {
+        add_unique(v2_dec0_hid_env() == 64u ? "dec0_half_1p_4w_h64" : "dec0_half_1p_4w_h96");
+    }
+    if (v2_k32_steady_env_enabled()) {
+        add_unique("enc0_attr_f_k32steady");
+        if (direct_guides) add_unique("d3d_enc0_attr_f_k32steady");
+    }
+    if (v2_l1_qk_env_enabled()) {
+        add_unique("enc_slim_1p_4w_shqk");
+        add_unique("dec_slim_1p_4w_nolf_shqk");
+    }
+#endif
+    return stems;
+}
+
+bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
+    v2_loaded_ = false;
+    v2_profile_tag_.clear();
+    v2_stock_enc2_ = v2_stock_enc3_ = v2_stock_dec0_ = false;
+    v2_hfa_dec0_ = v2_hfa_dec1_only_ = false;
+    v2_enc2_relu_ = v2_l0_mlp_relu_ = false;
+    v2_l2_wb_ = {};
+    v2_l3_wb_ = {};
+    v2_l2e_addr_ = v2_l2d_addr_ = 0;
+    v2_l3e_addr_ = v2_l3d_addr_ = 0;
+    v2_dec0_wb_ = {};
+    embed_w_k32steady_ = {};
+    embed_b_k32steady_ = {};
+
+    const std::wstring v2_path =
+        !v2_weights_override_path_.empty() ? v2_weights_override_path_ : get_v2_weights_env_path();
+    if (!v2_path.empty()) {
+        if (slim_.enabled) {
+            last_init_error_ = "[openrr v2] ERROR: v2 weights cannot be combined with L1 slim weights";
+            diag_log("%s", last_init_error_.c_str());
+            return false;
+        }
+        OnrV2C1Weights v2w{};
+        std::string err;
+        const uint8_t* expected_base = w.has_base_payload_sha256 ? w.base_payload_sha256 : nullptr;
+#ifdef OPENRR_DEV_SAFETENSORS
+        const bool is_st = is_safetensors_path(v2_path);
+        if (is_st) {
+            V2SafetensorsMeta st_meta{};
+            if (!load_v2_safetensors_payload(v2_path, v2w, st_meta, err, expected_base)) {
+                last_init_error_ = "[openrr v2] ERROR: failed to load safetensors '" +
+                                   slim_path_to_u8(std::filesystem::path(v2_path)) + "': " + err;
+                diag_log("%s", last_init_error_.c_str());
+                return false;
+            }
+            if (!check_v2_env_conflict("ONR_RR_V2_STOCK_ENC2", st_meta.stock_enc2, err) ||
+                !check_v2_env_conflict("ONR_RR_V2_STOCK_ENC3", st_meta.stock_enc3, err) ||
+                !check_v2_env_conflict("ONR_RR_V2_STOCK_DEC0", st_meta.stock_dec0, err) ||
+                !check_v2_env_conflict("ONR_RR_V2_HFA_DEC0", st_meta.hfa_dec0, err) ||
+                !check_v2_env_conflict("ONR_RR_V2_ENC2_RELU", st_meta.enc2_relu, err) ||
+                !check_v2_env_conflict("ONR_RR_V2_L0_MLP_RELU", st_meta.l0_mlp_relu, err)) {
+                last_init_error_ = err;
+                diag_log("%s", last_init_error_.c_str());
+                return false;
+            }
+            v2_stock_enc2_ = st_meta.stock_enc2;
+            v2_stock_enc3_ = st_meta.stock_enc3;
+            v2_stock_dec0_ = st_meta.stock_dec0;
+            v2_hfa_dec0_ = st_meta.hfa_dec0;
+            v2_hfa_dec1_only_ = st_meta.hfa_dec1_only;
+            v2_enc2_relu_ = st_meta.enc2_relu;
+            v2_l0_mlp_relu_ = st_meta.l0_mlp_relu;
+        } else {
+            if (!load_onrv2c1(v2_path, v2w, err, expected_base)) {
+                last_init_error_ = "[openrr v2] ERROR: failed to load ONRV2C1 '" +
+                                   slim_path_to_u8(std::filesystem::path(v2_path)) + "': " + err;
+                diag_log("%s", last_init_error_.c_str());
+                return false;
+            }
+            const bool app_def = !v2_weights_override_path_.empty() && v2_bundled_a_pp_;
+            v2_stock_enc2_ = v2_parse_env_bool_default("ONR_RR_V2_STOCK_ENC2", app_def);
+            v2_stock_enc3_ = v2_parse_env_bool_default("ONR_RR_V2_STOCK_ENC3", app_def);
+            v2_stock_dec0_ = v2_parse_env_bool_default("ONR_RR_V2_STOCK_DEC0", app_def);
+            v2_hfa_dec0_ = v2_parse_env_bool_default("ONR_RR_V2_HFA_DEC0", app_def);
+            v2_enc2_relu_ = v2_parse_env_bool_default("ONR_RR_V2_ENC2_RELU", false);
+            v2_l0_mlp_relu_ = v2_parse_env_bool_default("ONR_RR_V2_L0_MLP_RELU", false);
+        }
+
+        const OnrV2C1Header& hdr = v2w.header;
+        const int env_l2 = v2_parse_env_int("ONR_RR_V2_L2_1P");
+        v2_l2_mode_ = (env_l2 == 1) ? 1 : 2;
+        if (const char* env_ip = std::getenv("ONR_RR_V2_L2_INPLACE"); env_ip && *env_ip) {
+            const bool want_ip = std::atoi(env_ip) != 0;
+            if (want_ip && (hdr.flags & kV2FlagL2InplaceOk) == 0u) {
+                last_init_error_ = "[openrr v2] ERROR: ONR_RR_V2_L2_INPLACE=1 requested but ONRV2C1 lacks L2_INPLACE_OK flag";
+                diag_log("%s", last_init_error_.c_str());
+                return false;
+            }
+            v2_l2_inplace_ = want_ip;
+        } else {
+            v2_l2_inplace_ = (hdr.flags & kV2FlagL2InplaceOk) != 0u;
+        }
+        const int env_l3 = v2_parse_env_int("ONR_RR_V2_L3_1P");
+        v2_l3_mode_ = (env_l3 == 2) ? 2 : 1;
+#else
+        if (!load_onrv2c1(v2_path, v2w, err, expected_base)) {
+            last_init_error_ = "[openrr v2] ERROR: failed to load ONRV2C1 '" +
+                               slim_path_to_u8(std::filesystem::path(v2_path)) + "': " + err;
+            diag_log("%s", last_init_error_.c_str());
+            return false;
+        }
+        const bool app_def = !v2_weights_override_path_.empty() && v2_bundled_a_pp_;
+        v2_stock_enc2_ = app_def;
+        v2_stock_enc3_ = app_def;
+        v2_stock_dec0_ = app_def;
+        v2_hfa_dec0_ = app_def;
+        v2_enc2_relu_ = false;
+        v2_l0_mlp_relu_ = false;
+
+        const OnrV2C1Header& hdr = v2w.header;
+        v2_l2_mode_ = 2;
+        v2_l2_inplace_ = (hdr.flags & kV2FlagL2InplaceOk) != 0u;
+        v2_l3_mode_ = 1;
+#endif
+        v2_deep_relu_ = (hdr.flags & kV2FlagDeepReluL45) != 0u;
+        v2_k32_steady_ = (hdr.flags & kV2FlagK32Steady) != 0u;
+        v2_l1_qk_ = (hdr.flags & kV2FlagL1Shqk) != 0u;
+        v2_dec0_half_ = ((hdr.flags & kV2FlagDec0Half) != 0u) && !v2_stock_dec0_;
+        v2_dec0_hid_ = hdr.dec0_hid;
+
+        v2_scales_.s_dfn_enc1 = hdr.s_dfn_enc1_f16;
+        v2_scales_.s_dfn_dec1 = hdr.s_dfn_dec1_f16;
+        v2_scales_.s_skip_dec1 = hdr.s_skip_dec1_f16;
+        v2_scales_.s_dfn_enc2 = hdr.s_dfn_enc2_f16;
+        v2_scales_.s_dfn_dec2 = hdr.s_dfn_dec2_f16;
+        v2_scales_.s_skip_dec2 = hdr.s_skip_dec2_f16;
+        v2_scales_.s_dfn_enc3 = hdr.s_dfn_enc3_f16;
+        v2_scales_.s_dfn_dec3 = hdr.s_dfn_dec3_f16;
+        v2_scales_.s_skip_dec3 = hdr.s_skip_dec3_f16;
+        v2_scales_.s_dfn_dec0 = hdr.s_dfn_dec0_f16;
+        v2_scales_.s_skip_dec0 = hdr.s_skip_dec0_f16;
+        v2_scales_.head_k_scale = hdr.head_k_scale;
+        v2_scales_.head_k_tanh = hdr.head_k_tanh;
+
+        auto upload_sec = [&](uint64_t off, uint64_t len) -> Buffer {
+            std::vector<uint8_t> tmp(size_t(len) + 64u, 0u);
+            std::memcpy(tmp.data(), v2w.payload.data() + off, size_t(len));
+            Buffer b = dev_->create(tmp.size());
+            dev_->upload(b, tmp.data(), tmp.size());
+            fixed_.push_back(b);
+            return b;
+        };
+
+        // Section 1: K32_STEADY embed weights + independent embed_b_k32steady_
+        embed_w_k32steady_ = upload_sec(kV2SecOffK32Embed, kV2SecBytesK32Embed);
+        embed_b_k32steady_ = upload_sec(kV2SecOffK32EmbedB, kV2SecBytesK32EmbedB);
+
+        // Section 2: L1 L1 slim SHQK (28 canonical tensors enc1.*/dec1.*)
+        slim_wb_ = upload_sec(kV2SecOffL1Slim, kV2SecBytesL1Slim);
+        auto bind_v2_l1 = [&](const char* key, uint64_t& dst) -> bool {
+            const OnrSlimDirEntry* e = v2w.find(key);
+            if (!e || e->offset_rel < kV2SecOffL1Slim ||
+                (e->offset_rel - kV2SecOffL1Slim) + e->byte_size > kV2SecBytesL1Slim) {
+                last_init_error_ = std::string("[openrr v2] ERROR: ONRV2C1 L1 tensor binding failed for ") + key;
+                diag_log("%s", last_init_error_.c_str());
+                return false;
+            }
+            dst = slim_wb_.addr + (e->offset_rel - kV2SecOffL1Slim);
+            return true;
+        };
+        bool l1_ok = true;
+        l1_ok = l1_ok && bind_v2_l1("enc1.w_mrg_in",  slim_w_.enc_w_mrg_in);
+        l1_ok = l1_ok && bind_v2_l1("enc1.b_mrg_in",  slim_w_.enc_b_mrg_in);
+        l1_ok = l1_ok && bind_v2_l1("enc1.w_qkv",     slim_w_.enc_w_qkv);
+        l1_ok = l1_ok && bind_v2_l1("enc1.b_qkv",     slim_w_.enc_b_qkv);
+        l1_ok = l1_ok && bind_v2_l1("enc1.rpb",       slim_w_.enc_rpb);
+        l1_ok = l1_ok && bind_v2_l1("enc1.w_proj",    slim_w_.enc_w_proj);
+        l1_ok = l1_ok && bind_v2_l1("enc1.b_proj",    slim_w_.enc_b_proj);
+        l1_ok = l1_ok && bind_v2_l1("enc1.w_fc1",     slim_w_.enc_w_fc1);
+        l1_ok = l1_ok && bind_v2_l1("enc1.b_fc1",     slim_w_.enc_b_fc1);
+        l1_ok = l1_ok && bind_v2_l1("enc1.w_fc2",     slim_w_.enc_w_fc2);
+        l1_ok = l1_ok && bind_v2_l1("enc1.b_fc2",     slim_w_.enc_b_fc2);
+        l1_ok = l1_ok && bind_v2_l1("enc1.w_dfn",     slim_w_.enc_w_dfn);
+        l1_ok = l1_ok && bind_v2_l1("enc1.b_dfn",     slim_w_.enc_b_dfn);
+        l1_ok = l1_ok && bind_v2_l1("enc1.w_mrg_out", slim_w_.enc_w_mrg_out);
+        l1_ok = l1_ok && bind_v2_l1("enc1.b_mrg_out", slim_w_.enc_b_mrg_out);
+        l1_ok = l1_ok && bind_v2_l1("dec1.w_up",      slim_w_.dec_w_up);
+        l1_ok = l1_ok && bind_v2_l1("dec1.b_up",      slim_w_.dec_b_up);
+        l1_ok = l1_ok && bind_v2_l1("dec1.w_qkv",     slim_w_.dec_w_qkv);
+        l1_ok = l1_ok && bind_v2_l1("dec1.b_qkv",     slim_w_.dec_b_qkv);
+        l1_ok = l1_ok && bind_v2_l1("dec1.rpb",       slim_w_.dec_rpb);
+        l1_ok = l1_ok && bind_v2_l1("dec1.w_proj",    slim_w_.dec_w_proj);
+        l1_ok = l1_ok && bind_v2_l1("dec1.b_proj",    slim_w_.dec_b_proj);
+        l1_ok = l1_ok && bind_v2_l1("dec1.w_fc1",     slim_w_.dec_w_fc1);
+        l1_ok = l1_ok && bind_v2_l1("dec1.b_fc1",     slim_w_.dec_b_fc1);
+        l1_ok = l1_ok && bind_v2_l1("dec1.w_fc2",     slim_w_.dec_w_fc2);
+        l1_ok = l1_ok && bind_v2_l1("dec1.b_fc2",     slim_w_.dec_b_fc2);
+        l1_ok = l1_ok && bind_v2_l1("dec1.w_dfn",     slim_w_.dec_w_dfn);
+        l1_ok = l1_ok && bind_v2_l1("dec1.b_dfn",     slim_w_.dec_b_dfn);
+        if (!l1_ok) return false;
+        slim_.enabled = true;
+        slim_.hid = hdr.l1_hid;
+        slim_.shift_enc_even = 2;
+        slim_.shift_enc_odd = 2;
+        slim_.shift_dec_even = 0;
+        slim_.shift_dec_odd = 0;
+        slim_.profile_tag = v2w.profile_tag;
+
+        // Section 3: L2-1P (266,752 B = 133,120 l2e + 133,632 l2d)
+        v2_l2_wb_ = upload_sec(kV2SecOffL21p, kV2SecBytesL21p);
+        v2_l2e_addr_ = v2_l2_wb_.addr;
+        v2_l2d_addr_ = v2_l2_wb_.addr + kSizeL2eBlob;
+
+        // Section 4: L3-1P (456,704 B = 228,096 l3e + 228,608 l3d)
+        v2_l3_wb_ = upload_sec(kV2SecOffL31p, kV2SecBytesL31p);
+        v2_l3e_addr_ = v2_l3_wb_.addr;
+        v2_l3d_addr_ = v2_l3_wb_.addr + kSizeL3eBlob;
+
+        // Section 5: Dec0-Half-1P (51,456 B H96 / 45,056 B H64)
+        const uint64_t dec0_bytes = (v2_dec0_hid_ == 64u) ? kV2SecBytesDec0H64 : kV2SecBytesDec0H96;
+        v2_dec0_wb_ = upload_sec(kV2SecOffDec0Half, dec0_bytes);
+
+        v2_loaded_ = true;
+        v2_profile_tag_ = v2w.profile_tag;
+        diag_log("[openrr v2] loaded %s profile=%s dec0_hid=%u l2_mode=%d inplace=%d l3_mode=%d stock=%d/%d/%d hfa_dec0=%d hfa_dec1_only=%d enc2_relu=%d l0_mlp_relu=%d payload=%lluB payload_sha256=%s file_sha256=%s base_sha_ok=%d",
+#ifdef OPENRR_DEV_SAFETENSORS
+                 is_st ? "SAFETENSORS" : "ONRV2C1",
+#else
+                 "ONRV2C1",
+#endif
+                 v2_profile_tag_.empty() ? "<unnamed>" : v2_profile_tag_.c_str(),
+                 v2_dec0_hid_, v2_l2_mode_, v2_l2_inplace_ ? 1 : 0, v2_l3_mode_,
+                 v2_stock_enc2_ ? 1 : 0, v2_stock_enc3_ ? 1 : 0, v2_stock_dec0_ ? 1 : 0,
+                 v2_hfa_dec0_ ? 1 : 0, v2_hfa_dec1_only_ ? 1 : 0,
+                 v2_enc2_relu_ ? 1 : 0, v2_l0_mlp_relu_ ? 1 : 0,
+                 (unsigned long long)v2w.payload.size(),
+                 v2w.payload_sha256_hex.c_str(),
+                 v2w.file_sha256_hex.c_str(),
+                 v2w.base_sha_checked ? 1 : 0);
+        return true;
+    }
+
+#ifdef OPENRR_DEV_SAFETENSORS
+    v2_l2_mode_ = v2_parse_env_int("ONR_RR_V2_L2_1P");
+    v2_l2_inplace_ = v2_parse_env_int("ONR_RR_V2_L2_INPLACE") != 0;
+    v2_l3_mode_ = v2_parse_env_int("ONR_RR_V2_L3_1P");
+    v2_deep_relu_ = v2_parse_env_int("ONR_RR_V2_DEEP_RELU") != 0;
+
+    if (v2_l2_mode_ != 0) {
+        const size_t total = kSizeL2eBlob + kSizeL2dBlob;
+        std::vector<uint8_t> buf(total + 64, 0);
+        V2DetRng rng(0x56324C325F315001ull);
+        size_t nz = 0;
+        uint8_t* e = buf.data();
+        v2_fill_e4m3_gauss(e + kOffL2eWQkv,    288u * 96u,  1.0f / std::sqrt(96.0f),  rng, nz);
+        v2_fill_f16_gauss (e + kOffL2eBQkv,    288u,        0.0f, 0.05f,              rng);
+        v2_fill_rpb_gauss (e + kOffL2eRpb,     3u,                                    rng);
+        v2_fill_e4m3_gauss(e + kOffL2eWProj,   96u * 96u,   1.0f / std::sqrt(96.0f),  rng, nz);
+        v2_fill_f16_gauss (e + kOffL2eBProj,   96u,         0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(e + kOffL2eWFc1,    288u * 96u,  1.0f / std::sqrt(96.0f),  rng, nz);
+        v2_fill_f16_gauss (e + kOffL2eBFc1,    144u,        0.0f, 0.05f,              rng);
+        v2_fill_f16_gauss (e + kOffL2eBFc1 + 288u, 144u,    0.30f, 0.10f,             rng);
+        v2_fill_e4m3_gauss(e + kOffL2eWFc2,    96u * 144u,  1.0f / std::sqrt(144.0f), rng, nz);
+        v2_fill_f16_gauss (e + kOffL2eBFc2,    96u,         0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(e + kOffL2eWDfn,    3u * 96u,    1.0f / std::sqrt(96.0f),  rng, nz);
+        v2_fill_f16_gauss (e + kOffL2eBDfn,    3u,          0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(e + kOffL2eWMrgOut, 128u * 384u, 1.0f / std::sqrt(384.0f), rng, nz);
+        v2_fill_f16_gauss (e + kOffL2eBMrgOut, 128u,        0.0f, 0.05f,              rng);
+
+        uint8_t* d = buf.data() + kSizeL2eBlob;
+        v2_fill_e4m3_gauss(d + kOffL2dWUp,     384u * 128u, 1.0f / std::sqrt(128.0f), rng, nz);
+        v2_fill_f16_gauss (d + kOffL2dBUp,     384u,        0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(d + kOffL2dWQkv,    288u * 96u,  1.0f / std::sqrt(96.0f),  rng, nz);
+        v2_fill_f16_gauss (d + kOffL2dBQkv,    288u,        0.0f, 0.05f,              rng);
+        v2_fill_rpb_gauss (d + kOffL2dRpb,     3u,                                    rng);
+        v2_fill_e4m3_gauss(d + kOffL2dWProj,   96u * 96u,   1.0f / std::sqrt(96.0f),  rng, nz);
+        v2_fill_f16_gauss (d + kOffL2dBProj,   96u,         0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(d + kOffL2dWFc1,    288u * 96u,  1.0f / std::sqrt(96.0f),  rng, nz);
+        v2_fill_f16_gauss (d + kOffL2dBFc1,    144u,        0.0f, 0.05f,              rng);
+        v2_fill_f16_gauss (d + kOffL2dBFc1 + 288u, 144u,    0.30f, 0.10f,             rng);
+        v2_fill_e4m3_gauss(d + kOffL2dWFc2,    96u * 144u,  1.0f / std::sqrt(144.0f), rng, nz);
+        v2_fill_f16_gauss (d + kOffL2dBFc2,    96u,         0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(d + kOffL2dWDfn,    4u * 96u,    1.0f / std::sqrt(96.0f),  rng, nz);
+        v2_fill_f16_gauss (d + kOffL2dBDfn,    4u,          0.0f, 0.05f,              rng);
+
+        v2_l2_wb_ = dev_->create(buf.size());
+        dev_->upload(v2_l2_wb_, buf.data(), buf.size());
+        fixed_.push_back(v2_l2_wb_);
+        v2_l2e_addr_ = v2_l2_wb_.addr;
+        v2_l2d_addr_ = v2_l2_wb_.addr + kSizeL2eBlob;
+        diag_log("[openrr v2] L2-1P enabled mode=%d (%s) inplace=%d weights=%lluB nz_e4m3=%llu",
+                 v2_l2_mode_, v2_l2_mode_ == 2 ? "2w/ls=64" : "1w/ls=128",
+                 v2_l2_inplace_ ? 1 : 0, (unsigned long long)v2_l2_wb_.size, (unsigned long long)nz);
+    }
+
+    if (v2_l3_mode_ != 0) {
+        const size_t total = kSizeL3eBlob + kSizeL3dBlob;
+        std::vector<uint8_t> buf(total + 64, 0);
+        V2DetRng rng(0x56324C335F315002ull);
+        size_t nz = 0;
+        uint8_t* e = buf.data();
+        v2_fill_e4m3_gauss(e + kOffL3eWQkv,    384u * 128u, 1.0f / std::sqrt(128.0f), rng, nz);
+        v2_fill_f16_gauss (e + kOffL3eBQkv,    384u,        0.0f, 0.05f,              rng);
+        v2_fill_rpb_gauss (e + kOffL3eRpb,     4u,                                    rng);
+        v2_fill_e4m3_gauss(e + kOffL3eWProj,   128u * 128u, 1.0f / std::sqrt(128.0f), rng, nz);
+        v2_fill_f16_gauss (e + kOffL3eBProj,   128u,        0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(e + kOffL3eWFc1,    384u * 128u, 1.0f / std::sqrt(128.0f), rng, nz);
+        v2_fill_f16_gauss (e + kOffL3eBFc1,    192u,        0.0f, 0.05f,              rng);
+        v2_fill_f16_gauss (e + kOffL3eBFc1 + 384u, 192u,    0.30f, 0.10f,             rng);
+        v2_fill_e4m3_gauss(e + kOffL3eWFc2,    128u * 192u, 1.0f / std::sqrt(192.0f), rng, nz);
+        v2_fill_f16_gauss (e + kOffL3eBFc2,    128u,        0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(e + kOffL3eWDfn,    3u * 128u,   1.0f / std::sqrt(128.0f), rng, nz);
+        v2_fill_f16_gauss (e + kOffL3eBDfn,    3u,          0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(e + kOffL3eWMrgOut, 160u * 512u, 1.0f / std::sqrt(512.0f), rng, nz);
+        v2_fill_f16_gauss (e + kOffL3eBMrgOut, 160u,        0.0f, 0.05f,              rng);
+
+        uint8_t* d = buf.data() + kSizeL3eBlob;
+        v2_fill_e4m3_gauss(d + kOffL3dWUp,     512u * 160u, 1.0f / std::sqrt(160.0f), rng, nz);
+        v2_fill_f16_gauss (d + kOffL3dBUp,     512u,        0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(d + kOffL3dWQkv,    384u * 128u, 1.0f / std::sqrt(128.0f), rng, nz);
+        v2_fill_f16_gauss (d + kOffL3dBQkv,    384u,        0.0f, 0.05f,              rng);
+        v2_fill_rpb_gauss (d + kOffL3dRpb,     4u,                                    rng);
+        v2_fill_e4m3_gauss(d + kOffL3dWProj,   128u * 128u, 1.0f / std::sqrt(128.0f), rng, nz);
+        v2_fill_f16_gauss (d + kOffL3dBProj,   128u,        0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(d + kOffL3dWFc1,    384u * 128u, 1.0f / std::sqrt(128.0f), rng, nz);
+        v2_fill_f16_gauss (d + kOffL3dBFc1,    192u,        0.0f, 0.05f,              rng);
+        v2_fill_f16_gauss (d + kOffL3dBFc1 + 384u, 192u,    0.30f, 0.10f,             rng);
+        v2_fill_e4m3_gauss(d + kOffL3dWFc2,    128u * 192u, 1.0f / std::sqrt(192.0f), rng, nz);
+        v2_fill_f16_gauss (d + kOffL3dBFc2,    128u,        0.0f, 0.05f,              rng);
+        v2_fill_e4m3_gauss(d + kOffL3dWDfn,    4u * 128u,   1.0f / std::sqrt(128.0f), rng, nz);
+        v2_fill_f16_gauss (d + kOffL3dBDfn,    4u,          0.0f, 0.05f,              rng);
+
+        v2_l3_wb_ = dev_->create(buf.size());
+        dev_->upload(v2_l3_wb_, buf.data(), buf.size());
+        fixed_.push_back(v2_l3_wb_);
+        v2_l3e_addr_ = v2_l3_wb_.addr;
+        v2_l3d_addr_ = v2_l3_wb_.addr + kSizeL3eBlob;
+        diag_log("[openrr v2] L3-1P enabled mode=%d (%s) weights=%lluB nz_e4m3=%llu",
+                 v2_l3_mode_, v2_l3_mode_ == 2 ? "full-frame" : "m5-halfband",
+                 (unsigned long long)v2_l3_wb_.size, (unsigned long long)nz);
+    }
+
+    if (v2_deep_relu_) {
+        diag_log("[openrr v2] DeepReLU L4..L5 enabled");
+    }
+
+    if (v2_dec0_half_) {
+        const uint32_t hid = v2_dec0_hid_;
+        const size_t off_w_mrg_in    = 0;
+        const size_t off_b_mrg_in    = 8192;
+        const size_t off_w_qkv       = 8448;
+        const size_t off_b_qkv       = 20736;
+        const size_t off_rpb         = 21248;
+        const size_t off_w_proj      = 22272;
+        const size_t off_b_proj      = 26368;
+        const size_t off_w_fc1       = 26624;
+        const size_t off_b_fc1       = off_w_fc1 + size_t(2u * hid * 64u);
+        const size_t off_w_fc2       = (off_b_fc1 + size_t(4u * hid) + 255u) & ~size_t(255u);
+        const size_t off_b_fc2       = off_w_fc2 + size_t(64u * hid);
+        const size_t off_w_head_main = off_b_fc2 + 256u;
+        const size_t off_b_head_main = off_w_head_main + 4096u;
+        const size_t off_w_head_tail = off_b_head_main + 256u;
+        const size_t off_b_head_tail = off_w_head_tail + 1024u;
+        const size_t total_bytes     = off_b_head_tail + 256u;
+
+        std::vector<uint8_t> buf(total_bytes + 64u, 0u);
+        std::mt19937 rng(0x56324430u ^ hid);
+        auto fill_e4m3 = [&](size_t off, size_t n_rows, size_t n_cols, size_t active_rows) {
+            const float sigma = 1.0f / std::sqrt(float(n_cols));
+            std::normal_distribution<float> dist(0.0f, sigma);
+            for (size_t r = 0; r < active_rows; ++r) {
+                for (size_t c = 0; c < n_cols; ++c) {
+                    const float v = std::clamp(dist(rng), -4.0f, 4.0f);
+                    buf[off + r * n_cols + c] = e4m3_rne(f2h(v));
+                }
+            }
+            (void)n_rows;
+        };
+        auto fill_fp16 = [&](size_t off, size_t count, float sigma) {
+            std::normal_distribution<float> dist(0.0f, sigma);
+            uint16_t* dst = reinterpret_cast<uint16_t*>(buf.data() + off);
+            for (size_t i = 0; i < count; ++i) {
+                const float v = std::clamp(dist(rng), -2.0f, 2.0f);
+                dst[i] = f2h(v);
+            }
+        };
+        fill_e4m3(off_w_mrg_in, 64, 128, 64);
+        fill_fp16(off_b_mrg_in, 64, 0.05f);
+        fill_e4m3(off_w_qkv, 192, 64, 192);
+        fill_fp16(off_b_qkv, 192, 0.05f);
+        fill_fp16(off_rpb, 512, 0.20f);
+        fill_e4m3(off_w_proj, 64, 64, 64);
+        fill_fp16(off_b_proj, 64, 0.05f);
+        fill_e4m3(off_w_fc1, size_t(2u * hid), 64, size_t(2u * hid));
+        fill_fp16(off_b_fc1, size_t(2u * hid), 0.05f);
+        fill_e4m3(off_w_fc2, 64, hid, 64);
+        fill_fp16(off_b_fc2, 64, 0.05f);
+        fill_e4m3(off_w_head_main, 64, 64, 64);
+        fill_fp16(off_b_head_main, 64, 0.05f);
+        fill_e4m3(off_w_head_tail, 16, 64, 8);
+        fill_fp16(off_b_head_tail, 8, 0.05f);
+
+        v2_dec0_wb_ = dev_->create(buf.size());
+        dev_->upload(v2_dec0_wb_, buf.data(), buf.size());
+        fixed_.push_back(v2_dec0_wb_);
+    }
+
+    if (v2_k32_steady_ && pack_fp8 && w.embed_w.size() >= 6144) {
+        // Linear-folded steady K=32 embed weights packed for existing enc0_stage_32_64_k32_f_lt (100% pure GELU intact!):
+        //   cols 0..15  <- compact [0..5, 6+9..8+11, 34..36, 12..15]
+        //   cols 48..63 <- compact [16..25, 26+39..29+42, 37..38]
+        //   fc2 [32][64] copied verbatim from stock embed_w.
+        std::vector<uint8_t> d(w.embed_w.size() * 3, 0u);
+        std::memcpy(d.data(), w.embed_w.data(), w.embed_w.size() * 2);
+        const size_t e8 = w.embed_w.size() * 2;
+        for (size_t i = 0; i < w.embed_w.size(); ++i) d[e8 + i] = e4m3_rne(w.embed_w[i]);
+        auto w_at = [&](size_t r, size_t c) -> float { return h2f(w.embed_w[r * 64 + c]); };
+        for (size_t r = 0; r < 64; ++r) {
+            float k32[32];
+            for (size_t c = 0; c < 6; ++c)  k32[c] = w_at(r, c);
+            for (size_t c = 6; c < 9; ++c)  k32[c] = w_at(r, c) + w_at(r, c + 3);
+            for (size_t c = 9; c < 12; ++c) k32[c] = w_at(r, c + 25);
+            for (size_t c = 12; c < 26; ++c) k32[c] = w_at(r, c);
+            for (size_t c = 26; c < 30; ++c) k32[c] = w_at(r, c) + w_at(r, c + 13);
+            k32[30] = w_at(r, 37);
+            k32[31] = w_at(r, 38);
+            for (size_t c = 0; c < 16; ++c) {
+                d[e8 + r * 64 + c]      = e4m3_rne(f2h(std::clamp(k32[c], -448.0f, 448.0f)));
+                d[e8 + r * 64 + 48 + c] = e4m3_rne(f2h(std::clamp(k32[16 + c], -448.0f, 448.0f)));
+            }
+        }
+        embed_w_k32steady_ = dev_->create(d.size() + 64u);
+        dev_->upload(embed_w_k32steady_, d.data(), d.size());
+        fixed_.push_back(embed_w_k32steady_);
+        if (w.embed_b.size() >= 96) {
+            std::vector<uint8_t> btmp(192u + 64u, 0u);
+            std::memcpy(btmp.data(), w.embed_b.data(), 192u);
+            embed_b_k32steady_ = dev_->create(btmp.size());
+            dev_->upload(embed_b_k32steady_, btmp.data(), btmp.size());
+            fixed_.push_back(embed_b_k32steady_);
+        }
+    }
+
+    if (v2_dec0_half_ || v2_k32_steady_ || v2_l1_qk_) {
+        diag_log("[openrr v2] shallow flags: dec0_half=%d(hid=%u,wb=%lluB) k32_steady=%d(emb=%lluB,embb=%lluB) l1_qk=%d",
+                 v2_dec0_half_ ? 1 : 0, v2_dec0_hid_, (unsigned long long)v2_dec0_wb_.size,
+                 v2_k32_steady_ ? 1 : 0, (unsigned long long)embed_w_k32steady_.size,
+                 (unsigned long long)embed_b_k32steady_.size,
+                 v2_l1_qk_ ? 1 : 0);
+    }
+#else
+    (void)w;
+    (void)pack_fp8;
+#endif
+    return true;
+}
+
+void Engine::record_v2_enc2(Gpu& d, bool /*odd*/) {
+    const I2 sz2 = shr(pad_, 2), sz3 = shr(pad_, 3);
+    const int32_t sh = 2;  // constant shift=2 matching L1 slim (eliminates 8x8 tile seam isolation)
+    const int32_t nwx = (sz2.x + 2 * sh) / 4;
+    const int32_t nwy = (sz2.y + 2 * sh) / 4;
+    V2EncL2PC pc{
+        enc_l_[1].pooled.addr, enc_l_[2].tensor.addr,
+        enc_l_[1].dfn_pool.addr, enc_l_[2].dfn.addr,
+        enc_l_[2].dfn_pool.addr, enc_l_[2].pooled.addr,
+        v2_l2e_addr_, sz2, sz3, sh, nwx, nwy, v2_scales_.s_dfn_enc2
+    };
+    const uint32_t groups = uint32_t(((nwx + 1) / 2) * ((nwy + 1) / 2));
+    const char* kn = (v2_l2_mode_ == 2) ? "enc_l2_1p_2w" : "enc_l2_1p_1w";
+    if (!lk_ || !lk_->has(kn)) throw std::runtime_error(std::string("missing v2 kernel: ") + kn);
+    lk_->run(d, kn, &pc, sizeof pc, groups);
+    d.barrier();
+}
+
+void Engine::record_v2_dec2(Gpu& d, uint64_t bt, uint64_t bd) {
+    const I2 sz2 = shr(pad_, 2), sz3 = shr(pad_, 3);
+    const uint64_t x_skip = enc_l_[2].tensor.addr;
+    const uint64_t x_out = dec1_l_[2].tensor.addr;
+    const uint64_t t2_bytes = uint64_t(sz2.x) * sz2.y * 96ull;
+    const uint64_t t3_bytes = uint64_t(sz3.x) * sz3.y * 128ull;
+    const uint64_t d2_bytes = uint64_t(sz2.x) * sz2.y * 8ull;
+    auto iv_ov = [](uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) { return a0 < b1 && b0 < a1; };
+    if (iv_ov(bt, bt + t3_bytes, x_out, x_out + t2_bytes) ||
+        iv_ov(bt, bt + t3_bytes, dec1_l_[2].dfn.addr, dec1_l_[2].dfn.addr + d2_bytes) ||
+        (!v2_l2_inplace_ && iv_ov(x_skip, x_skip + t2_bytes, x_out, x_out + t2_bytes)) ||
+        (v2_l2_inplace_ && x_skip != x_out)) {
+        throw std::runtime_error("DecL2-1P physical-interval invariant violated");
+    }
+    V2DecL2PC pc{
+        bt, x_skip, x_out, bd, enc_l_[2].dfn.addr, dec1_l_[2].dfn.addr,
+        v2_l2d_addr_, sz3, sz2, v2_scales_.s_skip_dec2, v2_scales_.s_dfn_dec2, 0u, 0u
+    };
+    const uint32_t groups = uint32_t((sz2.x / 8) * (sz2.y / 8));
+    const char* kn = (v2_l2_mode_ == 2) ? "dec_l2_1p_2w" : "dec_l2_1p_1w";
+    if (!lk_ || !lk_->has(kn)) throw std::runtime_error(std::string("missing v2 kernel: ") + kn);
+    lk_->run(d, kn, &pc, sizeof pc, groups);
+    d.barrier();
+}
+
+void Engine::record_v2_enc3(Gpu& d, bool /*odd*/, const Level& l2_src, bool use_p, bool half_active) {
+    const I2 sz3 = shr(pad_, 3), sz4 = shr(pad_, 4);
+    const Level& dst = use_p ? p_enc_[3] : enc_l_[3];
+    const int32_t sh = 2;
+    const int32_t nwx = (sz3.x + 2 * sh) / 4;
+    const int32_t nwy = (sz3.y + 2 * sh) / 4;
+    const int32_t nsx = (nwx + 1) / 2;
+    const int32_t nsy = (nwy + 1) / 2;
+    int32_t sy0 = 0, sy1 = nsy;
+    if (half_active) {
+        const bool top = (frame_ & 1u) == 0u;
+        const int32_t mid_y = sz3.y / 2;
+        sy0 = top ? 0 : std::max(0, (mid_y + sh) / 8);
+        sy1 = top ? std::min(nsy, (mid_y + sh + 7) / 8) : nsy;
+    }
+    V2EncL3PC pc{
+        l2_src.pooled.addr, dst.tensor.addr,
+        l2_src.dfn_pool.addr, dst.dfn.addr,
+        dst.dfn_pool.addr, dst.pooled.addr,
+        v2_l3e_addr_, sz3, sz4, sh, nwx, nwy, sy0, v2_scales_.s_dfn_enc3, 0u
+    };
+    const uint32_t groups = uint32_t(nsx * std::max(0, sy1 - sy0));
+    if (!lk_ || !lk_->has("enc_l3_1p_1w")) throw std::runtime_error("missing v2 kernel: enc_l3_1p_1w");
+    lk_->run(d, "enc_l3_1p_1w", &pc, sizeof pc, groups);
+    d.barrier();
+}
+
+void Engine::record_v2_dec3(Gpu& d, uint64_t bt, uint64_t bd, bool use_p, bool half_active,
+                            uint64_t dst_t_override, uint64_t dst_d_override) {
+    const I2 sz3 = shr(pad_, 3), sz4 = shr(pad_, 4);
+    const uint64_t x_skip = use_p ? p_enc_[3].tensor.addr : enc_l_[3].tensor.addr;
+    const uint64_t x_out = dst_t_override ? dst_t_override : (use_p ? p_dec1_[3].tensor.addr : dec1_l_[3].tensor.addr);
+    const uint64_t skip_d = use_p ? p_enc_[3].dfn.addr : enc_l_[3].dfn.addr;
+    const uint64_t dst_d = dst_d_override ? dst_d_override : (use_p ? p_dec1_[3].dfn.addr : dec1_l_[3].dfn.addr);
+    const int32_t nsx = (sz3.x + 7) / 8;
+    const int32_t nsy = (sz3.y + 7) / 8;
+    int32_t sy0 = 0, sy1 = nsy;
+    if (half_active) {
+        const bool top = (frame_ & 1u) == 0u;
+        const int32_t mid_y = sz3.y / 2;
+        sy0 = top ? 0 : std::max(0, mid_y / 8);
+        sy1 = top ? std::min(nsy, (mid_y + 7) / 8) : nsy;
+    }
+    V2DecL3PC pc{
+        bt, x_skip, x_out, bd, skip_d, dst_d,
+        v2_l3d_addr_, sz4, sz3, sy0, v2_scales_.s_skip_dec3, v2_scales_.s_dfn_dec3, 0u
+    };
+    const uint32_t groups = uint32_t(nsx * std::max(0, sy1 - sy0));
+    if (!lk_ || !lk_->has("dec_l3_1p_1w")) throw std::runtime_error("missing v2 kernel: dec_l3_1p_1w");
+    lk_->run(d, "dec_l3_1p_1w", &pc, sizeof pc, groups);
+    d.barrier();
+}
+
+void Engine::record_v2_dec0_half(Gpu& d, uint64_t bt, uint64_t bd, uint64_t dfn_out_addr, int cur) {
+    const I2 sz0 = pad_, sz1 = shr(pad_, 1);
+    Dec0Half1pPC pc{
+        enc_l_[0].tensor.addr, bt, bd, enc_l_[0].dfn.addr, dfn_out_addr,
+        tile_.addr, mvf_.addr, hidden_[cur].addr, v2_dec0_wb_.addr,
+        sz0, sz1, render_.x, render_.y,
+        v2_scales_.s_skip_dec0, v2_scales_.s_dfn_dec0,
+        v2_scales_.head_k_scale, v2_scales_.head_k_tanh
+    };
+    const uint32_t groups = uint32_t((sz1.x / 8) * (sz1.y / 8));
+    const char* kn = (v2_dec0_hid_ == 64u) ? "dec0_half_1p_4w_h64" : "dec0_half_1p_4w_h96";
+    lk_->run(d, kn, &pc, sizeof pc, groups);
 }
 
 }  // namespace onr

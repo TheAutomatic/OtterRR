@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -372,6 +373,15 @@ Stats ComputeStats(std::vector<double> v)
     };
 }
 
+struct ActivePreset
+{
+    uint32_t id;
+    bool patchApplied;
+    bool headfaActive;
+
+    bool operator==(const ActivePreset&) const = default;
+};
+
 struct BenchResult
 {
     std::string label;
@@ -385,9 +395,19 @@ struct BenchResult
     std::string compilerRequested = "auto";
     uint32_t compilerPassed = 0;
     std::string compilerActualRoute = "unknown";
+    std::optional<ActivePreset> activePreset;
+    std::string activePresetName = "unknown";
+    std::string presetNote;
     std::vector<uint16_t> steadyPixels;
     std::vector<uint16_t> drsPixels;
     std::vector<fs::path> frameOutputs;
+
+    std::string describePreset() const
+    {
+        if (!activePreset) return "unknown";
+        return activePresetName + " (" + std::to_string(activePreset->id) + ") patch=" +
+               (activePreset->patchApplied ? "on" : "off") + " headfa=" + (activePreset->headfaActive ? "on" : "off");
+    }
 };
 
 BenchResult RunRuntimeBench(const std::string& label, const fs::path& dllPath, const fs::path& dataDir, const fs::path& dlssdPath,
@@ -409,6 +429,7 @@ BenchResult RunRuntimeBench(const std::string& label, const fs::path& dllPath, c
     Require(getApi(ONR_RR_ABI_VERSION_4, &api4.v3.v2.v1) == ONR_RR_OK, "OnrRrGetApi(v4) failed");
     auto setFastMode = reinterpret_cast<decltype(&OnrRrSetFastMode)>(GetProcAddress(mod, "OnrRrSetFastMode"));
     auto getFastMode = reinterpret_cast<decltype(&OnrRrGetFastMode)>(GetProcAddress(mod, "OnrRrGetFastMode"));
+    auto getActivePreset = reinterpret_cast<decltype(&OnrRrGetActivePreset)>(GetProcAddress(mod, "OnrRrGetActivePreset"));
     auto diagnostic = reinterpret_cast<int32_t(*)(void*,uint32_t,uint64_t*)>(GetProcAddress(mod, "OnrRrDiagnostic"));
     Require((traceFrame<0 && !alignPhase) || diagnostic, "Runtime lacks OnrRrDiagnostic");
     auto notifyListReset = reinterpret_cast<void(*)(void*, void*)>(GetProcAddress(mod, "OnrRrNotifyD3d12ListReset"));
@@ -678,6 +699,29 @@ BenchResult RunRuntimeBench(const std::string& label, const fs::path& dllPath, c
 
     BenchResult res;
     res.label = label;
+    {
+        auto presetToName = [](uint32_t p) -> std::string {
+            switch (p) {
+            case ONR_RR_PRESET_FULL: return "full";
+            case ONR_RR_PRESET_QUALITY: return "quality";
+            case ONR_RR_PRESET_BALANCED: return "balanced";
+            case ONR_RR_PRESET_PERFORMANCE: return "performance";
+            case ONR_RR_PRESET_ULTRA_PERFORMANCE: return "ultra_performance";
+            case ONR_RR_PRESET_V2_EXPERIMENTAL: return "v2_experimental";
+            default: return "unknown";
+            }
+        };
+        uint32_t activeP = preset;
+        uint32_t patchOn = 0, hfaOn = 0;
+        char noteBuf[256] {};
+        if (getActivePreset && getActivePreset(ctx, &activeP, &patchOn, &hfaOn, noteBuf, sizeof(noteBuf)) == ONR_RR_OK) {
+            res.activePreset = ActivePreset{activeP, patchOn != 0, hfaOn != 0};
+            res.activePresetName = presetToName(activeP);
+            res.presetNote = noteBuf;
+        } else {
+            res.presetNote = getActivePreset ? "OnrRrGetActivePreset failed" : "OnrRrGetActivePreset unavailable";
+        }
+    }
     auto captureFrame = [&](const char* phase, uint32_t index) {
         if (!parityAllFrames) return;
         auto pixels = ReadbackTextureHalf(dev.Get(), q.Get(), ca.Get(), cl.Get(), fence.Get(), fv, output, notifyAllocReset, notifyListReset);
@@ -776,7 +820,7 @@ try
     fs::path dataDir = L"build/asi/stage/OtterRR";
     bool dataDirExplicit = false;
     fs::path baselineDataDir;
-    fs::path dlssdPath = L"C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll";
+    fs::path dlssdPath; if (const char* e = std::getenv("ONR_RR_DLSSD"); e && *e) dlssdPath = e;
     fs::path outDir = L"docs/test-evidence/runs/latest";
     uint32_t rw = 1706, rh = 960, ow = 2560, oh = 1440;
     uint32_t warmup = 32, steady = 120, drs = 64;
@@ -799,7 +843,11 @@ try
             outName = "ultra_performance";
             return ONR_RR_PRESET_ULTRA_PERFORMANCE;
         }
-        throw std::runtime_error("Preset must be full, quality, balanced, performance, or ultra_performance");
+        if (low == L"v2" || low == L"v2_experimental" || low == L"v2-experimental" || low == L"5") {
+            outName = "v2_experimental";
+            return ONR_RR_PRESET_V2_EXPERIMENTAL;
+        }
+        throw std::runtime_error("Preset must be full, quality, balanced, performance, ultra_performance, or v2");
     };
     auto parseCompiler = [](const std::wstring& value) -> CompilerSpec {
         if (value == L"env" || value == L"auto") return {0, "auto"};
@@ -808,6 +856,9 @@ try
         if (value == L"aco-strict") return {3, "aco-strict"};
         throw std::runtime_error("Compiler must be env, auto, aco, aco-strict, or llpc");
     };
+
+    if (const wchar_t* envPreset = _wgetenv(L"ONR_RR_PRESET"); envPreset && *envPreset)
+        preset = parsePreset(envPreset, presetName);
 
     for (int i = 1; i < argc; ++i)
     {
@@ -837,12 +888,12 @@ try
         else if (arg == L"--align-engine-phase") alignPhase = std::stol(argv[++i]) != 0;
         else throw std::runtime_error("Unknown option");
     }
-    if (baselineDataDir.empty()) baselineDataDir = dataDir;
+    const bool hasBase = !baselinePath.empty();
+    Require(!hasBase || !baselineDataDir.empty(), "--baseline-runtime requires --baseline-data-dir for that runtime");
     if (!runtimeExplicit && !fs::exists(runtimePath) && fs::exists(L"build/asi/stage/OptiScaler/plugins/openrr-amd.asi")) {
         runtimePath = L"build/asi/stage/OptiScaler/plugins/openrr-amd.asi";
         if (!dataDirExplicit && !fs::exists(dataDir) && fs::exists(L"build/asi/stage/openrr-amd")) {
             dataDir = L"build/asi/stage/openrr-amd";
-            if (baselineDataDir == L"build/asi/stage/OtterRR") baselineDataDir = dataDir;
         }
     }
 
@@ -854,12 +905,13 @@ try
                 rw, rh, ow, oh, warmup, steady, drs, fastMode, presetName.c_str(), optionalGuides ? 1 : 0);
 
     BenchResult baseRes {};
-    bool hasBase = !baselinePath.empty();
     if (hasBase)
     {
         Require(fs::exists(baselinePath), "Baseline runtime module not found: " + baselinePath.string());
         baseRes = RunRuntimeBench("baseline", baselinePath, baselineDataDir, dlssdPath, outDir, rw, rh, ow, oh, warmup, steady, drs, backendStr, fastMode, optionalGuides, baselineCompiler, parityAllFrames, traceFrame, alignPhase, preset);
-        std::printf("[baseline] compiler: requested=%s passed=%u actual=%s | steady: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | DRS: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | VRAM: feature=%.1f MB (DRS %.1f MB), proc_delta=%.1f MB\n",
+        std::printf("[baseline] active_preset=%s%s%s | compiler: requested=%s passed=%u actual=%s | steady: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | DRS: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | VRAM: feature=%.1f MB (DRS %.1f MB), proc_delta=%.1f MB\n",
+                    baseRes.describePreset().c_str(),
+                    baseRes.presetNote.empty() ? "" : " note=", baseRes.presetNote.c_str(),
                     baseRes.compilerRequested.c_str(), baseRes.compilerPassed, baseRes.compilerActualRoute.c_str(),
                     baseRes.steadyGpuMs.mean, baseRes.steadyGpuMs.median, baseRes.steadyGpuMs.p95, baseRes.steadyGpuMs.max,
                     baseRes.drsGpuMs.mean, baseRes.drsGpuMs.median, baseRes.drsGpuMs.p95, baseRes.drsGpuMs.max,
@@ -867,17 +919,29 @@ try
     }
 
     BenchResult candRes = RunRuntimeBench("candidate", runtimePath, dataDir, dlssdPath, outDir, rw, rh, ow, oh, warmup, steady, drs, backendStr, fastMode, optionalGuides, candidateCompiler, parityAllFrames, traceFrame, alignPhase, preset);
-    std::printf("[candidate] compiler: requested=%s passed=%u actual=%s | steady: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | DRS: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | VRAM: feature=%.1f MB (DRS %.1f MB), proc_delta=%.1f MB\n",
+    std::printf("[candidate] active_preset=%s%s%s | compiler: requested=%s passed=%u actual=%s | steady: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | DRS: mean=%.3f ms, median=%.3f ms, p95=%.3f ms, max=%.3f ms | VRAM: feature=%.1f MB (DRS %.1f MB), proc_delta=%.1f MB\n",
+                candRes.describePreset().c_str(),
+                candRes.presetNote.empty() ? "" : " note=", candRes.presetNote.c_str(),
                 candRes.compilerRequested.c_str(), candRes.compilerPassed, candRes.compilerActualRoute.c_str(),
                 candRes.steadyGpuMs.mean, candRes.steadyGpuMs.median, candRes.steadyGpuMs.p95, candRes.steadyGpuMs.max,
                 candRes.drsGpuMs.mean, candRes.drsGpuMs.median, candRes.drsGpuMs.p95, candRes.drsGpuMs.max,
                 candRes.featureSelfMbSteady, candRes.featureSelfMbDrs, candRes.processVramDeltaMbSteady);
 
     bool parityPassed = true;
+    const bool presetVerified = baseRes.activePreset && candRes.activePreset;
+    const bool presetMatched = presetVerified && baseRes.activePreset == candRes.activePreset;
     std::string parityFailure;
     std::ostringstream parityJson;
     if (hasBase)
     {
+        if (!presetVerified) {
+            std::printf("[parity] Active preset unverified; comparing output pixels only.\n");
+        } else if (!presetMatched) {
+            parityPassed = false;
+            parityFailure = "Active preset mismatch (baseline=" + baseRes.describePreset() +
+                            " vs candidate=" + candRes.describePreset() + "); ";
+            std::printf("[parity] FAIL: %s\n", parityFailure.c_str());
+        }
         auto isFiniteHalf = [](uint16_t h) -> bool {
             return ((h >> 10) & 31u) != 31u;
         };
@@ -959,6 +1023,22 @@ try
         }
     }
 
+    auto jsonEscape = [](const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            if (c == '\\' || c == '"') { out.push_back('\\'); out.push_back(c); }
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '\t') out += "\\t";
+            else out.push_back(c);
+        }
+        return out;
+    };
+
+    auto jsonBool = [](bool value) { return value ? "true" : "false"; };
+    const auto& base = baseRes.activePreset;
+    const auto& cand = candRes.activePreset;
     std::ofstream summary(outDir / "summary.json");
     summary << "{\n"
             << "  \"resolution\": \"" << rw << "x" << rh << "->" << ow << "x" << oh << "\",\n"
@@ -970,9 +1050,18 @@ try
             << "  \"candidate_compiler_route\": \"" << candRes.compilerActualRoute << "\",\n"
             << "  \"fast_mode\": " << fastMode << ",\n"
             << "  \"preset\": \"" << presetName << "\",\n"
+            << "  \"baseline_active_preset\": \"" << (hasBase ? baseRes.activePresetName : "") << "\",\n"
+            << "  \"baseline_patch_applied\": " << (base ? jsonBool(base->patchApplied) : "null") << ",\n"
+            << "  \"baseline_headfa_active\": " << (base ? jsonBool(base->headfaActive) : "null") << ",\n"
+            << "  \"baseline_preset_note\": \"" << (hasBase ? jsonEscape(baseRes.presetNote) : "") << "\",\n"
+            << "  \"candidate_active_preset\": \"" << candRes.activePresetName << "\",\n"
+            << "  \"candidate_patch_applied\": " << (cand ? jsonBool(cand->patchApplied) : "null") << ",\n"
+            << "  \"candidate_headfa_active\": " << (cand ? jsonBool(cand->headfaActive) : "null") << ",\n"
+            << "  \"candidate_preset_note\": \"" << jsonEscape(candRes.presetNote) << "\",\n"
+            << "  \"preset_matched\": " << (presetVerified ? jsonBool(presetMatched) : "null") << ",\n"
             << "  \"parity_coverage\": \"" << (parityAllFrames?"all_measured_frames":"phase_last_frame") << "\",\n"
             << "  \"warmup\": " << warmup << ", \"frames\": " << steady << ", \"drs_frames\": " << drs << ",\n"
-            << "  \"parity_passed\": " << (parityPassed ? "true" : "false") << ",\n"
+            << "  \"parity_passed\": " << (hasBase && !presetVerified && parityPassed ? "null" : jsonBool(parityPassed)) << ",\n"
             << "  \"parity\": {\n" << parityJson.str() << "\n  },\n"
             << "  \"baseline\": {\"steady_median_ms\": " << baseRes.steadyGpuMs.median
             << ", \"steady_p95_ms\": " << baseRes.steadyGpuMs.p95 << ", \"drs_median_ms\": " << baseRes.drsGpuMs.median << "},\n"

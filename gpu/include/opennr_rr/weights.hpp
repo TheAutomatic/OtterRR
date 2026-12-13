@@ -123,7 +123,7 @@ struct OnrSlimWeights {
     const OnrSlimDirEntry* find(const char* key) const;
 };
 
-// Returns the canonical ArmE-1P tensor directory layout for (mlp_hid in {96,128}, lf_on).
+// Returns the canonical L1 slim tensor directory layout for (mlp_hid in {96,128}, lf_on).
 // Sets out_payload_bytes to the exact byte length of the packed payload (excluding the 64 B GPU guard).
 std::vector<OnrSlimTensorSpec> onrslim1_canonical_layout(uint16_t mlp_hid, bool lf_on, uint64_t* out_payload_bytes = nullptr);
 
@@ -139,6 +139,123 @@ bool load_onrslim1(const std::wstring& path,
                    OnrSlimWeights& out,
                    std::string& err,
                    const uint8_t* expected_base_payload_sha256 = nullptr);
+
+// ============================================================================
+// ONRV2C1 (OtterRR v2 No-ReLU unified 5-stage fail-closed binary container)
+// ============================================================================
+constexpr uint32_t kV2FlagL1Shqk       = 1u << 0;
+constexpr uint32_t kV2FlagL21p2w       = 1u << 1;
+constexpr uint32_t kV2FlagL2InplaceOk  = 1u << 2;
+constexpr uint32_t kV2FlagL31pM5       = 1u << 3;
+constexpr uint32_t kV2FlagDeepReluL45  = 1u << 4;
+constexpr uint32_t kV2FlagK32Steady    = 1u << 5;
+constexpr uint32_t kV2FlagDec0Half     = 1u << 6;
+constexpr uint32_t kV2KnownFlags       = 0x7Fu;
+constexpr uint32_t kV2RequiredFlags    = kV2FlagL1Shqk | kV2FlagL21p2w | kV2FlagL31pM5 |
+                                         kV2FlagDeepReluL45 | kV2FlagK32Steady | kV2FlagDec0Half;
+
+constexpr uint64_t kV2SecOffK32Embed    = 0ull;
+constexpr uint64_t kV2SecBytesK32Embed  = 18432ull;
+constexpr uint64_t kV2SecOffK32EmbedB   = 18432ull;
+constexpr uint64_t kV2SecBytesK32EmbedB = 192ull;
+constexpr uint64_t kV2SecOffL1Slim      = 18688ull;
+constexpr uint64_t kV2SecBytesL1Slim    = 135456ull;
+constexpr uint64_t kV2SecOffL21p        = 154368ull;
+constexpr uint64_t kV2SecBytesL21p      = 266752ull;
+constexpr uint64_t kV2SecOffL31p        = 421120ull;
+constexpr uint64_t kV2SecBytesL31p      = 456704ull;
+constexpr uint64_t kV2SecOffDec0Half    = 877824ull;
+constexpr uint64_t kV2SecBytesDec0H96   = 51456ull;
+constexpr uint64_t kV2SecBytesDec0H64   = 45056ull;
+constexpr uint64_t kV2PayloadBytesH96   = 929280ull;
+constexpr uint64_t kV2PayloadBytesH64   = 922880ull;
+constexpr uint16_t kV2CanonicalTensorCount = 99u;
+
+#pragma pack(push, 1)
+struct OnrV2C1Header {
+    char     magic[8];
+    uint32_t format_ver;
+    uint32_t flags;
+    uint16_t l1_hid;
+    uint16_t l2_hid;
+    uint16_t l3_hid;
+    uint16_t dec0_hid;
+    uint16_t tensor_count;
+    uint16_t s_dfn_enc1_f16;
+    uint16_t s_dfn_dec1_f16;
+    uint16_t s_skip_dec1_f16;
+    uint16_t s_dfn_enc2_f16;
+    uint16_t s_dfn_dec2_f16;
+    uint16_t s_skip_dec2_f16;
+    uint16_t s_dfn_enc3_f16;
+    uint16_t s_dfn_dec3_f16;
+    uint16_t s_skip_dec3_f16;
+    uint16_t s_dfn_dec0_f16;
+    uint16_t s_skip_dec0_f16;
+    float    head_k_scale;
+    float    head_k_tanh;
+    uint32_t dir_offset;
+    uint32_t reserved0;
+    uint64_t payload_offset;
+    uint64_t payload_bytes;
+    uint64_t diff_offset;
+    uint64_t diff_bytes;
+    uint8_t  payload_sha256[32];
+    uint8_t  base_payload_sha256[32];
+    char     profile_tag[32];
+    uint8_t  reserved[64];
+};
+#pragma pack(pop)
+
+static_assert(sizeof(OnrV2C1Header) == 256, "OnrV2C1Header must be 256 bytes");
+
+struct OnrV2C1TensorSpec {
+    const char* name;
+    uint16_t dtype;
+    uint16_t rank;
+    uint32_t dims[3];
+    uint64_t offset_rel;
+    uint64_t byte_size;
+    uint32_t active_rows;
+    uint32_t row_bytes;
+    uint32_t zero_col_begin;
+    uint32_t zero_col_end;
+    uint32_t zero_row_begin;
+    uint32_t zero_row_end;
+};
+
+struct OnrV2C1Weights {
+    OnrV2C1Header header{};
+    std::vector<OnrSlimDirEntry> entries;
+    std::vector<uint8_t> payload;
+    std::string profile_tag;
+    std::string payload_sha256_hex;
+    std::string file_sha256_hex;
+    uint8_t file_sha256[32] = {};
+    bool base_sha_checked = false;
+
+    const OnrSlimDirEntry* find(const char* key) const;
+};
+
+// Returns the canonical 99-tensor ONRV2C1 directory layout for dec0_hid in {96, 64}.
+std::vector<OnrV2C1TensorSpec> onrv2c1_canonical_layout(uint16_t dec0_hid,
+                                                        uint64_t* out_payload_bytes = nullptr);
+
+// Fail-closed parser for ONRV2C1 v1 in-memory buffer and file paths.
+// On failure, leaves `out` untouched and populates `err`.
+bool parse_onrv2c1(const uint8_t* raw_data,
+                   size_t raw_size,
+                   OnrV2C1Weights& out,
+                   std::string& err,
+                   const uint8_t* expected_base_payload_sha256 = nullptr);
+
+bool load_onrv2c1(const std::wstring& path,
+                  OnrV2C1Weights& out,
+                  std::string& err,
+                  const uint8_t* expected_base_payload_sha256 = nullptr);
+
+// Lightweight header probe for kernel stem selection (reads dec0_hid from ONRV2C1 header).
+bool probe_onrv2c1_dec0_hid(const std::wstring& path, uint16_t& out_dec0_hid);
 
 struct OnrwDiffProbe {
     bool valid = false;

@@ -14,7 +14,7 @@ global column-major FP16 vector8 load。enc128发生额外展开、代码增大�
 
 固定Mesa96cb43121031992b85767f9c1be8f3f48e22b1d2，capturev4、
 global/vector8、wave32。私有Mesa源码位于WSL
-/home/kenny/work/openrr-mesa-aco/source。没有更换编译器版本。
+<USER_HOME>/work/openrr-mesa-aco/source。没有更换编译器版本。
 
 1. radv_shader.c:619先lower flexible dimensions，626调用
    radv_nir_lower_cooperative_matrix；此时仍是deref。

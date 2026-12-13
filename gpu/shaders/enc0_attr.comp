@@ -489,7 +489,11 @@ vec2 reflection_mv(ivec2 X, vec3 n) {
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U32x4View { uvec4 v[]; };
 // the 48 attributes of the pixel are built in registers and written as 6 x 16 bytes at the end
+#ifdef LT_ATTR_K32_STEADY
+float16_t A[32];
+#else
 float16_t A[48];
+#endif
 #define put(base, k, v) A[k] = float16_t(v)
 uint attr_pair(uint a, uint b) {
     // The attributes are already rounded to fp16. Preserve those bits instead
@@ -750,15 +754,26 @@ void main() {
 #ifdef LT_ATTR_CL
         [[unroll]] for (uint c = 0u; c < 3u; ++c) {
             AP float e = (valid ? (near1 ? hist_closed(h[c], rho1) : enc_log(expo * decode_hist(h[c], rexp))) : enc_log(expo * col[c])) * C(0x3a4);
+#ifdef LT_ATTR_K32_STEADY
+            uint dch = (k == 3) ? ((c < 2u) ? (10u + c) : 30u) : (dst[k] + c);
+            put(base, dch, min(no_nan(e), 1024.0));
+#else
             put(base, dst[k] + c, min(no_nan(e), 1024.0));
+#endif
         }
 #else
         [[unroll]] for (uint c = 0u; c < 3u; ++c) {
             float y = valid ? decode_hist(h[c], rexp) : col[c];
             AP float e = enc_log(expo * y) * C(0x3a4);
+#ifdef LT_ATTR_K32_STEADY
+            uint dch = (k == 3) ? ((c < 2u) ? (10u + c) : 30u) : (dst[k] + c);
+            put(base, dch, min(no_nan(e), 1024.0));
+#else
             put(base, dst[k] + c, min(no_nan(e), 1024.0));
+#endif
         }
 #endif
+#ifndef LT_ATTR_K32_STEADY
         if (k == 1) {
             AP float u2 = (u * float(CI(0x350))) * C(0x360), v2 = (v * float(CI(0x354))) * C(0x364);
 #ifdef LT_ATTR_NODS2
@@ -780,10 +795,21 @@ void main() {
             }
 #endif
         }
+#endif
         if (k == 0) { hxd = hxp; hyd = hyp; vd = valid; }
         if (k == 3) { hxr = hxp; hyr = hyp; vr = valid; }
     }
     // recurrent hidden state at the dilated (26) and reflection (39) reprojections
+#ifdef LT_ATTR_K32_STEADY
+    {
+        AP float uh = fma(hxd, C(0x310), C(0x318)), vh = fma(hyd, C(0x314), C(0x31c));
+        vec4 hs = bl_hid(uh, vh);
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            AP float a = (vd ? hs[c] : 0.0) * C(0x3a8);
+            put(base, 26u + c, a);
+        }
+    }
+#else
 #ifdef LT_ATTR_HID1
     vec4 hid0 = vec4(0.0);
 #endif
@@ -803,6 +829,7 @@ void main() {
             put(base, (k == 0 ? 26u : 39u) + c, a);
         }
     }
+#endif
     // albedo, normals, roughness (zeroed where both albedos are 0), motion logs, exposure, unused guides
     uvec3 ab = alb_at(X), sb = spec_at(X);
 #ifdef LT_ATTR_TAB
@@ -819,6 +846,10 @@ void main() {
     put(base, 23u, min(zero ? 0.0 : nrm.z, 2.0));
     put(base, 24u, min(zero ? 0.0 : rough, 2.0));
     put(base, 25u, hist_disabled() ? 0.0 : min(mvlog, 1000.0));
+#ifdef LT_ATTR_K32_STEADY
+    put(base, 9u, explog);
+    put(base, 31u, hist_disabled() ? 0.0 : min(rflog, 1000.0));
+#else
     put(base, 38u, hist_disabled() ? 0.0 : min(rflog, 1000.0));
     [[unroll]] for (uint k = 30u; k < 34u; ++k) put(base, k, 0.0);
     // 31: the SSS guide, exposed, as a signed log clamped to +-8 (NaN 0)
@@ -851,6 +882,7 @@ void main() {
     }
     put(base, 34u, explog);
     [[unroll]] for (uint k = 43u; k < 48u; ++k) put(base, k, 0.0);
+#endif
     U32x4View o = U32x4View(uint64_t(pc.attr));
 #ifdef LT_ATTR_LATE
     AT32(F16x4Buf, pc.dfn, gid, 8u).v[0] = dfn_px;
@@ -870,6 +902,25 @@ void main() {
     // the dither of enc0 (DITH in onr_block_w1.glsl), two attributes per word
     uint nn = noise | noise << 16;
 #ifdef LT_ATTR_E8
+#ifdef LT_ATTR_K32_STEADY
+    uint dd[16];
+    [[unroll]] for (uint q = 0u; q < 16u; ++q) {
+        uint w = attr_pair(2u * q, 2u * q + 1u);
+        if ((w & 0x7fffu) == 0u) w &= 0xffff0000u;
+        if ((w & 0x7fff0000u) == 0u) w &= 0x0000ffffu;
+        uint m = w & 0xfc00fc00u;
+        AP f16vec2 tt = unpackFloat2x16(w) + unpackFloat2x16(m | nn);
+        AP f16vec2 r = tt - unpackFloat2x16(m);
+        dd[q] = packFloat2x16(r) & 0xff80ff80u;
+    }
+    uint b0_[4], b1_[4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        b0_[i] = qe4_pack2(qe4_pair32(vec2(unpackFloat2x16(dd[2u * i]))), qe4_pair32(vec2(unpackFloat2x16(dd[2u * i + 1u]))));
+        b1_[i] = qe4_pack2(qe4_pair32(vec2(unpackFloat2x16(dd[8u + 2u * i]))), qe4_pair32(vec2(unpackFloat2x16(dd[8u + 2u * i + 1u]))));
+    }
+    o.v[gid * 2u] = uvec4(b0_[0], b0_[1], b1_[0], b1_[1]);
+    o.v[gid * 2u + 1u] = uvec4(b0_[2], b0_[3], b1_[2], b1_[3]);
+#else
 #ifdef LT_ATTR_K32
     const bool k32 = (pc.hist_off & 4u) != 0u;
     if (k32) {
@@ -925,6 +976,7 @@ void main() {
         }
         o.v[gid * 3u + 2u] = uvec4(b2_[0], b2_[1], b2_[2], b2_[3]);
     }
+#endif
 #else
     uint hb[12], pl[2] = uint[2](0u, 0u), dprev = 0u;
     [[unroll]] for (uint q = 0u; q < 24u; ++q) {

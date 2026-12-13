@@ -497,7 +497,8 @@ static uint32_t ParsePresetArg(const std::string& p)
     if (p == "balanced" || p == "2") return ONR_RR_PRESET_BALANCED;
     if (p == "performance" || p == "3") return ONR_RR_PRESET_PERFORMANCE;
     if (p == "ultra_performance" || p == "ultra" || p == "4") return ONR_RR_PRESET_ULTRA_PERFORMANCE;
-    Fail("unknown --preset " + p + " (expected full, quality, balanced, performance, or ultra_performance)");
+    if (p == "v2" || p == "v2_experimental" || p == "5") return ONR_RR_PRESET_V2_EXPERIMENTAL;
+    Fail("unknown --preset " + p + " (expected full, quality, balanced, performance, ultra_performance, or v2)");
     return ONR_RR_PRESET_FULL;
 }
 
@@ -510,6 +511,7 @@ static const char* PresetNameStr(uint32_t p)
     case ONR_RR_PRESET_BALANCED: return "balanced";
     case ONR_RR_PRESET_PERFORMANCE: return "performance";
     case ONR_RR_PRESET_ULTRA_PERFORMANCE: return "ultra_performance";
+    case ONR_RR_PRESET_V2_EXPERIMENTAL: return "v2_experimental";
     default: return "unknown";
     }
 }
@@ -1372,7 +1374,7 @@ int main(int argc, char** argv)
     Require(!args.dlssd.empty(), "--dlssd required");
     if (args.casesJson.empty())
     {
-        const fs::path def = fs::path("C:/Users/Kenny/Downloads/OpenRR/build/RR_Contrast/cases") /
+        const char* ce = std::getenv("ONR_RR_CONTRAST_CASES"); const fs::path def = fs::path((ce && *ce) ? ce : "cases") /
             (args.suite == "v2_motion" ? "cases_v2_motion.json" : "cases.json");
         args.casesJson = def;
     }

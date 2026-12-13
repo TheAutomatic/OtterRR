@@ -4,7 +4,7 @@
 > **Worker**: `w6-game-rtmlas`  
 > **Baseline Anchor**: `OpenRR asi-plugin @ 7d38831` (`v0.1.7.1plus3`)  
 > **Hardware**: AMD Radeon RX 9070 XT 16 GB (`gfx1201`, Navi 48, RDNA4), Adrenalin `26.11.2`, 4K output (`3840x2160`), OpenRR `1920x1080 -> 3840x2160` (`Mode = new` / `Fast=2` per isolated config), FG OFF, DRS OFF, VSync OFF.  
-> **Run-ID Root**: `C:\Temp\s5_w6_g6\` (pure ASCII local Windows staging; zero mutations to original MC save, original MC `options.txt`, frozen OpenRR dirs, or read-only `/home/kenny/work/rdna4-rt-layer`).
+> **Run-ID Root**: `C:\Temp\s5_w6_g6\` (pure ASCII local Windows staging; zero mutations to original MC save, original MC `options.txt`, frozen OpenRR dirs, or read-only `<USER_HOME>/work/rdna4-rt-layer`).
 
 ---
 
@@ -39,11 +39,11 @@ A memory-wall / VRAM-pressure `GO` claim is **only** valid when backed by all th
 ## 2. Isolated Environment, Route & 3-Separate-Launch Protocol
 
 ### 2.1 Isolation & Provenance (Zero Mutation of Originals)
-- **Original MC RTX instance** (`C:\Users\Kenny\AppData\Local\RtxRemixMinecraft\PrismLauncher\instances\NVIDIA RTX Remix for Minecraft\.minecraft\`): **100% READ-ONLY**.
+- **Original MC RTX instance** (`<USER_HOME>\AppData\Local\RtxRemixMinecraft\PrismLauncher\instances\NVIDIA RTX Remix for Minecraft\.minecraft\`): **100% READ-ONLY**.
 - **Isolated MC runtime**: `C:\Temp\s5_w6_g6\mc_isolated\.minecraft\` launched directly via `javaw.exe` (`-Xms512m -Xmx4096m`, `--gameDir C:\Temp\s5_w6_g6\mc_isolated\.minecraft`, `--quickPlaySingleplayer s5_g6_rtmlas_demo`).
   - Read-only NTFS junctions: `mods`, `textures`, `resourcepacks`.
   - Independent copies: `remix-sdk`, `config`, `.fabric`, `user.conf`, `rtx.conf`, `dxvk.conf`, `options.txt`, and `saves\s5_g6_rtmlas_demo` (re-copied fresh from read-only `NVIDIA RTX Demo` before **every** session).
-- **Read-only `rdna4-rt-layer` provenance** (`/home/kenny/work/rdna4-rt-layer` untouched; staged copies in `C:\Temp\s5_w6_g6\layer\`):
+- **Read-only `rdna4-rt-layer` provenance** (`<USER_HOME>/work/rdna4-rt-layer` untouched; staged copies in `C:\Temp\s5_w6_g6\layer\`):
   - `redrt_layer.dll`: `714932e3edfa44e53302eb9037352d2599d5d9876d34d93c65ecd3e2a4797f6f` (5,015,128 B)
   - `VK_LAYER_REDRT_unlock_autostart.json`: `054702fba4423e6a6a174ee4111f6f22ef274d907e0cbd2412f3276adeacd846` (544 B)
   - `rtx-remix-universal.toml`: `ff1abfcdf79f28b1123cab1d636e9a3e47a003d183d155b716689f45c5be848a` (1,994 B)
@@ -113,7 +113,7 @@ A memory-wall / VRAM-pressure `GO` claim is **only** valid when backed by all th
   1. **Run 1 (`rd12_s2_rra`, `--rra-ray-history-buffer-size default`)**: PID `5084` stalled `> 45 s` at `0%`, pinned `6.89 GiB` Dedicated VRAM + `14.0 GiB` Shared Memory (cleared by user `Win+Ctrl+Shift+B`).
   2. **Run 2 (`rd12_s2_rra_v2`, `--rra-ray-history-buffer-size disabled`)**: PID `27080` stalled `> 92.5 s` at `0%`, pinned `~5.8 GiB` Dedicated VRAM (`Adapter Dedicated = 8.31 GiB / 16 GiB`, `~7.7 GiB` free).
 - **Policy Decision**: **Session 2 (RRA on MC RTX Remix)** is permanently classified **`BLOCKED_ENV`** on `Adrenalin 26.11.2 + RDTS 1872` and must NOT be re-triggered on `javaw.exe`. By contrast, **Session 1 (RGP `-m profiling`)** (5/5 captures, 6–7 s/capture, `parse_err=0`, zero zombies) and **Session 3 (Zero-RDS PresentMon)** work cleanly.
-- **Safety & Integrity Verified**: All session PIDs verified cleanly exited (`0` lingering PIDs, `0` RDS); `restore_and_verify.py` verified **16/16** original MC/Portal/Godot SHA-256 hashes `[OK]`; `/home/kenny/work/rdna4-rt-layer` 100% read-only.
+- **Safety & Integrity Verified**: All session PIDs verified cleanly exited (`0` lingering PIDs, `0` RDS); `restore_and_verify.py` verified **16/16** original MC/Portal/Godot SHA-256 hashes `[OK]`; `<USER_HOME>/work/rdna4-rt-layer` 100% read-only.
 
 ### 3.5 Completed: High-Distance `renderDistance=24, simulationDistance=16` Session 1 (RGP Profiling, 3/3 Captures)
 - **Session PIDs**: `RadeonDeveloperService.exe` PID `19320`, `javaw.exe` PID `27280` (both verified cleanly exited, `pids_still_running: []`).

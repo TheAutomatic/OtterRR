@@ -1162,7 +1162,7 @@ bool parse_onrslim1(const uint8_t* raw_data,
             throw std::runtime_error("unknown ONRSLIM1 flag bits set");
         }
         if ((hdr.flags & kSlimFlagOnePass) == 0u) {
-            throw std::runtime_error("ONRSLIM1 requires kSlimFlagOnePass (ArmE-1P)");
+            throw std::runtime_error("ONRSLIM1 requires kSlimFlagOnePass (L1 slim)");
         }
         if ((hdr.flags & kSlimFlagHasEmbeddedDiff) != 0u) {
             throw std::runtime_error("ONRSLIM1 embedded ONRWDIFF1 is not supported in v1 loader");
@@ -1195,7 +1195,7 @@ bool parse_onrslim1(const uint8_t* raw_data,
             throw std::runtime_error("invalid ONRSLIM1 shift_enc (must be 0 or 2)");
         }
         if (hdr.shift_dec_even != 0u || hdr.shift_dec_odd != 0u) {
-            throw std::runtime_error("invalid ONRSLIM1 shift_dec (must be 0 for ArmE-1P in-place safety)");
+            throw std::runtime_error("invalid ONRSLIM1 shift_dec (must be 0 for L1 slim in-place safety)");
         }
         if (hdr.ls_f16 != 0x3800u ||
             hdr.s_dfn_enc1_f16 != 0x409Eu ||
@@ -1415,6 +1415,465 @@ bool load_onrslim1(const std::wstring& path,
         return parse_onrslim1(raw.data(), raw.size(), out, err, expected_base_payload_sha256);
     } catch (const std::exception& e) {
         err = e.what();
+        return false;
+    }
+}
+
+const OnrSlimDirEntry* OnrV2C1Weights::find(const char* key) const {
+    if (!key) return nullptr;
+    const size_t klen = std::strlen(key);
+    if (klen == 0 || klen >= sizeof(OnrSlimDirEntry::name)) return nullptr;
+    for (const auto& e : entries) {
+        if (std::strncmp(e.name, key, sizeof(e.name)) == 0) return &e;
+    }
+    return nullptr;
+}
+
+std::vector<OnrV2C1TensorSpec> onrv2c1_canonical_layout(uint16_t dec0_hid, uint64_t* out_payload_bytes) {
+    std::vector<OnrV2C1TensorSpec> specs;
+    if (dec0_hid != 96u && dec0_hid != 64u) {
+        if (out_payload_bytes) *out_payload_bytes = 0;
+        return specs;
+    }
+    specs.reserve(kV2CanonicalTensorCount);
+    uint64_t cur = 0;
+    auto push = [&](const char* name, uint16_t dtype, uint16_t rank,
+                    uint32_t d0, uint32_t d1, uint32_t d2,
+                    uint32_t active_rows = 0, uint32_t row_bytes = 0,
+                    uint32_t zero_col_begin = 0, uint32_t zero_col_end = 0,
+                    uint32_t zero_row_begin = 0, uint32_t zero_row_end = 0) {
+        const uint64_t elem_bytes = (dtype == kSlimDtypeE4M3FN) ? 1ull : 2ull;
+        uint64_t elems = uint64_t(d0);
+        if (rank >= 2) elems *= uint64_t(d1);
+        if (rank >= 3) elems *= uint64_t(d2);
+        const uint64_t bsz = elems * elem_bytes;
+        const uint64_t off = (cur + 255ull) & ~255ull;
+        specs.push_back(OnrV2C1TensorSpec{
+            name, dtype, rank, {d0, d1, d2}, off, bsz,
+            active_rows, row_bytes, zero_col_begin, zero_col_end, zero_row_begin, zero_row_end
+        });
+        cur = off + bsz;
+    };
+
+    // Section 1: k32_embed (base = 0, 18,688 B aligned; 4 tensors)
+    push("enc0.embed_fp16",    kSlimDtypeFP16,   1, 6144, 0,  0);
+    push("enc0.embed_fc1_k32", kSlimDtypeE4M3FN, 2, 64,   64, 0, 0u, 64u, 16u, 48u, 0u, 0u);
+    push("enc0.embed_fc2",     kSlimDtypeE4M3FN, 2, 32,   64, 0);
+    push("enc0.embed_b_k32",   kSlimDtypeFP16,   1, 96,   0,  0);
+
+    // Section 2: l1_slim_shqk (base = 18,688, 135,456 B -> padded 135,680 B; 28 tensors)
+    // Aligns byte-for-byte with onrslim1_canonical_layout(hid=96, lf_on=false) + kV2SecOffL1Slim.
+    push("enc1.w_mrg_in",  kSlimDtypeE4M3FN, 2, 64,  128, 0);
+    push("enc1.b_mrg_in",  kSlimDtypeFP16,   1, 64,  0,   0);
+    push("enc1.w_qkv",     kSlimDtypeE4M3FN, 2, 192, 64,  0, 0u, 64u, 0u, 0u, 64u, 128u);
+    push("enc1.b_qkv",     kSlimDtypeFP16,   1, 192, 0,   0, 0u, 2u,  0u, 0u, 64u, 128u);
+    push("enc1.rpb",       kSlimDtypeFP16,   3, 2,   16,  16);
+    push("enc1.w_proj",    kSlimDtypeE4M3FN, 2, 64,  64,  0);
+    push("enc1.b_proj",    kSlimDtypeFP16,   1, 64,  0,   0);
+    push("enc1.w_fc1",     kSlimDtypeE4M3FN, 2, 192, 64,  0);
+    push("enc1.b_fc1",     kSlimDtypeFP16,   1, 192, 0,   0);
+    push("enc1.w_fc2",     kSlimDtypeE4M3FN, 2, 64,  96,  0);
+    push("enc1.b_fc2",     kSlimDtypeFP16,   1, 64,  0,   0);
+    push("enc1.w_dfn",     kSlimDtypeE4M3FN, 2, 16,  64,  0, 3u, 64u);
+    push("enc1.b_dfn",     kSlimDtypeFP16,   1, 16,  0,   0, 3u, 2u);
+    push("enc1.w_mrg_out", kSlimDtypeE4M3FN, 2, 96,  256, 0);
+    push("enc1.b_mrg_out", kSlimDtypeFP16,   1, 96,  0,   0);
+    push("dec1.w_up",      kSlimDtypeE4M3FN, 3, 4,   64,  96);
+    push("dec1.b_up",      kSlimDtypeFP16,   2, 4,   64,  0);
+    push("dec1.w_qkv",     kSlimDtypeE4M3FN, 2, 192, 64,  0, 0u, 64u, 0u, 0u, 64u, 128u);
+    push("dec1.b_qkv",     kSlimDtypeFP16,   1, 192, 0,   0, 0u, 2u,  0u, 0u, 64u, 128u);
+    push("dec1.rpb",       kSlimDtypeFP16,   3, 2,   16,  16);
+    push("dec1.w_proj",    kSlimDtypeE4M3FN, 2, 64,  64,  0);
+    push("dec1.b_proj",    kSlimDtypeFP16,   1, 64,  0,   0);
+    push("dec1.w_fc1",     kSlimDtypeE4M3FN, 2, 192, 64,  0);
+    push("dec1.b_fc1",     kSlimDtypeFP16,   1, 192, 0,   0);
+    push("dec1.w_fc2",     kSlimDtypeE4M3FN, 2, 64,  96,  0);
+    push("dec1.b_fc2",     kSlimDtypeFP16,   1, 64,  0,   0);
+    push("dec1.w_dfn",     kSlimDtypeE4M3FN, 2, 16,  64,  0, 4u, 64u);
+    push("dec1.b_dfn",     kSlimDtypeFP16,   1, 16,  0,   0, 4u, 2u);
+
+    // Section 3: l2_1p (base = 154,368, 266,752 B = 133,120 l2e + 133,632 l2d; 26 tensors)
+    push("enc2.w_qkv",     kSlimDtypeE4M3FN, 2, 288, 96,  0);
+    push("enc2.b_qkv",     kSlimDtypeFP16,   1, 288, 0,   0);
+    push("enc2.rpb",       kSlimDtypeFP16,   3, 3,   16,  16);
+    push("enc2.w_proj",    kSlimDtypeE4M3FN, 2, 96,  96,  0);
+    push("enc2.b_proj",    kSlimDtypeFP16,   1, 96,  0,   0);
+    push("enc2.w_fc1",     kSlimDtypeE4M3FN, 2, 288, 96,  0);
+    push("enc2.b_fc1",     kSlimDtypeFP16,   1, 288, 0,   0);
+    push("enc2.w_fc2",     kSlimDtypeE4M3FN, 2, 96,  144, 0);
+    push("enc2.b_fc2",     kSlimDtypeFP16,   1, 96,  0,   0);
+    push("enc2.w_dfn",     kSlimDtypeE4M3FN, 2, 16,  96,  0, 3u, 96u);
+    push("enc2.b_dfn",     kSlimDtypeFP16,   1, 16,  0,   0, 3u, 2u);
+    push("enc2.w_mrg_out", kSlimDtypeE4M3FN, 2, 128, 384, 0);
+    push("enc2.b_mrg_out", kSlimDtypeFP16,   1, 128, 0,   0);
+    push("dec2.w_up",      kSlimDtypeE4M3FN, 3, 4,   96,  128);
+    push("dec2.b_up",      kSlimDtypeFP16,   2, 4,   96,  0);
+    push("dec2.w_qkv",     kSlimDtypeE4M3FN, 2, 288, 96,  0);
+    push("dec2.b_qkv",     kSlimDtypeFP16,   1, 288, 0,   0);
+    push("dec2.rpb",       kSlimDtypeFP16,   3, 3,   16,  16);
+    push("dec2.w_proj",    kSlimDtypeE4M3FN, 2, 96,  96,  0);
+    push("dec2.b_proj",    kSlimDtypeFP16,   1, 96,  0,   0);
+    push("dec2.w_fc1",     kSlimDtypeE4M3FN, 2, 288, 96,  0);
+    push("dec2.b_fc1",     kSlimDtypeFP16,   1, 288, 0,   0);
+    push("dec2.w_fc2",     kSlimDtypeE4M3FN, 2, 96,  144, 0);
+    push("dec2.b_fc2",     kSlimDtypeFP16,   1, 96,  0,   0);
+    push("dec2.w_dfn",     kSlimDtypeE4M3FN, 2, 16,  96,  0, 4u, 96u);
+    push("dec2.b_dfn",     kSlimDtypeFP16,   1, 16,  0,   0, 4u, 2u);
+
+    // Section 4: l3_1p (base = 421,120, 456,704 B = 228,096 l3e + 228,608 l3d; 26 tensors)
+    push("enc3.w_qkv",     kSlimDtypeE4M3FN, 2, 384, 128, 0);
+    push("enc3.b_qkv",     kSlimDtypeFP16,   1, 384, 0,   0);
+    push("enc3.rpb",       kSlimDtypeFP16,   3, 4,   16,  16);
+    push("enc3.w_proj",    kSlimDtypeE4M3FN, 2, 128, 128, 0);
+    push("enc3.b_proj",    kSlimDtypeFP16,   1, 128, 0,   0);
+    push("enc3.w_fc1",     kSlimDtypeE4M3FN, 2, 384, 128, 0);
+    push("enc3.b_fc1",     kSlimDtypeFP16,   1, 384, 0,   0);
+    push("enc3.w_fc2",     kSlimDtypeE4M3FN, 2, 128, 192, 0);
+    push("enc3.b_fc2",     kSlimDtypeFP16,   1, 128, 0,   0);
+    push("enc3.w_dfn",     kSlimDtypeE4M3FN, 2, 16,  128, 0, 3u, 128u);
+    push("enc3.b_dfn",     kSlimDtypeFP16,   1, 16,  0,   0, 3u, 2u);
+    push("enc3.w_mrg_out", kSlimDtypeE4M3FN, 2, 160, 512, 0);
+    push("enc3.b_mrg_out", kSlimDtypeFP16,   1, 160, 0,   0);
+    push("dec3.w_up",      kSlimDtypeE4M3FN, 3, 4,   128, 160);
+    push("dec3.b_up",      kSlimDtypeFP16,   2, 4,   128, 0);
+    push("dec3.w_qkv",     kSlimDtypeE4M3FN, 2, 384, 128, 0);
+    push("dec3.b_qkv",     kSlimDtypeFP16,   1, 384, 0,   0);
+    push("dec3.rpb",       kSlimDtypeFP16,   3, 4,   16,  16);
+    push("dec3.w_proj",    kSlimDtypeE4M3FN, 2, 128, 128, 0);
+    push("dec3.b_proj",    kSlimDtypeFP16,   1, 128, 0,   0);
+    push("dec3.w_fc1",     kSlimDtypeE4M3FN, 2, 384, 128, 0);
+    push("dec3.b_fc1",     kSlimDtypeFP16,   1, 384, 0,   0);
+    push("dec3.w_fc2",     kSlimDtypeE4M3FN, 2, 128, 192, 0);
+    push("dec3.b_fc2",     kSlimDtypeFP16,   1, 128, 0,   0);
+    push("dec3.w_dfn",     kSlimDtypeE4M3FN, 2, 16,  128, 0, 4u, 128u);
+    push("dec3.b_dfn",     kSlimDtypeFP16,   1, 16,  0,   0, 4u, 2u);
+
+    // Section 5: dec0_half (base = 877,824, 51,456 B H96 / 45,056 B H64; 15 tensors)
+    const uint32_t dhid = uint32_t(dec0_hid);
+    push("dec0.w_mrg_in",    kSlimDtypeE4M3FN, 2, 64,       128,  0);
+    push("dec0.b_mrg_in",    kSlimDtypeFP16,   1, 64,       0,    0);
+    push("dec0.w_qkv",       kSlimDtypeE4M3FN, 2, 192,      64,   0);
+    push("dec0.b_qkv",       kSlimDtypeFP16,   1, 192,      0,    0);
+    push("dec0.rpb",         kSlimDtypeFP16,   3, 2,        16,   16);
+    push("dec0.w_proj",      kSlimDtypeE4M3FN, 2, 64,       64,   0);
+    push("dec0.b_proj",      kSlimDtypeFP16,   1, 64,       0,    0);
+    push("dec0.w_fc1",       kSlimDtypeE4M3FN, 2, 2u * dhid, 64,  0);
+    push("dec0.b_fc1",       kSlimDtypeFP16,   1, 2u * dhid, 0,   0);
+    push("dec0.w_fc2",       kSlimDtypeE4M3FN, 2, 64,       dhid, 0);
+    push("dec0.b_fc2",       kSlimDtypeFP16,   1, 64,       0,    0);
+    push("dec0.w_head_main", kSlimDtypeE4M3FN, 2, 64,       64,   0);
+    push("dec0.b_head_main", kSlimDtypeFP16,   1, 64,       0,    0);
+    push("dec0.w_head_tail", kSlimDtypeE4M3FN, 2, 16,       64,   0, 8u, 64u);
+    push("dec0.b_head_tail", kSlimDtypeFP16,   1, 16,       0,    0, 8u, 2u);
+
+    const uint64_t total_aligned = (cur + 255ull) & ~255ull;
+    if (out_payload_bytes) *out_payload_bytes = total_aligned;
+    return specs;
+}
+
+bool parse_onrv2c1(const uint8_t* raw_data,
+                   size_t raw_size,
+                   OnrV2C1Weights& out,
+                   std::string& err,
+                   const uint8_t* expected_base_payload_sha256) {
+    try {
+        if (!raw_data || raw_size < sizeof(OnrV2C1Header)) {
+            throw std::runtime_error("ONRV2C1 buffer truncated (< 256 B header)");
+        }
+        OnrV2C1Header hdr{};
+        std::memcpy(&hdr, raw_data, sizeof hdr);
+
+        if (std::memcmp(hdr.magic, "ONRV2C1\0", 8) != 0) {
+            throw std::runtime_error("bad ONRV2C1 magic");
+        }
+        if (hdr.format_ver != 1u) {
+            throw std::runtime_error("unsupported ONRV2C1 format_ver: " + std::to_string(hdr.format_ver));
+        }
+        if ((hdr.flags & ~kV2KnownFlags) != 0u) {
+            throw std::runtime_error("unknown ONRV2C1 flag bits set");
+        }
+        if ((hdr.flags & kV2RequiredFlags) != kV2RequiredFlags) {
+            throw std::runtime_error("ONRV2C1 missing required v2 feature flags");
+        }
+        if (hdr.l1_hid != 96u || hdr.l2_hid != 144u || hdr.l3_hid != 192u) {
+            throw std::runtime_error("unsupported ONRV2C1 L1/L2/L3 hid dims");
+        }
+        if (hdr.dec0_hid != 96u && hdr.dec0_hid != 64u) {
+            throw std::runtime_error("unsupported ONRV2C1 dec0_hid: " + std::to_string(hdr.dec0_hid));
+        }
+        if (hdr.tensor_count != kV2CanonicalTensorCount) {
+            throw std::runtime_error("ONRV2C1 tensor_count mismatch: got " + std::to_string(hdr.tensor_count) +
+                                     ", expected " + std::to_string(kV2CanonicalTensorCount));
+        }
+        auto check_f16 = [](uint16_t u, const char* name) {
+            if ((u & 0x7C00u) == 0x7C00u) {
+                throw std::runtime_error(std::string("non-finite FP16 scalar in ONRV2C1 header: ") + name);
+            }
+        };
+        check_f16(hdr.s_dfn_enc1_f16, "s_dfn_enc1_f16");
+        check_f16(hdr.s_dfn_dec1_f16, "s_dfn_dec1_f16");
+        check_f16(hdr.s_skip_dec1_f16, "s_skip_dec1_f16");
+        check_f16(hdr.s_dfn_enc2_f16, "s_dfn_enc2_f16");
+        check_f16(hdr.s_dfn_dec2_f16, "s_dfn_dec2_f16");
+        check_f16(hdr.s_skip_dec2_f16, "s_skip_dec2_f16");
+        check_f16(hdr.s_dfn_enc3_f16, "s_dfn_enc3_f16");
+        check_f16(hdr.s_dfn_dec3_f16, "s_dfn_dec3_f16");
+        check_f16(hdr.s_skip_dec3_f16, "s_skip_dec3_f16");
+        check_f16(hdr.s_dfn_dec0_f16, "s_dfn_dec0_f16");
+        check_f16(hdr.s_skip_dec0_f16, "s_skip_dec0_f16");
+        if (!std::isfinite(hdr.head_k_scale) || !std::isfinite(hdr.head_k_tanh)) {
+            throw std::runtime_error("non-finite FP32 head_k scalar in ONRV2C1 header");
+        }
+        if (hdr.reserved0 != 0u || !all_zero_bytes(hdr.reserved, sizeof hdr.reserved)) {
+            throw std::runtime_error("non-zero reserved bytes in ONRV2C1 header");
+        }
+        if (hdr.diff_offset != 0u || hdr.diff_bytes != 0u) {
+            throw std::runtime_error("ONRV2C1 embedded ONRWDIFF1 is not supported in v1 loader");
+        }
+
+        // Validate NUL-padded ASCII profile_tag (no trailing garbage after first NUL).
+        size_t tag_len = 0;
+        while (tag_len < sizeof(hdr.profile_tag) && hdr.profile_tag[tag_len] != '\0') {
+            const unsigned char ch = static_cast<unsigned char>(hdr.profile_tag[tag_len]);
+            if (ch < 0x20u || ch > 0x7Eu) {
+                throw std::runtime_error("non-ASCII byte in ONRV2C1 profile_tag");
+            }
+            ++tag_len;
+        }
+        for (size_t i = tag_len; i < sizeof(hdr.profile_tag); ++i) {
+            if (hdr.profile_tag[i] != '\0') {
+                throw std::runtime_error("trailing garbage after NUL in ONRV2C1 profile_tag");
+            }
+        }
+
+        if (hdr.dir_offset != sizeof(OnrV2C1Header)) {
+            throw std::runtime_error("ONRV2C1 dir_offset must be 256");
+        }
+        const uint64_t dir_bytes = uint64_t(hdr.tensor_count) * sizeof(OnrSlimDirEntry);
+        const uint64_t dir_end = uint64_t(hdr.dir_offset) + dir_bytes;
+        const uint64_t expected_payload_offset = (dir_end + 255ull) & ~255ull;
+        if (hdr.payload_offset != expected_payload_offset) {
+            throw std::runtime_error("ONRV2C1 payload_offset mismatch");
+        }
+
+        uint64_t expected_payload_bytes = 0;
+        const auto specs = onrv2c1_canonical_layout(hdr.dec0_hid, &expected_payload_bytes);
+        if (specs.size() != hdr.tensor_count) {
+            throw std::runtime_error("ONRV2C1 internal canonical layout size mismatch");
+        }
+        const uint64_t hard_expected = (hdr.dec0_hid == 96u) ? kV2PayloadBytesH96 : kV2PayloadBytesH64;
+        if (expected_payload_bytes != hard_expected || hdr.payload_bytes != expected_payload_bytes) {
+            throw std::runtime_error("ONRV2C1 payload_bytes mismatch: got " + std::to_string(hdr.payload_bytes) +
+                                     ", expected " + std::to_string(hard_expected));
+        }
+        if (hdr.payload_offset > uint64_t(raw_size) ||
+            hdr.payload_bytes != uint64_t(raw_size) - hdr.payload_offset) {
+            throw std::runtime_error("ONRV2C1 file size mismatch (truncated or trailing bytes)");
+        }
+
+        if (!all_zero_bytes(raw_data + dir_end, size_t(hdr.payload_offset - dir_end))) {
+            throw std::runtime_error("non-zero alignment padding between ONRV2C1 directory and payload");
+        }
+
+        // SHA-256 of [dir_offset .. payload_offset + payload_bytes) must match hdr.payload_sha256.
+        const size_t hash_len = size_t(hdr.payload_offset + hdr.payload_bytes - hdr.dir_offset);
+        uint8_t calc_payload_sha[32] = {};
+        sha256_bytes(raw_data + hdr.dir_offset, hash_len, calc_payload_sha);
+        if (std::memcmp(calc_payload_sha, hdr.payload_sha256, 32) != 0) {
+            throw std::runtime_error("ONRV2C1 payload SHA-256 mismatch");
+        }
+
+        bool base_sha_checked = false;
+        if (expected_base_payload_sha256 != nullptr) {
+            if (all_zero_bytes(hdr.base_payload_sha256, sizeof hdr.base_payload_sha256)) {
+                throw std::runtime_error("ONRV2C1 missing base_payload_sha256 (all-zero)");
+            }
+            if (std::memcmp(hdr.base_payload_sha256, expected_base_payload_sha256, 32) != 0) {
+                throw std::runtime_error("ONRV2C1 base_payload_sha256 mismatch (incompatible base DLL)");
+            }
+            base_sha_checked = true;
+        }
+
+        // Verify exact section bases match shader constants.
+        if (specs[0].offset_rel != kV2SecOffK32Embed ||
+            specs[4].offset_rel != kV2SecOffL1Slim ||
+            specs[32].offset_rel != kV2SecOffL21p ||
+            specs[58].offset_rel != kV2SecOffL31p ||
+            specs[84].offset_rel != kV2SecOffDec0Half) {
+            throw std::runtime_error("ONRV2C1 internal section base invariant mismatch");
+        }
+
+        const uint8_t* payload_ptr = raw_data + hdr.payload_offset;
+        std::vector<OnrSlimDirEntry> entries;
+        entries.reserve(specs.size());
+        uint64_t prev_end = 0;
+
+        for (size_t i = 0; i < specs.size(); ++i) {
+            const OnrV2C1TensorSpec& sp = specs[i];
+            OnrSlimDirEntry de{};
+            std::memcpy(&de, raw_data + hdr.dir_offset + i * sizeof(OnrSlimDirEntry), sizeof de);
+
+            if (de.reserved != 0u) {
+                throw std::runtime_error(std::string("non-zero reserved field in ONRV2C1 dir entry: ") + sp.name);
+            }
+            size_t nlen = 0;
+            while (nlen < sizeof(de.name) && de.name[nlen] != '\0') {
+                const unsigned char ch = static_cast<unsigned char>(de.name[nlen]);
+                if (ch < 0x20u || ch > 0x7Eu) {
+                    throw std::runtime_error("non-ASCII byte in ONRV2C1 dir entry name");
+                }
+                ++nlen;
+            }
+            if (nlen == 0 || nlen == sizeof(de.name)) {
+                throw std::runtime_error("invalid or unterminated ONRV2C1 dir entry name");
+            }
+            for (size_t j = nlen; j < sizeof(de.name); ++j) {
+                if (de.name[j] != '\0') {
+                    throw std::runtime_error("trailing garbage after NUL in ONRV2C1 dir entry name");
+                }
+            }
+            if (std::strcmp(de.name, sp.name) != 0) {
+                throw std::runtime_error(std::string("ONRV2C1 dir entry ") + std::to_string(i) +
+                                         " name mismatch: got '" + de.name + "', expected '" + sp.name + "'");
+            }
+            if (de.dtype != sp.dtype) {
+                throw std::runtime_error(std::string("ONRV2C1 dtype mismatch for ") + sp.name);
+            }
+            if (de.rank != sp.rank ||
+                de.dims[0] != sp.dims[0] || de.dims[1] != sp.dims[1] || de.dims[2] != sp.dims[2]) {
+                throw std::runtime_error(std::string("ONRV2C1 shape mismatch for ") + sp.name);
+            }
+            if ((de.offset_rel & 255ull) != 0ull || de.offset_rel != sp.offset_rel) {
+                throw std::runtime_error(std::string("ONRV2C1 offset_rel mismatch for ") + sp.name);
+            }
+            if (de.byte_size != sp.byte_size ||
+                de.offset_rel > hdr.payload_bytes ||
+                de.byte_size > hdr.payload_bytes - de.offset_rel) {
+                throw std::runtime_error(std::string("ONRV2C1 byte_size/bounds mismatch for ") + sp.name);
+            }
+            if (de.offset_rel < prev_end) {
+                throw std::runtime_error(std::string("ONRV2C1 overlapping tensor payload at ") + sp.name);
+            }
+            if (!all_zero_bytes(payload_ptr + prev_end, size_t(de.offset_rel - prev_end))) {
+                throw std::runtime_error(std::string("non-zero inter-tensor alignment padding before ") + sp.name);
+            }
+            prev_end = de.offset_rel + de.byte_size;
+
+            const uint8_t* tdata = payload_ptr + de.offset_rel;
+            if (de.dtype == kSlimDtypeE4M3FN) {
+                for (uint64_t b = 0; b < de.byte_size; ++b) {
+                    if ((tdata[b] & 0x7Fu) == 0x7Fu) {
+                        throw std::runtime_error(std::string("OCP E4M3FN NaN code detected in ") + sp.name);
+                    }
+                }
+            } else if (de.dtype == kSlimDtypeFP16) {
+                for (uint64_t b = 0; b < de.byte_size; b += 2) {
+                    const uint16_t u = uint16_t(tdata[b]) | (uint16_t(tdata[b + 1]) << 8);
+                    if ((u & 0x7C00u) == 0x7C00u) {
+                        throw std::runtime_error(std::string("IEEE FP16 NaN/Inf detected in ") + sp.name);
+                    }
+                }
+            } else {
+                throw std::runtime_error(std::string("unsupported ONRV2C1 dtype for ") + sp.name);
+            }
+
+            if (sp.active_rows > 0u) {
+                const uint64_t active_bytes = uint64_t(sp.active_rows) * uint64_t(sp.row_bytes);
+                if (active_bytes > de.byte_size ||
+                    !all_zero_bytes(tdata + active_bytes, size_t(de.byte_size - active_bytes))) {
+                    throw std::runtime_error(std::string("non-zero padded tail rows in ") + sp.name);
+                }
+            }
+            if (sp.zero_col_end > sp.zero_col_begin) {
+                const uint32_t nrows = sp.dims[0];
+                const size_t zlen = size_t(sp.zero_col_end - sp.zero_col_begin);
+                for (uint32_t r = 0; r < nrows; ++r) {
+                    if (!all_zero_bytes(tdata + uint64_t(r) * sp.row_bytes + sp.zero_col_begin, zlen)) {
+                        throw std::runtime_error(std::string("non-zero unused K32 columns in ") + sp.name);
+                    }
+                }
+            }
+            if (sp.zero_row_end > sp.zero_row_begin) {
+                const uint64_t zoff = uint64_t(sp.zero_row_begin) * uint64_t(sp.row_bytes);
+                const uint64_t zlen = uint64_t(sp.zero_row_end - sp.zero_row_begin) * uint64_t(sp.row_bytes);
+                if (zoff + zlen > de.byte_size || !all_zero_bytes(tdata + zoff, size_t(zlen))) {
+                    throw std::runtime_error(std::string("non-zero L1 SHQK K-slot rows in ") + sp.name);
+                }
+            }
+
+            entries.push_back(de);
+        }
+
+        if (prev_end > hdr.payload_bytes ||
+            !all_zero_bytes(payload_ptr + prev_end, size_t(hdr.payload_bytes - prev_end))) {
+            throw std::runtime_error("non-zero trailing section alignment padding in ONRV2C1 payload");
+        }
+
+        OnrV2C1Weights tmp{};
+        tmp.header = hdr;
+        tmp.entries = std::move(entries);
+        tmp.payload.assign(payload_ptr, payload_ptr + size_t(hdr.payload_bytes));
+        tmp.profile_tag.assign(hdr.profile_tag, tag_len);
+        tmp.payload_sha256_hex = hex_encode(hdr.payload_sha256, 32);
+        sha256_bytes(raw_data, raw_size, tmp.file_sha256);
+        tmp.file_sha256_hex = hex_encode(tmp.file_sha256, 32);
+        tmp.base_sha_checked = base_sha_checked;
+
+        out = std::move(tmp);
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+bool load_onrv2c1(const std::wstring& path,
+                  OnrV2C1Weights& out,
+                  std::string& err,
+                  const uint8_t* expected_base_payload_sha256) {
+    try {
+        std::error_code ec;
+        const std::filesystem::path p(path);
+        const uint64_t fsz = std::filesystem::file_size(p, ec);
+        if (ec) {
+            err = "cannot stat ONRV2C1 file";
+            return false;
+        }
+        constexpr uint64_t kMaxOnrV2Bytes = 32ull * 1024ull * 1024ull;
+        if (fsz < sizeof(OnrV2C1Header) || fsz > kMaxOnrV2Bytes) {
+            err = "ONRV2C1 file size out of valid bounds (" + std::to_string(fsz) + " B)";
+            return false;
+        }
+        std::ifstream f(p, std::ios::binary);
+        if (!f) {
+            err = "cannot open ONRV2C1 file";
+            return false;
+        }
+        std::vector<uint8_t> raw(static_cast<size_t>(fsz));
+        f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(raw.size()));
+        if (!f || size_t(f.gcount()) != raw.size()) {
+            err = "short read on ONRV2C1 file";
+            return false;
+        }
+        return parse_onrv2c1(raw.data(), raw.size(), out, err, expected_base_payload_sha256);
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+bool probe_onrv2c1_dec0_hid(const std::wstring& path, uint16_t& out_dec0_hid) {
+    try {
+        std::ifstream f(std::filesystem::path(path), std::ios::binary);
+        if (!f) return false;
+        OnrV2C1Header hdr{};
+        f.read(reinterpret_cast<char*>(&hdr), sizeof hdr);
+        if (!f || size_t(f.gcount()) != sizeof hdr) return false;
+        if (std::memcmp(hdr.magic, "ONRV2C1\0", 8) != 0 || hdr.format_ver != 1u) return false;
+        if (hdr.dec0_hid != 96u && hdr.dec0_hid != 64u) return false;
+        out_dec0_hid = hdr.dec0_hid;
+        return true;
+    } catch (...) {
         return false;
     }
 }

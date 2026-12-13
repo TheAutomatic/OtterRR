@@ -397,11 +397,17 @@ uint qe4_pack2(fe4m3vec2 a, fe4m3vec2 b) {
 #endif
 // GELU with gelu2's algebra straight in f32 (gelu2 clamps |x| at 2: same values, no f16
 // round-trip). 4 f32 VALU per element feeding qe4_pair32 directly from the QC8 accumulator.
-float gelu_f32(float x) {
+float gelu_f32_emb(float x) {
     float m = min(abs(x), 2.0);
     float u = fma(-m, float(float16_t(0.08108)), float(GELU_A));
     float g = min(max(fma(x, u, 0.5), 0.0), 1.0);
     return x * g;
+}
+float gelu_f32(float x) {
+#ifdef LT_RELU
+    return max(x, 0.0);
+#endif
+    return gelu_f32_emb(x);
 }
 // a QC8 tile -> GELU in f32 -> paired hardware-saturated quantization -> QB8 (narrow scope:
 // the 8-VGPR f32 accumulator dies the moment its 2-VGPR e4m3 fragment exists)

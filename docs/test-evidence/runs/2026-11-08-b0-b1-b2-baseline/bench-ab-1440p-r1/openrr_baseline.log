@@ -1,13 +1,13 @@
-19:27:33.789 OpenRR 0.1.2 runtime: create, output 2560x1440, render up to 1706x960, shaders C:\Users\Kenny\Downloads\OpenRR\build\asi\base_d6f70fb\openrr-amd\shaders, weights from C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll
+19:27:33.789 OpenRR 0.1.2 runtime: create, output 2560x1440, render up to 1706x960, shaders <USER_HOME>\Downloads\OpenRR\build\asi\base_d6f70fb\openrr-amd\shaders, weights from <USER_HOME>/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll
 19:27:33.875 Vulkan device: AMD Radeon RX 9070 XT, driver 26.10.1 (LLPC)
 19:27:33.899 D3D12 backend: self-test passed (root constants, spill table, workgroup count, indirect dispatch); 6 ELFs from the cache, 0 built, in 23 ms
 19:27:33.906 D3D12 backend: the guides are read from the game's textures and the output written in place (check passed)
 19:27:33.915 D3D12 backend: the post samples its history through the sampler, as on Vulkan (check passed)
-19:27:33.915 backend: D3D12 (asked for), kernels recorded into the game's command list; ELF cache C:\Users\Kenny\AppData\Local\OpenRR\cache
+19:27:33.915 backend: D3D12 (asked for), kernels recorded into the game's command list; ELF cache <USER_HOME>\AppData\Local\OpenRR\cache
 19:27:33.915 frame 1: no transparency layer
 19:27:33.915 frame 1: disocclusion mask absent, SSS guide absent (both go into the first encoder)
 19:27:33.915 frame 1: responsivity mask absent, ColorBeforeTransparency absent, depth of field guide absent, reflection motion vectors absent (first encoder); transparency opacity absent, its motion vectors absent (downsample, with the layer); specular hit distance given
-19:27:34.188 weights rebuilt from C:/Users/Kenny/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll (version 310.9.1.0) in 273 ms
+19:27:34.188 weights rebuilt from <USER_HOME>/Downloads/dlssnr_on_amd_setup/dist/weights/nvngx_dlssd.dll (version 310.9.1.0) in 273 ms
 19:27:34.293 network kernels ready on D3D12 (26 pipelines: 43 ELFs from the cache, 0 built) in 0.1 s
 19:27:34.400 fast mode kernels ready (40 pipelines: 40 ELFs from the cache, 0 built) in 0.11 s
 19:27:34.417 ready

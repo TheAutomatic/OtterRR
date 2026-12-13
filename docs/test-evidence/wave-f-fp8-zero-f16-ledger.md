@@ -1,6 +1,6 @@
 # Wave F Step 3B — FP8 Zero-F16 Elimination Ledger (`exp/wave-f-fp8-zero-f16`)
 
-> **Branch / Final Code Commit**: `exp/wave-f-fp8-zero-f16 @ 50c506f` (held on isolated worktree `/home/kenny/work/OpenRR-wt-fp8`, **NOT merged to `wave-f`**; baseline `wave-f @ ff8e11a` / frozen `build/s2-5-accepted/`).  
+> **Branch / Final Code Commit**: `exp/wave-f-fp8-zero-f16 @ 50c506f` (held on isolated worktree `<USER_HOME>/work/OpenRR-wt-fp8`, **NOT merged to `wave-f`**; baseline `wave-f @ ff8e11a` / frozen `build/s2-5-accepted/`).  
 > **Hardware / Scope Disclaimer**: Runtime GPU verification performed on **AMD Radeon RX 9070 XT (`gfx1201`)**; **`gfx1200` is offline-build-only** (manifest & `scratch == 0` verified offline; no `gfx1200` silicon tested).  
 > **Default Path Zero-Pollution Guarantee**: `Legacy=0` (`*_f`) and `New=1` (`*_f_lt`) have **0-byte unchanged SPIR-V & `.nrp` records** (`strictly_lx_only=True`, `93/93` non-target records byte-identical), verified `100.0% 0-ULP` (`max_ulp=0`) on RX 9070 XT and `diff == 0` on HDR overflow stress.  
 > **Archived Scope**: **`HIST10` (`RGB10A2_UNORM` history compression) remains 100% archived and untouched.**

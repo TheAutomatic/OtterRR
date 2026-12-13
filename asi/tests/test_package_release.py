@@ -44,10 +44,38 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
         (stage / "OtterRR" / "lang" / lname).write_text('msgid "k"\nmsgstr "v"\n', encoding="utf-8")
     for fname in package_release.FONT_FILES:
         (stage / "OtterRR" / "lang" / "fonts" / fname).write_bytes(b"FONTDATA01")
+    v2_base_sha = hashlib.sha256(b"v2 base payload").digest()
     for pname in package_release.PATCH_FILES:
-        (stage / "OtterRR" / "patches" / pname).write_bytes(b"ONRWDIFF1\x00\x00\x00" + b"\x00" * 244)
+        body = b"DIFFBODY" * 4
+        hdr = bytearray(256)
+        hdr[:12] = b"ONRWDIFF1\x00\x00\x00"
+        if pname == "v2.onrwdiff":
+            hdr[64:96] = v2_base_sha
+        hdr[160:192] = hashlib.sha256(body).digest()
+        struct.pack_into("<Q", hdr, 200, len(body))
+        hdr[208:240] = package_release.EXPECTED_PROFILE_TAGS[pname].encode("ascii").ljust(32, b"\x00")
+        (stage / "OtterRR" / "patches" / pname).write_bytes(bytes(hdr) + body)
     for sname in package_release.SLIM_FILES:
-        (stage / "OtterRR" / "patches" / sname).write_bytes(b"ONRSLIM1" + b"\x00" * 2040)
+        dir_pad = b"\x00" * (2048 - 256)
+        payload = b"SLIMPAYLOAD" * 16
+        hdr = bytearray(256)
+        hdr[:8] = b"ONRSLIM1"
+        struct.pack_into("<I", hdr, 36, 256)
+        struct.pack_into("<QQ", hdr, 40, 2048, len(payload))
+        hdr[72:104] = hashlib.sha256(dir_pad + payload).digest()
+        hdr[136:168] = package_release.EXPECTED_PROFILE_TAGS[sname].encode("ascii").ljust(32, b"\x00")
+        (stage / "OtterRR" / "patches" / sname).write_bytes(bytes(hdr) + dir_pad + payload)
+    for vname in package_release.V2_FILES:
+        dir_pad = b"\x00" * (2048 - 256)
+        payload = b"V2PAYLOAD" * 16
+        hdr = bytearray(256)
+        hdr[:8] = b"ONRV2C1\x00"
+        struct.pack_into("<I", hdr, 56, 256)
+        struct.pack_into("<QQ", hdr, 64, 2048, len(payload))
+        hdr[96:128] = hashlib.sha256(dir_pad + payload).digest()
+        hdr[128:160] = v2_base_sha
+        hdr[160:192] = package_release.EXPECTED_PROFILE_TAGS[vname].encode("ascii").ljust(32, b"\x00")
+        (stage / "OtterRR" / "patches" / vname).write_bytes(bytes(hdr) + dir_pad + payload)
     for tname in package_release.TOOL_FILES:
         if tname.endswith(".exe"):
             (stage / "OtterRR" / "tools" / tname).write_bytes(_make_pe64(b"\0otterrr-cap-check\0"))
@@ -127,7 +155,7 @@ class PackageReleaseTests(unittest.TestCase):
             out2 = root / "out2"
             z1, s1, h1, count, _ = package_release.package_release(stage, out1, "OtterRR-test")
             z2, s2, h2, _, _ = package_release.package_release(stage, out2, "OtterRR-test")
-            expected_count = 392 + len(package_release.PATCH_FILES) + len(package_release.SLIM_FILES) + len(package_release.TOOL_FILES)
+            expected_count = 392 + len(package_release.PATCH_FILES) + len(package_release.SLIM_FILES) + len(package_release.V2_FILES) + len(package_release.TOOL_FILES)
             self.assertEqual(count, expected_count)
             self.assertEqual(h1, h2)
             self.assertEqual(z1.read_bytes(), z2.read_bytes())
@@ -138,7 +166,7 @@ class PackageReleaseTests(unittest.TestCase):
                 self.assertEqual((tool_info.external_attr >> 16) & 0o777, 0o755)
                 py_tool_info = zf.getinfo("OtterRR/tools/otterrr-cap-check.py")
                 self.assertEqual((py_tool_info.external_attr >> 16) & 0o777, 0o755)
-            self.assertEqual(package_release._read_version_header(Path(__file__).resolve().parents[2]), "1.0.3")
+            self.assertEqual(package_release._read_version_header(Path(__file__).resolve().parents[2]), "2.0.0-alpha")
             self.assertEqual(len(names), expected_count)
             self.assertIn("OptiScaler/plugins/OtterRR.asi", names)
             self.assertIn("OtterRR.ini", names)
@@ -147,7 +175,9 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertIn("OtterRR/OtterRR_LICENSE.txt", names)
             self.assertIn("OtterRR/OtterRR_NOTICE.txt", names)
             self.assertIn("OtterRR/OtterRR_THIRD_PARTY.md", names)
-            self.assertIn("OtterRR/patches/ultra_perf_l1.onrslim1", names)
+            self.assertIn("OtterRR/patches/ultra_perf.onrslim1", names)
+            self.assertIn("OtterRR/patches/v2.onrv2c1", names)
+            self.assertIn("OtterRR/patches/v2.onrwdiff", names)
             self.assertNotIn("openrr-ngx-host.dll", names)
             self.assertNotIn("LICENSE", names)
             self.assertNotIn("NOTICE", names)
@@ -248,11 +278,63 @@ class PackageReleaseTests(unittest.TestCase):
     def test_rejects_corrupt_or_missing_slim_model(self):
         with tempfile.TemporaryDirectory() as td:
             stage = _build_valid_stage(Path(td))
-            slim = stage / "OtterRR" / "patches" / "ultra_perf_l1.onrslim1"
+            slim = stage / "OtterRR" / "patches" / "ultra_perf.onrslim1"
             slim.write_bytes(b"BADMAGIC" + b"\x00" * 2040)
             with self.assertRaisesRegex(RuntimeError, "Invalid ONRSLIM1 model asset"):
                 package_release.validate_stage(stage)
             slim.unlink()
+            with self.assertRaisesRegex(RuntimeError, "Missing required file"):
+                package_release.validate_stage(stage)
+
+    def test_rejects_incompatible_v2_base_payloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = _build_valid_stage(Path(tmp))
+            patches = stage / "OtterRR" / "patches"
+            model = patches / "v2.onrv2c1"
+            diff = patches / "v2.onrwdiff"
+            with model.open("r+b") as f:
+                f.seek(128)
+                f.write(hashlib.sha256(b"other base").digest())
+            with self.assertRaisesRegex(RuntimeError, "base_payload_sha256.*v2.onrv2c1.*v2.onrwdiff"):
+                package_release.validate_stage(stage)
+
+            for path, offset in ((model, 128), (diff, 64)):
+                with path.open("r+b") as f:
+                    f.seek(offset)
+                    f.write(bytes(32))
+            with self.assertRaisesRegex(RuntimeError, "base_payload_sha256"):
+                package_release.validate_stage(stage)
+
+    def test_rejects_corrupt_missing_v2_or_safetensors(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = _build_valid_stage(Path(td))
+            st_file = stage / "OtterRR" / "patches" / "dev.safetensors"
+            st_file.write_bytes(b"ST")
+            with self.assertRaisesRegex(RuntimeError, "Forbidden staged artifact"):
+                package_release.validate_stage(stage)
+            st_file.unlink()
+            v2 = stage / "OtterRR" / "patches" / "v2.onrv2c1"
+            orig_v2 = v2.read_bytes()
+            # Truncating a valid ONRV2C1 to 2048 bytes must fail length validation.
+            v2.write_bytes(orig_v2[:2048])
+            with self.assertRaisesRegex(RuntimeError, "Truncated or malformed ONRV2C1"):
+                package_release.validate_stage(stage)
+            # Flipping a payload byte must fail SHA-256 validation.
+            tampered = bytearray(orig_v2)
+            tampered[-1] ^= 0xFF
+            v2.write_bytes(bytes(tampered))
+            with self.assertRaisesRegex(RuntimeError, "Corrupt ONRV2C1 payload SHA-256"):
+                package_release.validate_stage(stage)
+            # Changing only the header profile_tag (leaving payload SHA valid) must fail.
+            bad_tag = bytearray(orig_v2)
+            bad_tag[160:192] = b"internal_dev_tag".ljust(32, b"\x00")
+            v2.write_bytes(bytes(bad_tag))
+            with self.assertRaisesRegex(RuntimeError, "Unapproved ONRV2C1 profile_tag"):
+                package_release.validate_stage(stage)
+            v2.write_bytes(b"BADMAGIC" + b"\x00" * 2040)
+            with self.assertRaisesRegex(RuntimeError, "Invalid ONRV2C1 model asset"):
+                package_release.validate_stage(stage)
+            v2.unlink()
             with self.assertRaisesRegex(RuntimeError, "Missing required file"):
                 package_release.validate_stage(stage)
 
@@ -328,6 +410,16 @@ class PackageReleaseTests(unittest.TestCase):
             (tgt_pkg / "manifest.json").write_bytes(json.dumps(mani, indent=2).encode("utf-8"))
             with self.assertRaisesRegex(RuntimeError, "hash coverage mismatch"):
                 package_release.validate_stage(stage)
+
+
+    def test_rejects_v2_dev_strings_in_binary(self):
+        for token in (b"safetensors", b"v2_aplusplus", b"ONR_RR_V2_WEIGHTS", b"ONR_RR_V2_DEC0_HALF", b"ONR_RR_V2_K32_STEADY", b"ONR_RR_V2_L1_QK"):
+            with tempfile.TemporaryDirectory() as tmp:
+                stage = _build_valid_stage(Path(tmp))
+                asi = stage / "OptiScaler" / "plugins" / "OtterRR.asi"
+                asi.write_bytes(asi.read_bytes() + b"\x00" + token + b"\x00")
+                with self.assertRaisesRegex(RuntimeError, "Forbidden test/override strings"):
+                    package_release.validate_stage(stage)
 
 
 if __name__ == "__main__":

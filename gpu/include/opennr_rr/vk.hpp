@@ -105,6 +105,7 @@ public:
     virtual ~Gpu() = default;
     virtual Buffer create(VkDeviceSize size) = 0;
     virtual Buffer create_unzeroed(VkDeviceSize size) { return create(size); }
+    virtual bool creates_zeroed_buffers() const { return false; }
     virtual void destroy(Buffer& b) = 0;
     virtual Buffer create_readback(VkDeviceSize size, void** map) = 0;
     virtual void destroy_readback(Buffer& b) = 0;

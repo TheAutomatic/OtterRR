@@ -1875,6 +1875,11 @@ void apply_capture_config(const openrr::pe::Config& cfg) {
     }
 }
 
+uint32_t effective_preset_for_config(const openrr::pe::Config& cfg) {
+    if (cfg.mode == 0) return uint32_t(ONR_RR_PRESET_FULL);
+    return uint32_t(cfg.preset);
+}
+
 void record_applied_config(RrContext& ctx, const openrr::pe::Config& cfg, uint32_t created_preset) {
     ctx.mode_applied = cfg.mode;
     ctx.preset_applied = int(created_preset);
@@ -1900,13 +1905,11 @@ void sync_runtime_config(RrContext& ctx, bool& out_request_reinit) {
     const uint64_t ext_seq = openrr::pe::config_external_reload_seq();
     bool need_reinit = false;
     if (cfg.mode != ctx.mode_applied) {
-        ctx.mode_applied = cfg.mode;
-        OnrRrSetFastMode(ctx.runtime_ctx, cfg.mode);
-        if (cfg.preset != ONR_RR_PRESET_FULL || ctx.preset_applied != ONR_RR_PRESET_FULL) {
-            need_reinit = true;
-        }
+        // Never hot-toggle fast mode on a live context before ReInitUpscalers tears it down;
+        // mid-frame Engine::resize() across Fidelity <-> Standard can stall/hang D3D12 under VRAM pressure.
+        need_reinit = true;
     }
-    const int desired_preset = (cfg.mode == 0) ? int(ONR_RR_PRESET_FULL) : cfg.preset;
+    const int desired_preset = int(effective_preset_for_config(cfg));
     if (desired_preset != ctx.preset_applied) {
         need_reinit = true;
     }
@@ -2689,7 +2692,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     ci.log_path = log_path.c_str();
     ci.backend = vkd3d_session ? uint32_t(ONR_RR_BACKEND_CHOICE_AUTO) : backend_choice;
     ci.vk_device = vkd3d_session ? &vkd_info : nullptr;
-    ci.preset = (cfg.mode == 0) ? uint32_t(ONR_RR_PRESET_FULL) : uint32_t(cfg.preset);
+    ci.preset = effective_preset_for_config(cfg);
 
     openrr::pe::vulkan_entry_points();
     apply_capture_config(cfg);
@@ -3327,7 +3330,7 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
     ci.data_dir = data_dir.c_str();
     ci.log_path = log_path.c_str();
     ci.vk_device = &vkd;
-    ci.preset = (cfg.mode == 0) ? uint32_t(ONR_RR_PRESET_FULL) : uint32_t(cfg.preset);
+    ci.preset = effective_preset_for_config(cfg);
 
     openrr::pe::vulkan_entry_points();
     apply_capture_config(cfg);

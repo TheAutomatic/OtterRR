@@ -33,13 +33,13 @@ Reusable, zero-tolerance offline oracle for OpenRR RDNA4 (`gfx1201` / `gfx1200`)
 python3 -m tools.g0_oracle worktree-test --ref HEAD
 
 # 2. Layer 2 mandatory GPU self-tests (requires GPU lock): baseline-vs-self PASS + 1-bit flip FAIL
-python3 -m tools.g0_oracle self-test --run-dir /mnt/c/work/wave-f-eval/s3-g0-selftest
+python3 -m tools.g0_oracle self-test --run-dir <EVAL_ROOT>/s3-g0-selftest
 
 # 3. Evaluate a candidate worktree through Layer 1 -> Layer 2 -> Layer 3
 python3 -m tools.g0_oracle layer1 --worktree /path/to/worktree
-python3 -m tools.g0_oracle layer2 --run-dir /mnt/c/work/wave-f-eval/cand-l2 --cand-stage /path/to/worktree/build/asi/stage
-python3 -m tools.g0_oracle layer3 --run-dir /mnt/c/work/wave-f-eval/cand-l3 --candidate-id exp-01 --cand-stage /path/to/worktree/build/asi/stage --target-lock new1_primary
+python3 -m tools.g0_oracle layer2 --run-dir <EVAL_ROOT>/cand-l2 --cand-stage /path/to/worktree/build/asi/stage
+python3 -m tools.g0_oracle layer3 --run-dir <EVAL_ROOT>/cand-l3 --candidate-id exp-01 --cand-stage /path/to/worktree/build/asi/stage --target-lock new1_primary
 
 # 4. Measure quiet 3xABBA A/A noise floor (requires quiet GPU lock)
-python3 -m tools.g0_oracle aa-noise --run-dir /mnt/c/work/wave-f-eval/aa-noise --fast-mode 1
+python3 -m tools.g0_oracle aa-noise --run-dir <EVAL_ROOT>/aa-noise --fast-mode 1
 ```

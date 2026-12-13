@@ -6,7 +6,7 @@ for every kernel; LLPC remains an explicitly selected diagnostic reference.
 
 ## Checkout and implementation
 
-- Worktree: `C:/Users/Kenny/.codex/worktrees/mesa-aco-0101/OpenRR`
+- Worktree: `<USER_HOME>/.codex/worktrees/mesa-aco-0101/OpenRR`
 - Branch: `codex/mesa-aco`; base: `a2333b3`; changes are uncommitted, including new files.
 - Hardware: RX 9070 XT / gfx1201; Windows driver 26.10.1.
 - Offline compiler: Mesa 26.2.4, commit `96cb43121031992b85767f9c1be8f3f48e22b1d2`.

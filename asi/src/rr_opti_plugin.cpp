@@ -348,7 +348,9 @@ struct TabState {
     struct PresetAvailability {
         bool balanced_ok = true;
         bool performance_ok = true;
+        bool v2_ok = false;
         std::string reason;
+        std::string v2_reason;
         std::string probed_dlssd;
         ULONGLONG checked_ms = 0;
     } preset_probe;
@@ -364,7 +366,9 @@ struct TabState {
         preset_probe.probed_dlssd = cur_dlssd;
         preset_probe.balanced_ok = true;
         preset_probe.performance_ok = true;
+        preset_probe.v2_ok = false;
         preset_probe.reason.clear();
+        preset_probe.v2_reason.clear();
 
         // Runtime already confirmed HeadFA kernels are unavailable on this GPU (e.g., RDNA3 / shaders-gfx11).
         if (st.rr_active && st.preset_note[0] &&
@@ -372,7 +376,9 @@ struct TabState {
              std::strstr(st.preset_note, "HeadFA build failed"))) {
             preset_probe.balanced_ok = false;
             preset_probe.performance_ok = false;
+            preset_probe.v2_ok = false;
             preset_probe.reason = st.preset_note;
+            preset_probe.v2_reason = st.preset_note;
             return;
         }
 
@@ -390,7 +396,9 @@ struct TabState {
         if (!hfa_spvs) {
             preset_probe.balanced_ok = false;
             preset_probe.performance_ok = false;
+            preset_probe.v2_ok = false;
             preset_probe.reason = "4-Dec HeadFA shaders missing in OtterRR\\shaders";
+            preset_probe.v2_reason = "RDNA4 v2 shaders missing in OtterRR\\shaders";
             return;
         }
 
@@ -428,11 +436,35 @@ struct TabState {
             return true;
         };
 
-        std::string why_bal, why_perf;
-        preset_probe.balanced_ok = check_patch(L"p3_1.onrwdiff", why_bal);
-        preset_probe.performance_ok = check_patch(L"q4a_v2.onrwdiff", why_perf);
+        std::string why_bal, why_perf, why_v2;
+        preset_probe.balanced_ok = check_patch(L"balanced.onrwdiff", why_bal);
+        preset_probe.performance_ok = check_patch(L"performance.onrwdiff", why_perf);
         if (!preset_probe.balanced_ok) preset_probe.reason = why_bal;
         else if (!preset_probe.performance_ok) preset_probe.reason = why_perf;
+
+        const bool v2_spvs =
+            is_existing_file(openrr::u8::text(shader_dir / L"enc_slim_1p_4w_shqk_lt.spv")) &&
+            is_existing_file(openrr::u8::text(shader_dir / L"dec_slim_1p_4w_nolf_shqk_lt.spv")) &&
+            is_existing_file(openrr::u8::text(shader_dir / L"dec_l2_1p_2w_lt.spv")) &&
+            is_existing_file(openrr::u8::text(shader_dir / L"dec_l3_1p_1w_lt.spv")) &&
+            is_existing_file(openrr::u8::text(shader_dir / L"enc_stage_160_256_160_f_relu_lt.spv")) &&
+            is_existing_file(openrr::u8::text(shader_dir / L"enc0_attr_f_k32steady_lt.spv"));
+        const bool v2_c1 = is_existing_file(openrr::u8::text(data_dir / L"patches" / L"v2.onrv2c1"));
+        if (!v2_spvs) {
+            preset_probe.v2_ok = false;
+            preset_probe.v2_reason = "RDNA4 v2 shaders unavailable";
+        } else if (!v2_c1) {
+            preset_probe.v2_ok = false;
+            preset_probe.v2_reason = "v2.onrv2c1 missing in OtterRR\\patches";
+        } else if (st.rr_active && st.preset_note[0] &&
+                   (std::strstr(st.preset_note, "v2 requires RDNA4") ||
+                    std::strstr(st.preset_note, "v2 build failed"))) {
+            preset_probe.v2_ok = false;
+            preset_probe.v2_reason = st.preset_note;
+        } else {
+            preset_probe.v2_ok = check_patch(L"v2.onrwdiff", why_v2);
+            if (!preset_probe.v2_ok) preset_probe.v2_reason = why_v2;
+        }
     }
 
     void refresh_langs() {
@@ -588,55 +620,61 @@ struct TabState {
         }
 
         const std::string raw_mode = get_opt("Mode", "standard");
-        int32_t mode_idx = openrr::pe::network_mode_level(raw_mode); // 0 fidelity (alias: legacy), 1 standard
-        const char* mode_values[] = {"fidelity", "standard"};
-        const char* mode_items[] = {
-            tr("Fidelity"),
-            tr("Standard"),
-        };
+        const int32_t mode_idx = openrr::pe::network_mode_level(raw_mode); // 0 fidelity (alias: legacy), 1 standard
         bool trigger_reinit = false;
-        if (g_api->Combo(tr_id(tr("Network Mode"), "##rr_mode"), &mode_idx, mode_items, 2, nullptr)) {
-            const int32_t clamped = std::clamp(mode_idx, int32_t(0), int32_t(1));
-            set_opt("Mode", mode_values[clamped]);
+        refresh_preset_availability(st);
+        const std::string raw_preset = get_opt("Preset", "");
+        const int32_t preset_level = raw_preset.empty()
+                                         ? ((lower(trim(raw_mode)) == "fast" || lower(trim(raw_mode)) == "experimental" || lower(trim(raw_mode)) == "2") ? 3 : 2)
+                                         : openrr::pe::performance_preset_level(raw_preset);
+        bool more_presets = bool_val(get_opt("MorePresets", "false"), false);
+        const int32_t current_level = (mode_idx == 0) ? -1 : preset_level;
+
+        // Unified preset selector: 4 core presets by default (Full, Balanced, Ultra Performance, v2.0 (Exp));
+        // enable "More Presets" to reveal Fidelity, Quality, and Performance (existing INI choices stay visible).
+        int32_t slot_levels[7]{};
+        const char* preset_items[7]{};
+        bool preset_disabled[7]{};
+        int32_t item_count = 0;
+        auto add_slot = [&](int32_t lvl, const char* label, bool disabled) {
+            slot_levels[item_count] = lvl;
+            preset_items[item_count] = label;
+            preset_disabled[item_count] = disabled;
+            ++item_count;
+        };
+        if (more_presets || current_level == -1) add_slot(-1, tr("Fidelity (Best Quality)"), false);
+        add_slot(0, tr("Full"), false);
+        if (more_presets || current_level == 1 || !preset_probe.balanced_ok) add_slot(1, tr("Quality"), false);
+        add_slot(2, tr("Balanced (Default)"), !preset_probe.balanced_ok);
+        if (more_presets || current_level == 3) add_slot(3, tr("Performance"), !preset_probe.performance_ok);
+        add_slot(4, tr("Ultra Performance"), false);
+        add_slot(5, tr("v2.0 (Exp)"), !preset_probe.v2_ok);
+
+        int32_t combo_idx = 0;
+        for (int32_t i = 0; i < item_count; ++i) {
+            if (slot_levels[i] == current_level) { combo_idx = i; break; }
+        }
+        if (g_api->Combo(tr_id(tr("Performance Preset"), "##rr_preset"), &combo_idx, preset_items, item_count, preset_disabled)) {
+            const int32_t clamped = std::clamp(combo_idx, int32_t(0), item_count - 1);
+            const int32_t chosen = slot_levels[clamped];
+            if (chosen == -1) {
+                set_opt("Mode", "fidelity");
+            } else {
+                set_opt("Mode", "standard");
+                set_opt("Preset", openrr::pe::performance_preset_key(chosen));
+            }
             trigger_reinit = true;
         }
-        g_api->ItemTooltip(tr("Standard runs the fast optimized pipeline and unlocks Performance Presets below. Fidelity runs the full unpruned reference network (highest quality, slower; disables presets)."));
-
-        if (mode_idx == 0) {
-            int32_t na_idx = 0;
-            const char* na_items[] = {tr("N/A (Fidelity mode)")};
-            const bool na_disabled[] = {true};
-            (void)g_api->Combo(tr_id(tr("Performance Preset"), "##rr_preset"), &na_idx, na_items, 1, na_disabled);
-            g_api->ItemTooltip(tr("Performance presets are only available in Standard mode."));
-        } else {
-            refresh_preset_availability(st);
-            const std::string raw_preset = get_opt("Preset", "");
-            int32_t preset_idx = raw_preset.empty()
-                                     ? ((lower(trim(raw_mode)) == "fast" || lower(trim(raw_mode)) == "experimental" || lower(trim(raw_mode)) == "2") ? 3 : 2)
-                                     : openrr::pe::performance_preset_level(raw_preset);
-            const char* preset_items[] = {
-                tr("Full"),
-                tr("Quality"),
-                tr("Balanced (Default)"),
-                tr("Performance"),
-                tr("Ultra Performance"),
-            };
-            const bool preset_disabled[] = {
-                false,
-                false,
-                !preset_probe.balanced_ok,
-                !preset_probe.performance_ok,
-                false,
-            };
-            if (g_api->Combo(tr_id(tr("Performance Preset"), "##rr_preset"), &preset_idx, preset_items, 5, preset_disabled)) {
-                const int32_t clamped = std::clamp(preset_idx, int32_t(0), int32_t(4));
-                set_opt("Preset", openrr::pe::performance_preset_key(clamped));
-                trigger_reinit = true;
-            }
-            g_api->ItemTooltip(tr("Full: baseline quality, highest fidelity. Quality: minor speedup (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Performance: higher speedup (+22 MB VRAM). Ultra Performance: maximum speed & lower VRAM on RDNA4."));
-            if ((!preset_probe.balanced_ok || !preset_probe.performance_ok) && !preset_probe.reason.empty()) {
-                g_api->TextDisabled(fmt(tr("Some performance presets unavailable: %s"), preset_probe.reason.c_str()).c_str());
-            }
+        g_api->ItemTooltip(tr("Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM on RDNA4. v2.0 (Exp): extreme-speed experimental model on RDNA4 (lower visual quality than Ultra Performance). Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."));
+        if (g_api->Checkbox(tr_id(tr("More Presets"), "##rr_more_presets"), &more_presets)) {
+            set_opt("MorePresets", more_presets ? "true" : "false");
+        }
+        g_api->ItemTooltip(tr("Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."));
+        if (current_level == 5 && !preset_probe.v2_ok && !preset_probe.v2_reason.empty()) {
+            g_api->TextDisabled(fmt(tr("v2.0 (Exp) preset unavailable: %s"), preset_probe.v2_reason.c_str()).c_str());
+        }
+        if ((!preset_probe.balanced_ok || !preset_probe.performance_ok) && !preset_probe.reason.empty()) {
+            g_api->TextDisabled(fmt(tr("Some performance presets unavailable: %s"), preset_probe.reason.c_str()).c_str());
         }
 
         if (trigger_reinit && st.rr_active && OPTI_API_HAS(g_api, ReInitUpscalers)) {
@@ -654,15 +692,16 @@ struct TabState {
                 tr("Balanced"),
                 tr("Performance"),
                 tr("Ultra Performance"),
+                tr("v2.0 (Exp)"),
             };
             if (st.fast_mode == 0) {
-                g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Fidelity")).c_str());
+                g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Fidelity (Best Quality)")).c_str());
             } else if (st.fast_mode == 2) {
                 g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Building fast kernels")).c_str());
             } else if (st.fast_mode == 3) {
                 g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Fast kernels unavailable")).c_str());
             } else {
-                const uint32_t ap = st.active_preset < 5 ? st.active_preset : 0;
+                const uint32_t ap = st.active_preset < 6 ? st.active_preset : 0;
                 if (openrr::pe::is_preset_fallback_note(st.preset_note)) {
                     g_api->TextDisabled(fmt(tr("Runtime: Standard - %s (%s)"), active_presets[ap], st.preset_note).c_str());
                 } else {

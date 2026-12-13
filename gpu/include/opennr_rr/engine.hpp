@@ -166,6 +166,7 @@ inline const char* capture_preset_name(uint32_t preset) {
     case 2u: return "balanced";
     case 3u: return "performance";
     case 4u: return "ultra_performance";
+    case 5u: return "v2_experimental";
     default: return "unknown";
     }
 }
@@ -199,7 +200,65 @@ public:
         return fast_ && lite_on_ && !cap_.enabled && sampler_ && dev_ &&
                dev_->supports_rw_image(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
     }
-    bool sized_for_mode() const { return sized_fast_ == fast_ && sized_hist_opt_ == want_hist_opt(); }
+    const char* v2_l2_enc_kernel() const { return (v2_l2_mode_ == 2) ? "enc_l2_1p_2w" : "enc_l2_1p_1w"; }
+    const char* v2_l2_dec_kernel() const { return (v2_l2_mode_ == 2) ? "dec_l2_1p_2w" : "dec_l2_1p_1w"; }
+    const char* v2_dec0_kernel() const { return (v2_dec0_hid_ == 64u) ? "dec0_half_1p_4w_h64" : "dec0_half_1p_4w_h96"; }
+    bool want_v2_l2_layout() const {
+        return v2_l2_mode_ != 0 && fast_ && lite_on_ && lk_ != nullptr &&
+               v2_l2_wb_.addr != 0 && lk_->has(v2_l2_enc_kernel()) && lk_->has(v2_l2_dec_kernel());
+    }
+    bool want_v2_l3_active() const {
+        return v2_l3_mode_ != 0 && fast_ && lite_on_ && lk_ != nullptr &&
+               v2_l3_wb_.addr != 0 && lk_->has("enc_l3_1p_1w") && lk_->has("dec_l3_1p_1w");
+    }
+    bool want_k32_attr_layout() const {
+        return v2_k32_steady_ && !v2_wide_attr_seen_ && !cap_.enabled && fast_ && fp8_ok_ &&
+               lite_on_ && lk_ != nullptr && embed_w_k32steady_.addr != 0 &&
+               lk_->has("enc0_stage_32_64_k32_f") &&
+               (lk_->has("enc0_attr_f_k32steady") || lk_->has("d3d_enc0_attr_f_k32steady"));
+    }
+    bool want_dec0_half_layout_for(I2 render, I2 output, DfnEdit edit) const {
+        const I2 in_sz = {output.x * 3 / 2, output.y * 3 / 2};
+        const bool post_scale_ok = (render.x <= 0 || output.x <= 0) ||
+                                   (int64_t(render.x) * 3 <= int64_t(in_sz.x) * 2 &&
+                                    int64_t(render.y) * 3 <= int64_t(in_sz.y) * 2);
+        return v2_dec0_half_ && fast_ && lite_on_ && lk_ != nullptr &&
+               v2_dec0_wb_.addr != 0 &&
+               lk_->has(v2_dec0_kernel()) && lk_->has("post_f") &&
+               !cap_.enabled && sampler_ &&
+               edit == DfnEdit::none && !display_history() &&
+               post_scale_ok &&
+               (!history_sized() || (hist_img_[0].img && hist_img_[1].img));
+    }
+    bool want_dec0_half_layout() const {
+        return want_dec0_half_layout_for(render_, output_, planned_edit_);
+    }
+    void note_wide_attr() { if (v2_k32_steady_) v2_wide_attr_seen_ = true; }
+#ifdef OPENRR_TEST_HOOKS
+    void init_for_test_resize(Gpu* dev, const Weights* w, bool v2_k32_steady = false) {
+        dev_ = dev;
+        w_ = w;
+        v2_k32_steady_ = v2_k32_steady;
+    }
+    void setup_k32_steady_for_test(const Kernels* lk) {
+        v2_k32_steady_ = true;
+        fp8_ok_ = true;
+        lite_on_ = true;
+        lk_ = lk;
+        embed_w_k32steady_.addr = 0xDEADBEEFull;
+    }
+    bool sized_k32_attr_for_test() const { return sized_k32_attr_; }
+#endif
+    void set_planned_edit(DfnEdit edit) { planned_edit_ = edit; }
+    bool sized_for_mode() const {
+        return sized_fast_ == fast_ &&
+               sized_hist_opt_ == want_hist_opt() &&
+               sized_dec0_half_ == want_dec0_half_layout() &&
+               sized_v2_l2_ == want_v2_l2_layout() &&
+               sized_k32_attr_ == want_k32_attr_layout() &&
+               sized_wide_attr_ == v2_wide_attr_seen_ &&
+               !v2_arena_deferred_reclaim_;
+    }
     bool hist_opt_active() const { return hist_opt_; }
     // (re)allocates everything sized by the frame (outside a recording: it uploads); the history starts over
     void resize(I2 render, I2 output, I2 max_render = {});
@@ -277,13 +336,33 @@ public:
     bool deep_pair() const { return deep_pair_; }
     bool headfa_4dec() const { return headfa_4dec_; }
 
-    // Exact VRAM accounting & ArmE-1P L1 Slim (ONRSLIM1 v1.1) production hooks
+    // Exact VRAM accounting & L1 slim L1 Slim (ONRSLIM1 v1.1) production hooks
     uint64_t arena_bytes() const { return arena_.addr ? uint64_t(arena_.size) : 0ull; }
     uint64_t slim_weights_bytes() const { return slim_wb_.addr ? uint64_t(slim_wb_.size) : 0ull; }
+    uint64_t v2_weights_bytes() const {
+        return (v2_l2_wb_.addr ? uint64_t(v2_l2_wb_.size) : 0ull) +
+               (v2_l3_wb_.addr ? uint64_t(v2_l3_wb_.size) : 0ull) +
+               (v2_dec0_wb_.addr ? uint64_t(v2_dec0_wb_.size) : 0ull) +
+               (embed_w_k32steady_.addr ? uint64_t(embed_w_k32steady_.size) : 0ull) +
+               (embed_b_k32steady_.addr ? uint64_t(embed_b_k32steady_.size) : 0ull);
+    }
     void set_slim_weights_path(const std::wstring& path) { slim_weights_override_path_ = path; }
+    void set_v2_weights_path(const std::wstring& path) { v2_weights_override_path_ = path; }
+    void set_v2_bundled_a_pp(bool on) { v2_bundled_a_pp_ = on; }
     bool slim_active() const { return slim_.enabled; }
+    bool v2_active() const {
+        return v2_loaded_ || v2_l2_mode_ != 0 || v2_l3_mode_ != 0 || v2_deep_relu_ ||
+               v2_dec0_half_ || v2_k32_steady_ || v2_l1_qk_;
+    }
     static bool slim_env_enabled();
+    static bool v2_weights_env_enabled();
     static std::vector<std::string> slim_required_stems();
+    // Opt-in v2 feature flags (all default OFF = 0)
+    static bool v2_dec0_half_env_enabled();
+    static uint32_t v2_dec0_hid_env();
+    static bool v2_k32_steady_env_enabled();
+    static bool v2_l1_qk_env_enabled();
+    static std::vector<std::string> v2_required_stems(bool direct_guides = false, const std::wstring& bundled_v2_path = L"", bool bundled_a_pp = false);
     void set_diag_log_cb(std::function<void(const char*)> cb) { diag_log_cb_ = std::move(cb); }
 
 private:
@@ -308,6 +387,11 @@ private:
     const Weights* w_ = nullptr;
     bool fast_ = true, sized_fast_ = true, flow_on_ = true, fp8_ok_ = false;
     bool hist_opt_ = false, sized_hist_opt_ = false;
+    bool sized_dec0_half_ = false;
+    bool sized_v2_l2_ = false;
+    bool sized_k32_attr_ = false;
+    bool sized_wide_attr_ = false;
+    DfnEdit planned_edit_ = DfnEdit::none;
     bool last_resize_allocated_ = false;
     bool last_ds2_ran_ = false;   // whether the last record_net() dispatched pooled_history2 (tests)
     std::vector<Buffer> fixed_, sized_;
@@ -340,6 +424,8 @@ private:
     Image hist_img_[2];
     VkSampler hist_smp_ = VK_NULL_HANDLE;
     size_t fast_layout(I2 pad, size_t rp, size_t ip, uint64_t base);
+    size_t fast_layout_for(I2 pad, size_t rp, size_t ip, uint64_t base,
+                           bool dec0_lay, bool l2_lay, bool k32_lay);
     Buffer arena_;   // fast mode: the frame-scoped buffers (fast_layout)
     Buffer attr_, img_, ero_, nond_, pmv2_[2], hidden_[2], down_[2], hist_[2], expo_[2];
     Buffer pdst_, acc_, blk_, tile_, fix_, frg_, fb_, ajab_, mvf_, aniso_, prm_;
@@ -355,7 +441,7 @@ private:
     uint64_t deep_wb_[2] = {~0ull, ~0ull};   // mode 3: per buffer
     uint64_t deep_since_ = 0;        // fast mode frames since the last reset
 
-    // Production ArmE-1P (C=64, HID=96, LF-off, single-pass 4-wave) runtime state (zero overhead when !slim_.enabled)
+    // Production L1 slim (C=64, HID=96, LF-off, single-pass 4-wave) runtime state (zero overhead when !slim_.enabled)
     struct SlimConfig {
         bool enabled = false;
         uint32_t hid = 96;
@@ -383,6 +469,62 @@ private:
     bool slim_init_weights();
     void record_slim_enc1(Gpu& d, bool odd);
     void record_slim_dec1(Gpu& d, bool odd, uint64_t bt, uint64_t bd);
+
+    // Opt-in v2 unified state (Deep 1-Pass L2/L3/DeepReLU + Shallow Dec0-Half-1P/K32_STEADY/L1 Q=K; all default 0 = off)
+    bool v2_loaded_ = false;
+    std::wstring v2_weights_override_path_;
+    std::string v2_profile_tag_;
+    int v2_l2_mode_ = 0;       // 0=off, 1=1-win/wave (ls=128), 2=2-win/wave (ls=64)
+    bool v2_l2_inplace_ = false; // 0=disjoint dec1_l_[2].tensor, 1=in-place over enc_l_[2].tensor (shift_dec=0)
+    int v2_l3_mode_ = 0;       // 0=off, 1=L3-1P (Mode 5 half-band compatible), 2=L3-1P full-frame
+    bool v2_deep_relu_ = false;  // 0=off, 1=L4..L5 LT_RELU kernels
+    Buffer v2_l2_wb_, v2_l3_wb_;
+    uint64_t v2_l2e_addr_ = 0, v2_l2d_addr_ = 0;
+    uint64_t v2_l3e_addr_ = 0, v2_l3d_addr_ = 0;
+    size_t last_b1p_bytes_ = 0;
+    bool v2_dec0_half_ = false;
+    uint32_t v2_dec0_hid_ = 96;
+    bool v2_k32_steady_ = false;
+    bool v2_l1_qk_ = false;
+    bool v2_stock_enc2_ = false;
+    bool v2_stock_enc3_ = false;
+    bool v2_stock_dec0_ = false;
+    bool v2_hfa_dec0_ = false;
+    bool v2_hfa_dec1_only_ = false;
+    bool v2_bundled_a_pp_ = false;
+    bool v2_enc2_relu_ = false;
+    bool v2_l0_mlp_relu_ = false;
+    std::unique_ptr<Weights> v2_st_weights_;
+    bool v2_dec0_layout_active_ = false;
+    bool v2_l2_layout_active_ = false;
+    bool v2_wide_attr_seen_ = false;
+    bool v2_arena_used_ = false;
+    bool v2_arena_deferred_reclaim_ = false;
+    struct V2Scales {
+        uint16_t s_dfn_enc1 = 0x409Eu;
+        uint16_t s_dfn_dec1 = 0x4026u;
+        uint16_t s_skip_dec1 = 0xB77Eu;
+        uint16_t s_dfn_enc2 = 0;
+        uint16_t s_dfn_dec2 = 0;
+        uint16_t s_skip_dec2 = 0;
+        uint16_t s_dfn_enc3 = 0;
+        uint16_t s_dfn_dec3 = 0;
+        uint16_t s_skip_dec3 = 0;
+        uint16_t s_dfn_dec0 = 0;
+        uint16_t s_skip_dec0 = 0;
+        float head_k_scale = 8.0f;
+        float head_k_tanh = 0.0f;
+    } v2_scales_;
+    Buffer v2_dec0_wb_;
+    Buffer embed_w_k32steady_;
+    Buffer embed_b_k32steady_;
+    bool v2_init_weights(const Weights& w, bool pack_fp8);
+    void record_v2_enc2(Gpu& d, bool odd);
+    void record_v2_dec2(Gpu& d, uint64_t bt, uint64_t bd);
+    void record_v2_enc3(Gpu& d, bool odd, const Level& l2_src, bool use_p, bool half_active);
+    void record_v2_dec3(Gpu& d, uint64_t bt, uint64_t bd, bool use_p, bool half_active,
+                        uint64_t dst_t_override = 0, uint64_t dst_d_override = 0);
+    void record_v2_dec0_half(Gpu& d, uint64_t bt, uint64_t bd, uint64_t dfn_out_addr, int cur);
 
     // Optional offline diagnostic capture (disabled by default; zero overhead when !cap_.enabled)
     static constexpr uint32_t kCapRing = 8;

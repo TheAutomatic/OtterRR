@@ -1,13 +1,15 @@
 Required Notice: Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OtterRR)
-Required Notice: This software (original works, modifications, standalone ASI plugin, packaging tooling, and compiled binaries by TheAutomatic in this repository) is completely free for noncommercial use under PolyForm Noncommercial License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0). Commercial resale, paid redistribution, paid bundles, paid downloads/groups, and paid installation, tuning, or setup services are strictly prohibited. If you paid for this software, request a refund immediately!
+Required Notice: This software (original works, modifications, standalone ASI plugin, packaging tooling, bundled OtterRR model/preset parameter packages, and compiled binaries by TheAutomatic in this repository) is completely free for noncommercial use under PolyForm Noncommercial License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0). Commercial resale, paid redistribution, paid bundles, paid downloads/groups, and paid installation, tuning, or setup services are strictly prohibited. If you paid for this software, request a refund immediately!
 Required Notice: Noncommercial modifications and derivative works may credit their own authors, but MUST keep original author attribution (TheAutomatic), the official repository URL, all upstream copyright notices (including OpenNeuralRendering/OpenRR and mochizuki0323/DLSSNR-AMD), and all "Required Notice:" lines intact. Stripping attribution or altering binary metadata/version numbers to claim original authorship is strictly prohibited.
 
 ================================================================================
 License Scope & Upstream / Third-Party Attributions
 ================================================================================
 
-1. OtterRR (formerly OpenRR-ASI) Modifications, Standalone ASI Plugin, Build/Packaging Tooling &
-   Compiled Release Binaries (OtterRR.asi, precompiled shader/ACO records)
+1. OtterRR (formerly OpenRR-ASI) Modifications, Standalone ASI Plugin, Bundled
+   Model/Preset Parameter Packages (*.onrv2c1, *.onrwdiff, *.onrslim1),
+   Build/Packaging Tooling & Compiled Release Binaries (OtterRR.asi, precompiled
+   shader/ACO records)
    Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OtterRR)
    License: PolyForm Noncommercial License 1.0.0 (see LICENSE)
 
@@ -45,9 +47,11 @@ License Scope & Upstream / Third-Party Attributions
 6. Proprietary Exclusions
    This repository and its release archives exclude proprietary NVIDIA binaries
    (such as nvngx_dlssd.dll), extracted NVIDIA neural network weights, and
-   OptiScaler binaries. Users supply required third-party files (such as
-   nvngx_dlssd.dll 310.9.1) separately from their own legitimate copies under
-   their applicable licenses.
+   OptiScaler binaries. Bundled OtterRR parameter files (*.onrv2c1, *.onrwdiff,
+   *.onrslim1) contain OtterRR's own architecture parameters and differential
+   overlays rather than standalone copies of proprietary weights, and require
+   users to supply their own legitimately obtained nvngx_dlssd.dll (310.9.1)
+   separately under its applicable license.
 
 7. Upstream Contributions & Relicensing Note
    Contributions submitted directly by TheAutomatic via pull requests to

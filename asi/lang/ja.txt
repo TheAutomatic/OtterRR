@@ -247,3 +247,23 @@ msgstr "OtterRR\\lang\\fonts または C:\\Windows\\Fonts に日本語フォン�
 
 msgid "Could not write OptiScaler.ini. Check file permissions."
 msgstr "OptiScaler.ini に書き込めませんでした。ファイルの権限を確認してください。"
+
+msgid "v2.0 (Exp)"
+msgstr "v2.0（実験）"
+
+
+msgid "More Presets"
+msgstr "詳細プリセット"
+
+
+msgid "v2.0 (Exp) preset unavailable: %s"
+msgstr "v2.0（実験）プリセットは利用できません: %s"
+
+msgid "Fidelity (Best Quality)"
+msgstr "高忠実度（最高画質）"
+
+msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM on RDNA4. v2.0 (Exp): extreme-speed experimental model on RDNA4 (lower visual quality than Ultra Performance). Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
+msgstr "高忠実度（最高画質）：未剪定リファレンスカーネル、最高画質・最低速。フル：高速パイプライン基準（+0 MB VRAM）。バランス（既定）：推奨の画質と速度バランス（+0 MB VRAM）。ウルトラパフォーマンス：RDNA4 向け高速・省 VRAM。v2.0（実験）：RDNA4 向け極限高速化実験モデル（画質はウルトラパフォーマンスより低下）。下の「詳細プリセット」で高忠実度（最高画質）・クオリティ・パフォーマンスを表示します。"
+
+msgid "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
+msgstr "上のドロップダウンに追加プリセット（高忠実度（最高画質）、クオリティ、パフォーマンス）を表示します。"

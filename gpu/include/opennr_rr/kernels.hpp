@@ -110,7 +110,7 @@ static_assert(sizeof(DecDfnPC) <= 256 && sizeof(EncStagePC) <= 256, "push consta
 struct EncQvFp8PC { uint64_t x, qv, in_a, in_b; I2 size, shift; int32_t nwx; };
 static_assert(sizeof(PostDltPC) <= 256, "push constants are limited to 256 bytes");
 
-// ArmE-1P (C=64, HID=96, LF-off, single-pass 4-wave) L1 Slim push constants (scalar layout, <= 256 B)
+// L1 slim (C=64, HID=96, LF-off, single-pass 4-wave) L1 Slim push constants (scalar layout, <= 256 B)
 struct SlimEnc1pPC {
     uint64_t enc0, x_half_proc, dfn_in, dfn_out, dfn_pool, y_pooled;
     uint64_t w_mrg_in, b_mrg_in, w_qkv, b_qkv, rpb, w_proj, b_proj;
@@ -128,6 +128,43 @@ struct SlimDec1pPC {
 };
 static_assert(sizeof(SlimEnc1pPC) == 216 && sizeof(SlimDec1pPC) == 184);
 static_assert(sizeof(SlimEnc1pPC) <= 256 && sizeof(SlimDec1pPC) <= 256);
+
+// OtterRR v2 Deep 1-Pass (L2-1P C=96 H=3 HID=144, L3-1P C=128 H=4 HID=192) push constants (unified w_base, <= 96 B)
+struct V2EncL2PC {
+    uint64_t x_in, x_out, dfn_in, dfn_out, dfn_pool, y_pooled, w_base;
+    I2 size, out_size;
+    int32_t shift, nwx, nwy;
+    uint32_t s_dfn;
+};
+struct V2DecL2PC {
+    uint64_t dec3, x_skip, x_out, below_dfn, skip_dfn, dfn_out, w_base;
+    I2 lo_size, hi_size;
+    uint32_t s_skip, s_dfn, pad0, pad1;
+};
+struct V2EncL3PC {
+    uint64_t x_in, x_out, dfn_in, dfn_out, dfn_pool, y_pooled, w_base;
+    I2 size, out_size;
+    int32_t shift, nwx, nwy, sy0;
+    uint32_t s_dfn, pad0;
+};
+struct V2DecL3PC {
+    uint64_t dec4, x_skip, x_out, below_dfn, skip_dfn, dfn_out, w_base;
+    I2 lo_size, hi_size;
+    int32_t sy0;
+    uint32_t s_skip, s_dfn, pad0;
+};
+static_assert(sizeof(V2EncL2PC) == 88 && sizeof(V2DecL2PC) == 88);
+static_assert(sizeof(V2EncL3PC) == 96 && sizeof(V2DecL3PC) == 88);
+
+// OtterRR v2 Dec0-Half-1P (C=64, 5-tile subpixel head 64->4x18, 0 B LDS) push constants
+struct Dec0Half1pPC {
+    uint64_t enc0, y_hi, below_dfn, skip_dfn, dfn_out, tile, mvf, hidden, w_base;
+    I2 in_size, hi_size;
+    int32_t out_w, out_h;
+    uint32_t s_skip, s_dfn;
+    float k_scale, k_tanh;
+};
+static_assert(sizeof(Dec0Half1pPC) == 112);
 
 inline uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 inline size_t post_fix_bytes(I2 size) { return 16 + size_t((size.x + 1) / 2) * ((size.y + 1) / 2) * 8; }
@@ -160,6 +197,9 @@ public:
     void enc_stage(Gpu& d, const EncStagePC& p, uint32_t windows, int C, int X, int Co) const;
     bool has(const std::string& n) const { return k_.count(n) != 0; }
     void run(Gpu& d, const std::string& n, const void* pc, uint32_t size, uint32_t groups) const;
+#ifdef OPENRR_TEST_HOOKS
+    void insert_for_test(const std::string& n) { k_[n] = Kernel{}; }
+#endif
 
 private:
     friend struct EngineTestAccess;
