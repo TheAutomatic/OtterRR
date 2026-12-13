@@ -18,4 +18,7 @@ void flush_pending_font();
 // Trigger OptiScaler's ReInitUpscalers callback (same path as the UI panel); safe from any thread.
 bool request_reinit_upscalers();
 
+// Number of ReInitUpscalers requests OptiScaler accepted (UI panel and request_reinit_upscalers).
+uint64_t reinit_request_seq();
+
 } // namespace openrr::pe::opti_plugin

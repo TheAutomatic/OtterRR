@@ -21,6 +21,7 @@
 #include "rr_d3d12_record.hpp"
 #include "rr_data_paths.hpp"
 #include "rr_frame_reset.hpp"
+#include "rr_reinit_supersede.hpp"
 #include "opennr_rr/d3d12.hpp"
 #include "opennr_rr/engine.hpp"
 #include "opennr_rr/gpu_arch.hpp"
@@ -9676,6 +9677,31 @@ static int test_onrslim1_loader() {
     return 0;
 }
 
+static int test_reinit_supersede() {
+    using openrr::pe::FeatureShape;
+    using openrr::pe::superseded_by_reinit;
+    int dev_a = 0, dev_b = 0;
+    // Issue 35: handle 0x4F525200 (1280x720 -> 3840x2160) is alive, the user re-inits from the OtterRR tab,
+    // OptiScaler creates 0x4F525201 with the same sizes and releases 0x4F525200 only 2 s later.
+    const FeatureShape old_feature{&dev_a, 1280, 720, 3840, 2160, 0};
+    const FeatureShape replacement{&dev_a, 1280, 720, 3840, 2160, 1};
+    if (!superseded_by_reinit(old_feature, replacement)) {
+        std::fprintf(stderr, "FAIL: the feature a re-init replaces must be released before the new one is created\n");
+        return 1;
+    }
+    // A second feature the game itself creates (no re-init in between) runs beside the first one.
+    const FeatureShape second_view{&dev_a, 1280, 720, 3840, 2160, 0};
+    const FeatureShape other_size{&dev_a, 640, 360, 1920, 1080, 1};
+    const FeatureShape other_device{&dev_b, 1280, 720, 3840, 2160, 1};
+    if (superseded_by_reinit(old_feature, second_view) || superseded_by_reinit(old_feature, other_size) ||
+        superseded_by_reinit(old_feature, other_device) || superseded_by_reinit(replacement, replacement)) {
+        std::fprintf(stderr, "FAIL: only a same-device, same-size feature from before the re-init is superseded\n");
+        return 1;
+    }
+    std::printf("[PASS] a re-init's replacement feature supersedes the old one; unrelated features stay alive\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -9694,6 +9720,7 @@ int main() {
         return 1;
     }
     std::printf("[PASS] rejected D3D12 Record leaves host state untouched\n");
+    if (test_reinit_supersede() != 0) return 1;
     if (test_vram_log_retirement() != 0) return 1;
     if (test_internal_vk_notifications() != 0) return 1;
     if (test_installed_data_paths() != 0) return 1;

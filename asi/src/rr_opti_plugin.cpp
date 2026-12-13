@@ -36,9 +36,17 @@ const OptiPluginApi* g_api = nullptr;
 OptiPlugin* g_plugin = nullptr;
 DeferredInitFn g_deferred_init = nullptr;
 std::atomic<bool> g_active{false};
+std::atomic<uint64_t> g_reinit_seq{0};
+
 std::atomic<bool> g_provider_registered{false};
 std::atomic<bool> g_disabled_at_launch{false};
 std::atomic<bool> g_missing_provider_api{false};
+
+bool reinit_upscalers() {
+    if (!g_api->ReInitUpscalers(g_plugin)) return false;
+    g_reinit_seq.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
 
 std::string trim(std::string s) {
     const auto a = s.find_first_not_of(" \t\r\n");
@@ -641,7 +649,7 @@ struct TabState {
 
         if (trigger_reinit && st.rr_active && OPTI_API_HAS(g_api, ReInitUpscalers)) {
             ini.save();
-            if (g_api->ReInitUpscalers(g_plugin)) {
+            if (reinit_upscalers()) {
                 reinit_requested_notice = true;
                 reinit_notice_until = GetTickCount64() + 3000;
             }
@@ -708,7 +716,7 @@ struct TabState {
             g_api->Spacing();
             if (g_api->Button(tr_id(tr("Re-init Upscaler"), "##rr_reinit"))) {
                 ini.save();
-                if (g_api->ReInitUpscalers(g_plugin)) {
+                if (reinit_upscalers()) {
                     reinit_requested_notice = true;
                     reinit_notice_until = GetTickCount64() + 3000;
                 }
@@ -913,10 +921,14 @@ bool request_reinit_upscalers() {
         const OptiPluginApi* api = g_api;
         OptiPlugin* plugin = g_plugin;
         if (!api || !plugin || !OPTI_API_HAS(api, ReInitUpscalers)) return false;
-        return api->ReInitUpscalers(plugin);
+        if (!api->ReInitUpscalers(plugin)) return false;
+        g_reinit_seq.fetch_add(1, std::memory_order_acq_rel);
+        return true;
     } catch (...) {
         return false;
     }
 }
+
+uint64_t reinit_request_seq() { return g_reinit_seq.load(std::memory_order_acquire); }
 
 } // namespace openrr::pe::opti_plugin

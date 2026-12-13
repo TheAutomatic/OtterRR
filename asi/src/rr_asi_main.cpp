@@ -15,6 +15,7 @@
 #include "rr_frame_reset.hpp"
 #include "rr_pe_log.hpp"
 #include "rr_pe_nvapi_compat.hpp"
+#include "rr_reinit_supersede.hpp"
 #include "rr_pe_vkdevice.hpp"
 #include "rr_pe_vkd3d_interop.hpp"
 #include "rr_pe_vkreset.hpp"
@@ -1830,6 +1831,7 @@ struct RrContext {
     int capture_ref_applied = 1;
     std::string capture_hotkey_applied;
     uint64_t reinit_requested_reload_seq = 0;
+    uint64_t created_reinit_seq = 0;
     uint64_t frame_count = 0;
     uint32_t unknown_streak = 0;
     openrr::pe::HistoryResetTracker history_reset{};
@@ -2552,6 +2554,54 @@ NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_get_scratch(NVSDK_NGX_Feature feat,
     return NVSDK_NGX_Result_Success;
 }
 
+void* detach_d3d12_runtime(RrContext& ctx) {
+    void* rt = nullptr;
+    if (ctx.holder) {
+        std::lock_guard<std::mutex> hlock(ctx.holder->mutex);
+        rt = ctx.holder->ctx;
+        ctx.holder->ctx = nullptr;
+    } else {
+        rt = ctx.runtime_ctx;
+    }
+    ctx.runtime_ctx = nullptr;
+    return rt;
+}
+
+void destroy_d3d12_rr_context(RrContext& ctx) {
+    if (void* rt = detach_d3d12_runtime(ctx)) {
+        InternalVkScope vk_scope;
+        g_api.Destroy(rt);
+    }
+}
+
+openrr::pe::FeatureShape feature_shape(const RrContext& ctx) {
+    return {ctx.d3d12_device, ctx.max_render_w, ctx.max_render_h, ctx.output_w, ctx.output_h, ctx.created_reinit_seq};
+}
+
+// Frees the runtimes of the features `created` replaces after a ReInitUpscalers request. Their handles stay
+// registered for the host's later Release.
+void destroy_superseded_d3d12_rr(const RrContext& created) {
+    std::vector<void*> runtimes;
+    std::vector<std::shared_ptr<openrr::pe::vkd3d::InteropSession>> vkd3d_list;
+    {
+        std::lock_guard<std::mutex> lock(g_ctx_mutex);
+        for (auto& [id, old] : g_d3d12_rr) {
+            if (!old || !openrr::pe::superseded_by_reinit(feature_shape(*old), feature_shape(created))) continue;
+            if (void* rt = detach_d3d12_runtime(*old)) {
+                runtimes.push_back(rt);
+                log("[OtterRR] D3D12 Ray Reconstruction feature superseded by re-init (handle=0x%X); its runtime is released before the new one is created",
+                    old->handle_id);
+            }
+            if (auto vit = g_vkd3d_sessions.find(id); vit != g_vkd3d_sessions.end()) {
+                vkd3d_list.push_back(std::move(vit->second));
+                g_vkd3d_sessions.erase(vit);
+            }
+        }
+    }
+    InternalVkScope vk_scope;
+    for (void* rt : runtimes) g_api.Destroy(rt);
+}
+
 NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Feature feature,
                                  NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) {
     if (feature != NVSDK_NGX_Feature_RayReconstruction) {
@@ -2693,6 +2743,8 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
 
     openrr::pe::vulkan_entry_points();
     apply_capture_config(cfg);
+    ctx->created_reinit_seq = openrr::pe::opti_plugin::reinit_request_seq();
+    destroy_superseded_d3d12_rr(*ctx);
     int32_t rc = ONR_RR_FAILED;
     {
         InternalVkScope vk_scope;
@@ -2874,7 +2926,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
     DeferredReinitTrigger reinit_trigger{};
     std::unique_lock<std::mutex> lock(g_ctx_mutex);
     auto it = g_d3d12_rr.find(handle->Id);
-    if (it == g_d3d12_rr.end()) {
+    if (it == g_d3d12_rr.end() || !it->second->runtime_ctx) {
         return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     }
     if (auto vit = g_vkd3d_sessions.find(handle->Id); vit != g_vkd3d_sessions.end() && vit->second) {
@@ -3058,22 +3110,6 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
         update_status_from_context(ctx);
     }
     return NVSDK_NGX_Result_Success;
-}
-
-void destroy_d3d12_rr_context(RrContext& ctx) {
-    void* rt = nullptr;
-    if (ctx.holder) {
-        std::lock_guard<std::mutex> hlock(ctx.holder->mutex);
-        rt = ctx.holder->ctx;
-        ctx.holder->ctx = nullptr;
-    } else {
-        rt = ctx.runtime_ctx;
-    }
-    ctx.runtime_ctx = nullptr;
-    if (rt) {
-        InternalVkScope vk_scope;
-        g_api.Destroy(rt);
-    }
 }
 
 NVSDK_NGX_Result release_d3d12_rr(NVSDK_NGX_Handle* handle) {
