@@ -146,9 +146,8 @@ void bind_vk_cmd_epoch(VkDevice dev, VkCommandBuffer cmd, uint64_t& out_cmd_epoc
     }
 }
 
-bool vk_cmd_retired(VkCommandBuffer cmd, uint64_t rec_cmd_epoch, VkCommandPool pool, uint64_t rec_pool_epoch) {
+bool vk_cmd_retired_locked(VkCommandBuffer cmd, uint64_t rec_cmd_epoch, VkCommandPool pool, uint64_t rec_pool_epoch) {
     if (!cmd || rec_cmd_epoch == 0) return false;
-    std::lock_guard<std::mutex> lock(g_vk_track_m);
     auto it = g_cmd_track.find(cmd);
     if (it != g_cmd_track.end() && it->second.cmd_epoch > rec_cmd_epoch)
         return true;
@@ -158,6 +157,12 @@ bool vk_cmd_retired(VkCommandBuffer cmd, uint64_t rec_cmd_epoch, VkCommandPool p
             return true;
     }
     return false;
+}
+
+bool vk_cmd_retired(VkCommandBuffer cmd, uint64_t rec_cmd_epoch, VkCommandPool pool, uint64_t rec_pool_epoch) {
+    if (!cmd || rec_cmd_epoch == 0) return false;
+    std::lock_guard<std::mutex> lock(g_vk_track_m);
+    return vk_cmd_retired_locked(cmd, rec_cmd_epoch, pool, rec_pool_epoch);
 }
 }  // namespace
 
@@ -1417,19 +1422,31 @@ void Device::bury(const Grave& g) {
 }
 
 void Device::sweep(bool all) {
+#ifdef OPENRR_TEST_HOOKS
+    ++sweep_count_;
+#endif
     if (!all && dev_) {
         poll_own_fence();
         const bool dev_gone = vk_device_is_destroyed(dev_);
-        std::erase_if(active_queries_, [&](QueryProof& q) {
-            if (q.serial == current_serial_) return false;
-            if (dev_gone) return true;
-            if (vk_cmd_retired(q.cmd, q.cmd_epoch, q.cmd_pool, q.pool_epoch)) return true;
-            if (!g_vk_tracked.load(std::memory_order_relaxed) && binds_ - q.serial >= kUntrackedAge) return true;
-            if (binds_ - q.serial >= kViewSlots && !q.warned) {
-                q.warned = true;
+        if (!active_queries_.empty()) {
+            if (dev_gone) {
+                std::erase_if(active_queries_, [&](const QueryProof& q) {
+                    return q.serial != current_serial_;
+                });
+            } else {
+                const bool untracked = !g_vk_tracked.load(std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(g_vk_track_m);
+                std::erase_if(active_queries_, [&](QueryProof& q) {
+                    if (q.serial == current_serial_) return false;
+                    if (vk_cmd_retired_locked(q.cmd, q.cmd_epoch, q.cmd_pool, q.pool_epoch)) return true;
+                    if (untracked && binds_ - q.serial >= kUntrackedAge) return true;
+                    if (binds_ - q.serial >= kViewSlots && !q.warned) {
+                        q.warned = true;
+                    }
+                    return false;
+                });
             }
-            return false;
-        });
+        }
     } else if (all) {
         active_queries_.clear();
         for (const auto& rv : vset_inflight_) {
@@ -1481,10 +1498,19 @@ void Device::sweep(bool all) {
     grave_.resize(keep);
 }
 
+void Device::sweep_retired() {
+    sweep(false);
+}
+
+bool Device::pool_retired_cached(VkQueryPool q) const {
+    if (!q) return true;
+    return std::none_of(active_queries_.begin(), active_queries_.end(), [&](const QueryProof& p) { return p.pool == q; });
+}
+
 bool Device::pool_retired(VkQueryPool q) {
     if (!q) return true;
     sweep(false);
-    return std::none_of(active_queries_.begin(), active_queries_.end(), [&](const QueryProof& p) { return p.pool == q; });
+    return pool_retired_cached(q);
 }
 
 bool Device::all_retired() {
@@ -2303,11 +2329,18 @@ Device::PoolSet Device::alloc_dset() {
 }
 
 Device::PoolSet Device::alloc_vset() {
-    if (hosted_) sweep(false);
     if (!vset_free_.empty()) {
         PoolSet ps = vset_free_.back();
         vset_free_.pop_back();
         return ps;
+    }
+    if (hosted_) {
+        sweep(false);
+        if (!vset_free_.empty()) {
+            PoolSet ps = vset_free_.back();
+            vset_free_.pop_back();
+            return ps;
+        }
     }
     auto try_alloc = [&](VkDescriptorPool pool, VkDescriptorSet& out_set) -> VkResult {
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -2676,25 +2709,30 @@ bool Device::device_lost() const {
     return lost_ || (dev_ && vk_device_is_destroyed(dev_));
 }
 
-void Device::bind(VkCommandBuffer c, VkQueryPool q) {
+void Device::bind(VkCommandBuffer c, VkQueryPool q, bool preswept) {
     own_cmd_ = cmd_, own_qpool_ = qpool_;
     bound_cmd_epoch_ = 0;
     bound_cmd_pool_ = VK_NULL_HANDLE;
     bound_pool_epoch_ = 0;
     current_serial_ = ++binds_;
     try {
-        if (hosted_) sweep(false);
-        if (hosted_) bind_vk_cmd_epoch(dev_, c, bound_cmd_epoch_, bound_cmd_pool_, bound_pool_epoch_);
-        if (hosted_ && (!q || (g_vk_tracked.load(std::memory_order_relaxed) && !pool_retired(q)))) {
-            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qi.queryCount = kMaxQueries;
-            VkQueryPool fresh = VK_NULL_HANDLE;
-            check(vkCreateQueryPool(dev_, &qi, nullptr, &fresh), "vkCreateQueryPool");
-            Grave g;
-            g.qpool = fresh;
-            bury(g);
-            q = fresh;
+        if (hosted_) {
+            const bool tracked = g_vk_tracked.load(std::memory_order_relaxed);
+            // Preswept skips redundant sweep on tracked normal path; keep sweeping when untracked for binds_ age retirement.
+            if (!preswept || !tracked) sweep(false);
+            bind_vk_cmd_epoch(dev_, c, bound_cmd_epoch_, bound_cmd_pool_, bound_pool_epoch_);
+            if (q && tracked && !pool_retired_cached(q) && preswept) sweep(false);
+            if (!q || (tracked && !pool_retired_cached(q))) {
+                VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                qi.queryCount = kMaxQueries;
+                VkQueryPool fresh = VK_NULL_HANDLE;
+                check(vkCreateQueryPool(dev_, &qi, nullptr, &fresh), "vkCreateQueryPool");
+                Grave g;
+                g.qpool = fresh;
+                bury(g);
+                q = fresh;
+            }
         }
         cmd_ = c, qpool_ = q;
         vkCmdResetQueryPool(cmd_, qpool_, 0, kMaxQueries);

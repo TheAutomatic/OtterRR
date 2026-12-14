@@ -162,7 +162,7 @@ public:
     bool calibrate(uint64_t& gpu, uint64_t& qpc) const;
     uint32_t mem_type_index(uint32_t bits, VkMemoryPropertyFlags want) { return mem_type(bits, want); }
     // dispatches, fills and barriers go to c (owned by the caller) until unbind(); timestamps to q (reset here)
-    void bind(VkCommandBuffer c, VkQueryPool q);
+    void bind(VkCommandBuffer c, VkQueryPool q, bool preswept = false);
     void unbind();
     uint32_t queries() const override { return nquery_; }
     // per_dispatch false: dispatches write no timestamps, only stamp() does (the runtime's boundaries)
@@ -197,6 +197,7 @@ public:
     bool format_supports_storage_write_without_format(VkFormat fmt) const;
 #ifdef OPENRR_TEST_HOOKS
     uint64_t format_query_count_for_test() const;
+    uint64_t sweep_count_for_test() const { return sweep_count_; }
 #endif
     Image create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) override;
     void destroy(Image& i) override;
@@ -210,6 +211,8 @@ public:
     static constexpr uint32_t kViewSlots = 64;
     void use_views(uint32_t slot = 0);
     void set_view(uint32_t index, VkImageView view, VkImageLayout layout);
+    void sweep_retired();
+    bool pool_retired_cached(VkQueryPool q) const;
     bool pool_retired(VkQueryPool q);
     bool all_retired();
     struct RetireDiag {
@@ -396,6 +399,7 @@ private:
     mutable std::unordered_map<int32_t, CachedVkFmt> fmt_cache_;
 #ifdef OPENRR_TEST_HOOKS
     mutable uint64_t fmt_query_count_ = 0;
+    uint64_t sweep_count_ = 0;
 #endif
     VkFormatFeatureFlags query_optimal_features_v1(VkFormat fmt) const;
     VkFormatFeatureFlags2 query_optimal_features_v3(VkFormat fmt) const;

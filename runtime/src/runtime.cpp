@@ -52,6 +52,20 @@ extern "C" void rr_vk_load(void);
 
 using namespace onr;
 
+#ifdef OPENRR_TEST_HOOKS
+struct OnrTestFrameDiag {
+    int ran_ingest = 0;
+    int direct_in = 0;
+    int direct_out = 0;
+    int direct_buf_out = 0;
+    int tl_view = 0;
+    int sss_view = 0;
+    int dm_view = 0;
+    int network = 0;
+    uint64_t out16_bytes = 0;
+};
+#endif
+
 namespace {
 
 thread_local char t_error[1024] = {};
@@ -569,6 +583,7 @@ struct Ctx {
     int logged_paths = -1;
 #ifdef OPENRR_TEST_HOOKS
     bool last_ran_ingest = false;
+    OnrTestFrameDiag last_frame_diag{};
 #endif
 
     void set_message(const std::string& s) {
@@ -1534,6 +1549,35 @@ template <size_t N> void rr_marker(ID3D12GraphicsCommandList* list, const wchar_
     if (list) list->SetMarker(0, label, sizeof(label));
 }
 
+#ifdef OPENRR_TEST_HOOKS
+std::atomic<bool> g_test_no_direct_guides{false};
+std::atomic<bool> g_test_force_pack_out16{false};
+#endif
+
+// ONR_RR_DIRECT_GUIDES=0 (measurements): the ingest writes the guides even where the network can read them itself
+const bool g_no_direct_guides = getenv("ONR_RR_DIRECT_GUIDES") && !strcmp(getenv("ONR_RR_DIRECT_GUIDES"), "0");
+
+inline bool no_direct_guides() {
+#ifdef OPENRR_TEST_HOOKS
+    if (g_test_no_direct_guides.load(std::memory_order_relaxed)) return true;
+#endif
+    return g_no_direct_guides;
+}
+
+inline bool is_tight_rgba16f_output(const Ctx* c, const Job& j) {
+#ifdef OPENRR_TEST_HOOKS
+    if (g_test_force_pack_out16.load(std::memory_order_relaxed)) return false;
+#endif
+    return c->out_size.x > 0 && c->out_size.y > 0 &&
+           j.out_tf == TF_RGBA16F &&
+           j.out_pitch == uint32_t(c->out_size.x) * 8u &&
+           j.out_bytes >= uint64_t(c->out_size.x) * uint64_t(c->out_size.y) * 8ull;
+}
+
+inline bool can_direct_rgba16f_buffer_output(const Ctx* c, const Rec& r, const Job& j, bool network, bool img) {
+    return network && !img && !r.out_fmt && r.output != 0 && is_tight_rgba16f_output(c, j);
+}
+
 void record_pack(Ctx* c, Rec& r, Job& j) {
     rr_marker(r.diagnostic_list, L"OpenRR: pack output");
     if (!c->out16.addr) c->out16 = r.d.create(size_t(c->out_size.x) * c->out_size.y * 8 + 64);
@@ -1551,19 +1595,23 @@ void record_post(Ctx* c, Rec& r, Job& j, Tf edited) {
         edit = j.edit == ONR_RR_EDIT_DISPLAY ? DfnEdit::display : DfnEdit::loop;
     }
     const bool img = r.out_fmt && c->engine.output_image_ok();
+    const bool direct_buf_out = can_direct_rgba16f_buffer_output(c, r, j, true, img);
     c->engine.set_output_image(img);
-    if (!img && !c->out16.addr) c->out16 = r.d.create(size_t(c->out_size.x) * c->out_size.y * 8 + 64);
+    if (!img && !direct_buf_out && !c->out16.addr) c->out16 = r.d.create(size_t(c->out_size.x) * c->out_size.y * 8 + 64);
     r.qnet[0] = r.d.queries();
     r.d.stamp();
-    c->engine.record_post(engine_frame(c, j), img ? uint64_t(r.out_pitch) : c->out16.addr, edit, in);
+    c->engine.record_post(engine_frame(c, j), img ? uint64_t(r.out_pitch) : (direct_buf_out ? r.output : c->out16.addr), edit, in);
     c->engine.set_output_image(false);
     r.d.stamp();
     r.qnet[1] = r.d.queries();
-    if (!img) record_pack(c, r, j);
+    if (!img && !direct_buf_out) record_pack(c, r, j);
+#ifdef OPENRR_TEST_HOOKS
+    c->last_frame_diag.network = 1;
+    c->last_frame_diag.direct_out = (r.out_fmt != 0) ? 1 : 0;
+    c->last_frame_diag.direct_buf_out = direct_buf_out ? 1 : 0;
+    c->last_frame_diag.out16_bytes = c->out16.addr ? c->out16.size : 0;
+#endif
 }
-
-// ONR_RR_DIRECT_GUIDES=0 (measurements): the ingest writes the guides even where the network can read them itself
-const bool g_no_direct_guides = getenv("ONR_RR_DIRECT_GUIDES") && !strcmp(getenv("ONR_RR_DIRECT_GUIDES"), "0");
 
 // network: the whole frame, or with split (ABI 2) only up to the denoised image, exported for the host
 void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
@@ -1601,7 +1649,7 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
     // (d3d_enc0_attr_f_w) hung the GPU beside another feature's work (validator: SECOND + CHURN + DOF); the ingest's
     // copies give the same bits
     const bool wide = j.in[G_DOF].present || j.in[G_RESP].present;
-    const bool direct = network && !strcmp(r.ingest, "d3d_ingest") && c->engine.direct_guides_ok() && !g_no_direct_guides && !(c->vk_host && wide);
+    const bool direct = network && !strcmp(r.ingest, "d3d_ingest") && c->engine.direct_guides_ok() && !no_direct_guides() && !(c->vk_host && wide);
     bool ingest = true;
     if (direct) {
         memcpy(gt.g, ip.g, sizeof gt.g);
@@ -1638,10 +1686,10 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
         ran_ingest = true;
     }
     // the layer read by d3d_downsample_tl from the game's texture (the output written in place, no hop): not ingested
-    const bool tl_view = network && !split && direct && !c->vk_host && j.in[G_TL].present && j.in[G_TL].direct && r.out_fmt && c->engine.output_image_ok();
+    const bool tl_view = network && !split && direct && j.in[G_TL].present && j.in[G_TL].direct && r.out_fmt && c->engine.output_image_ok();
     // the SSS guide and the mask (clamped or not; without its diagnostic invert or scale) read by d3d_enc0_attr from the game's views
-    const bool sss_view = direct && !c->vk_host && j.in[G_SSS].present && j.in[G_SSS].direct;
-    const bool dm_view = direct && !c->vk_host && j.in[G_DM].present && j.in[G_DM].direct &&
+    const bool sss_view = direct && j.in[G_SSS].present && j.in[G_SSS].direct;
+    const bool dm_view = direct && j.in[G_DM].present && j.in[G_DM].direct &&
                          !(f.flags & ONR_RR_FRAME_DM_INVERT) && !(f.disocclusion_mask_scale > 0.0f && f.disocclusion_mask_scale != 1.0f);
     if (network) {
         // the optional guides the game gave, in dispatches of their own (eight slots each, the others without a
@@ -1717,21 +1765,27 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
             c->engine.record_net(ef, g, r.image, j.image_pitch, j.edit == ONR_RR_EDIT_LOOP ? DfnEdit::loop : DfnEdit::display, j.image_half);
             d.stamp();
             r.qnet[1] = d.queries();
+#ifdef OPENRR_TEST_HOOKS
+            c->last_frame_diag = {ran_ingest ? 1 : 0, direct ? 1 : 0, (r.out_fmt != 0) ? 1 : 0, 0,
+                                  tl_view ? 1 : 0, sss_view ? 1 : 0, dm_view ? 1 : 0, 1,
+                                  c->out16.addr ? c->out16.size : 0};
+#endif
             return;
         }
-        // straight into the output texture: the downsample writes it, no pack
+        // straight into the output texture (img) or tightly packed RGBA16F output buffer (direct_buf_out): downsample writes it, no pack
         const bool img = r.out_fmt && c->engine.output_image_ok();
+        const bool direct_buf_out = can_direct_rgba16f_buffer_output(c, r, j, true, img);
         c->engine.set_output_image(img);
-        if (!img && !c->out16.addr) c->out16 = d.create(size_t(c->out_size.x) * c->out_size.y * 8 + 64);
+        if (!img && !direct_buf_out && !c->out16.addr) c->out16 = d.create(size_t(c->out_size.x) * c->out_size.y * 8 + 64);
         rr_marker(r.diagnostic_list, L"OpenRR: network and downsample");
-        c->engine.record(ef, g, img ? uint64_t(r.out_pitch) : c->out16.addr);
+        c->engine.record(ef, g, img ? uint64_t(r.out_pitch) : (direct_buf_out ? r.output : c->out16.addr));
         c->last_direct_in = direct;
         c->last_direct_out = (r.out_fmt != 0);
         c->last_direct_out_downsample = img;
         if (direct && !ingest && c->last_fallback_in.empty()) {
             // fully direct core guides
         } else if (!direct && c->vk_host && c->last_fallback_in.empty()) {
-            if (g_no_direct_guides) c->last_fallback_in = "ONR_RR_DIRECT_GUIDES=0";
+            if (no_direct_guides()) c->last_fallback_in = "ONR_RR_DIRECT_GUIDES=0";
             else if (wide) c->last_fallback_in = "wide path (DOF/RESP) gated to copy";
             else if (!c->engine.direct_guides_ok()) c->last_fallback_in = "d3d_enc0_attr_f/d3d_ae unavailable";
             else c->last_fallback_in = "ingest kernel is copy path";
@@ -1748,7 +1802,12 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
         c->engine.set_output_image(false);
         d.stamp();
         r.qnet[1] = d.queries();
-        if (!img) record_pack(c, r, j);
+        if (!img && !direct_buf_out) record_pack(c, r, j);
+#ifdef OPENRR_TEST_HOOKS
+        c->last_frame_diag = {ran_ingest ? 1 : 0, direct ? 1 : 0, (r.out_fmt != 0) ? 1 : 0, direct_buf_out ? 1 : 0,
+                              tl_view ? 1 : 0, sss_view ? 1 : 0, dm_view ? 1 : 0, 1,
+                              c->out16.addr ? c->out16.size : 0};
+#endif
     } else {
         c->last_direct_in = false;
         c->last_direct_out = (r.out_fmt != 0);
@@ -1756,6 +1815,10 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
         d.barrier();
         PackPC pk{c->guides[G_COLOR].addr, r.output, render, c->out_size, r.out_fmt ? r.out_pitch : j.out_pitch, r.out_fmt ? r.out_fmt : uint32_t(j.out_tf)};
         d.dispatch(r.k[r.pack], &pk, sizeof pk, div_up(c->out_size.x, 16), div_up(c->out_size.y, 16));
+#ifdef OPENRR_TEST_HOOKS
+        c->last_frame_diag = {ran_ingest ? 1 : 0, 0, (r.out_fmt != 0) ? 1 : 0, 0, 0, 0, 0, 0,
+                              c->out16.addr ? c->out16.size : 0};
+#endif
     }
 }
 
@@ -1939,7 +2002,8 @@ void log_vram(Ctx* c);
 // the network for a frame on device d: weights and kernels built in the background, the engine set up here (it
 // uploads) and sized; idle() makes sure nothing of ours still runs before buffers change. Whether the network runs.
 template <class F>
-bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = false, DfnEdit planned_edit = DfnEdit::none) {
+bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = false, DfnEdit planned_edit = DfnEdit::none,
+                     bool tight_rgba16f_out = false) {
     if (c->state != ONR_RR_STATE_FAILED && c->built && !c->engine_ready) {
         c->engine.set_diag_log_cb([](const char* msg) { g_log("%s", msg); });
         {
@@ -2059,8 +2123,9 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
                     c->engine.output().y != c->out_size.y || !c->engine.sized_for_mode())) {
         idle();
         c->engine.resize(render, c->out_size, {std::max(render.x, c->max_render.x), std::max(render.y, c->max_render.y)});
-        const bool skip_prealloc_out16 = ((c->use_d3d && c->direct_ok) || (c->vk_host && c->vk_direct_out_ok)) &&
-                                         c->engine.output_image_ok();
+        const bool skip_prealloc_out16 =
+            ((((c->use_d3d && c->direct_ok) || (c->vk_host && c->vk_direct_out_ok)) && c->engine.output_image_ok()) ||
+             tight_rgba16f_out);
         bool out16_alloc = false;
         if (!skip_prealloc_out16 && !c->out16.addr) {
             c->out16 = make_buffer(d, size_t(c->out_size.x) * c->out_size.y * 8);
@@ -2125,7 +2190,7 @@ int32_t enqueue(Ctx* c, Job& j, ID3D12CommandQueue* q, uint32_t* exported = null
     }
     const bool network = prepare_network(c, c->dev, render, [&] {
         for (int k = 0; k < kSlots; ++k) retire_slot(c, k);
-    }, has_opt_attr, planned_edit);
+    }, has_opt_attr, planned_edit, is_tight_rgba16f_output(c, j));
 
     const bool split = network && exported && j.edit != ONR_RR_EDIT_OFF && j.image;
     if (split) {
@@ -2230,7 +2295,7 @@ bool ctx_retired(Ctx* c) {
         if (!c->dev.all_retired()) return false;
         for (size_t s = 0; s < Ctx::kHostSlots; ++s) {
             if (!c->hq[s] || !c->hqp[s]) continue;
-            if (!c->dev.pool_retired(c->hqp[s])) return false;
+            if (!c->dev.pool_retired_cached(c->hqp[s])) return false;
             c->hq[s] = 0;
             c->hq_expect[s] = 0;
         }
@@ -4046,7 +4111,7 @@ int32_t record_d3d12_frame(void* ctx, const OnrRrFrame* f, void* list, uint32_t 
                                          ? (edit == ONR_RR_EDIT_LOOP ? DfnEdit::loop : DfnEdit::display)
                                          : DfnEdit::none;
         if (c->engine_ready && c->engine.display_history() && planned_edit != DfnEdit::display) c->engine.drop_display_history();
-        const bool network = prepare_network(c, d, render, [] {}, has_opt_attr, planned_edit);
+        const bool network = prepare_network(c, d, render, [] {}, has_opt_attr, planned_edit, is_tight_rgba16f_output(c, *j));
 #ifdef ONR_RR_STATIC
         trace = trace || (network && !was_ready && openrr::pe::d3d12_diagnostics_enabled());
 #endif
@@ -4396,11 +4461,12 @@ int32_t RecordOutput(void* ctx, void* job, void* list) {
 // ------------------------------------------------------------------------------------------------ Vulkan host backend
 
 // a slot's timestamps once its command buffer actually executed on the GPU; nothing if reset/discarded without submit
-void vk_harvest(Ctx* c) {
+void vk_harvest(Ctx* c, bool preswept = false) {
+    if (!preswept) c->dev.sweep_retired();
     const double ms = c->dev.timestamp_period_ns() * 1e-6;
     for (uint32_t slot = 0; slot < Ctx::kHostSlots; ++slot) {
         const uint32_t n = c->hq[slot];
-        if (n < 2 || !c->hqp[slot] || !c->dev.pool_retired(c->hqp[slot])) continue;
+        if (n < 2 || !c->hqp[slot] || !c->dev.pool_retired_cached(c->hqp[slot])) continue;
         c->hq[slot] = 0;
         const uint64_t expect = std::exchange(c->hq_expect[slot], 0);
         if (!expect || !c->vhq_seq_map || c->vhq_seq_map[slot] != expect) continue;
@@ -4741,18 +4807,24 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
         I2 render{int32_t(j->f.render_width), int32_t(j->f.render_height)};
         // buffers replaced here outlive the recordings that use them (the device's grave), so nothing waits
         const bool has_opt_attr = j->in[G_SSS].present || j->in[G_RESP].present || j->in[G_CBT].present || j->in[G_DOF].present;
-        const bool network = prepare_network(c, d, render, [] {}, has_opt_attr, DfnEdit::none);
+        const bool network = prepare_network(c, d, render, [] {}, has_opt_attr, DfnEdit::none, is_tight_rgba16f_output(c, *j));
         // vinput and voutput are allocated on demand below only when a texture is not read/written directly.
         (void)in_bytes;
-        vk_harvest(c);
+        d.sweep_retired();
+        vk_harvest(c, true);
         const uint32_t hint = uint32_t(c->hrecords++ % Ctx::kHostSlots);
-        uint32_t slot = UINT32_MAX;
-        for (uint32_t i = 0; i < Ctx::kHostSlots; ++i) {
-            const uint32_t cand = (hint + i) % Ctx::kHostSlots;
-            if (!c->hqp[cand] || d.pool_retired(c->hqp[cand])) {
-                slot = cand;
-                break;
+        auto find_free_slot = [&]() -> uint32_t {
+            for (uint32_t i = 0; i < Ctx::kHostSlots; ++i) {
+                const uint32_t cand = (hint + i) % Ctx::kHostSlots;
+                if (!c->hqp[cand] || d.pool_retired_cached(c->hqp[cand])) return cand;
             }
+            return UINT32_MAX;
+        };
+        uint32_t slot = find_free_slot();
+        if (slot == UINT32_MAX) {
+            d.sweep_retired();
+            vk_harvest(c, true);
+            slot = find_free_slot();
         }
         if (slot == UINT32_MAX) {
             static std::atomic<bool> said_vk_full{false};
@@ -4771,7 +4843,7 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
         if (slot < Ctx::kHostSlots) c->hq_expect[slot] = seq;
         bool bound = false;
         try {
-            d.bind(cb, c->hqp[slot]);
+            d.bind(cb, c->hqp[slot], true);
             bound = true;
             if (c->vk_direct_in_ok || c->vk_direct_out_ok) d.use_views(slot);
             Rec r{d, c->kern, c->vinput.addr, c->voutput.addr, 0, c->hqnet[slot]};
@@ -5172,6 +5244,29 @@ extern "C" int onr_test_last_ran_ingest(void* context) {
     auto* c = static_cast<Ctx*>(context);
     std::lock_guard l(c->m);
     return c->last_ran_ingest ? 1 : 0;
+}
+
+extern "C" int onr_test_get_last_frame_diag(void* context, OnrTestFrameDiag* out) {
+    if (!context || !out) return 0;
+    auto* c = static_cast<Ctx*>(context);
+    std::lock_guard l(c->m);
+    *out = c->last_frame_diag;
+    return 1;
+}
+
+extern "C" void onr_test_set_no_direct_guides(int enabled) {
+    g_test_no_direct_guides.store(enabled != 0, std::memory_order_relaxed);
+}
+
+extern "C" void onr_test_set_force_pack_out16(int enabled) {
+    g_test_force_pack_out16.store(enabled != 0, std::memory_order_relaxed);
+}
+
+extern "C" uint64_t onr_test_vk_sweep_count(void* context) {
+    if (!context) return 0;
+    auto* c = static_cast<Ctx*>(context);
+    std::lock_guard l(c->m);
+    return c->dev.sweep_count_for_test();
 }
 #endif
 

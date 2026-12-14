@@ -50,6 +50,7 @@
 namespace onr {
 struct VkTestAccess {
     static int run_retirement_and_gate_tests();
+    static int run_batch2_sweep_tests();
     static int run_vulkan_bridge_capture_tests(Device& vk, const Weights& w, const std::string& spv_dir,
                                                const std::vector<std::string>& names,
                                                const std::vector<std::string>& flow_names,
@@ -8527,6 +8528,173 @@ int VkTestAccess::run_retirement_and_gate_tests() {
         }
         return 0;
 }
+
+int VkTestAccess::run_batch2_sweep_tests() {
+    uint32_t ver = 0;
+    if (vkEnumerateInstanceVersion(&ver) != VK_SUCCESS || ver < VK_API_VERSION_1_3) return 0;
+    OnrRrApi5 api5{};
+    if (OnrRrGetApi(ONR_RR_ABI_VERSION_5, &api5.v4.v3.v2.v1) != ONR_RR_OK) return 1;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS || !inst) return 1;
+    uint32_t npd = 0;
+    vkEnumeratePhysicalDevices(inst, &npd, nullptr);
+    std::vector<VkPhysicalDevice> pds(npd);
+    vkEnumeratePhysicalDevices(inst, &npd, pds.data());
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    for (auto cand : pds) {
+        VkPhysicalDeviceProperties pp{};
+        vkGetPhysicalDeviceProperties(cand, &pp);
+        if (pp.vendorID == 0x1002 && (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || !pd)) pd = cand;
+    }
+    if (!pd) {
+        vkDestroyInstance(inst, nullptr);
+        return 0;
+    }
+    uint32_t nqf = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &nqf, nullptr);
+    std::vector<VkQueueFamilyProperties> qfs(nqf);
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &nqf, qfs.data());
+    uint32_t qf = 0;
+    while (qf < nqf && !(qfs[qf].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++qf;
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueFamilyIndex = qf; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+    VkDeviceCreateInfo patched{};
+    void* setup = nullptr;
+    if (api5.PrepareVkDevice(pd, &dci, &patched, &setup) != ONR_RR_OK) {
+        vkDestroyInstance(inst, nullptr);
+        return 1;
+    }
+    VkDevice dev = VK_NULL_HANDLE;
+    const VkResult vrc = vkCreateDevice(pd, &patched, nullptr, &dev);
+    uint32_t rf = 0, ri = 0;
+    api5.FinishVkDevice(setup, dev, &rf, &ri);
+    if (vrc != VK_SUCCESS || !dev) {
+        if (dev) vkDestroyDevice(dev, nullptr);
+        vkDestroyInstance(inst, nullptr);
+        return 1;
+    }
+
+    int rc = 1;
+    {
+        VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpi.queryCount = kMaxQueries;
+        VkQueryPool qp0 = VK_NULL_HANDLE, qp1 = VK_NULL_HANDLE;
+        vkCreateQueryPool(dev, &qpi, nullptr, &qp0);
+        vkCreateQueryPool(dev, &qpi, nullptr, &qp1);
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = rf;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        vkCreateCommandPool(dev, &pci, nullptr, &pool);
+        struct ObjCleanup {
+            VkDevice d; VkCommandPool p; VkQueryPool q0, q1;
+            ~ObjCleanup() {
+                if (p) vkDestroyCommandPool(d, p, nullptr);
+                if (q0) vkDestroyQueryPool(d, q0, nullptr);
+                if (q1) vkDestroyQueryPool(d, q1, nullptr);
+            }
+        } obj_cleanup{dev, pool, qp0, qp1};
+        VkCommandBuffer cbs[2]{};
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 2;
+        vkAllocateCommandBuffers(dev, &cai, cbs);
+        vk_note_command_buffers_allocated(dev, pool, 2, cbs);
+
+        Device hdev;
+        std::string herr;
+        if (!hdev.adopt({inst, pd, dev, rf, ri}, herr)) {
+            std::fprintf(stderr, "FAIL: Audit #8 Device::adopt failed: %s\n", herr.c_str());
+        } else {
+            do {
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                vkBeginCommandBuffer(cbs[0], &bi);
+                vk_note_command_buffer_reset(cbs[0]);
+                hdev.bind(cbs[0], qp0, false);
+                hdev.use_views(0);
+                hdev.stamp();
+                hdev.unbind();
+                vkEndCommandBuffer(cbs[0]);
+
+                // Delayed submission (cb0 not reset): both cached and live retired checks stay false.
+                if (hdev.pool_retired_cached(qp0) || hdev.pool_retired(qp0)) {
+                    std::fprintf(stderr, "FAIL: Audit #8 un-reset cmd erroneously marked retired\n");
+                    break;
+                }
+
+                // Reset cb0 WITHOUT calling sweep_retired() first (vset_free_ still empty).
+                vkResetCommandBuffer(cbs[0], 0);
+                vk_note_command_buffer_reset(cbs[0]);
+                if (!hdev.vset_free_.empty()) {
+                    std::fprintf(stderr, "FAIL: Audit #8 expected vset_free_ empty before on-demand alloc_vset sweep\n");
+                    break;
+                }
+                const size_t pools_before = hdev.view_pool_count();
+                const uint64_t sw0 = hdev.sweep_count_for_test();
+                vkBeginCommandBuffer(cbs[1], &bi);
+                vk_note_command_buffer_reset(cbs[1]);
+                // preswept=true skips bind sweep on tracked path.
+                hdev.bind(cbs[1], qp1, true);
+                const uint64_t sw_after_bind = hdev.sweep_count_for_test();
+                // vset_free_ is empty so use_views()->alloc_vset() performs 1 on-demand sweep and reuses freed ps0.
+                hdev.use_views(1);
+                const uint64_t sw_after_views = hdev.sweep_count_for_test();
+                const size_t pools_after = hdev.view_pool_count();
+                hdev.stamp();
+                hdev.unbind();
+                vkEndCommandBuffer(cbs[1]);
+                if (sw_after_bind != sw0 || sw_after_views != sw0 + 1 || pools_after != pools_before || !hdev.vset_free_.empty()) {
+                    std::fprintf(stderr, "FAIL: Audit #8 alloc_vset on-demand sweep failed (sw=%llu->%llu->%llu pools=%zu->%zu free=%zu)\n",
+                                 static_cast<unsigned long long>(sw0), static_cast<unsigned long long>(sw_after_bind),
+                                 static_cast<unsigned long long>(sw_after_views), pools_before, pools_after, hdev.vset_free_.size());
+                    break;
+                }
+
+                // Reset cb1 and run one consolidated sweep_retired(): populates vset_free_, then fast bind+use_views does 0 extra sweeps.
+                vkResetCommandBuffer(cbs[1], 0);
+                vk_note_command_buffer_reset(cbs[1]);
+                hdev.sweep_retired();
+                if (hdev.vset_free_.empty() || !hdev.pool_retired_cached(qp1)) {
+                    std::fprintf(stderr, "FAIL: Audit #8 sweep_retired did not populate vset_free_ or retire qp1\n");
+                    break;
+                }
+                const uint64_t sw1 = hdev.sweep_count_for_test();
+                vkBeginCommandBuffer(cbs[0], &bi);
+                vk_note_command_buffer_reset(cbs[0]);
+                hdev.bind(cbs[0], qp0, true);
+                hdev.use_views(0);
+                hdev.stamp();
+                hdev.unbind();
+                vkEndCommandBuffer(cbs[0]);
+                const uint64_t sw2 = hdev.sweep_count_for_test();
+                if (sw2 != sw1) {
+                    std::fprintf(stderr, "FAIL: Audit #8 preswept bind + non-empty vset_free_ triggered extra sweep (%llu -> %llu)\n",
+                                 static_cast<unsigned long long>(sw1), static_cast<unsigned long long>(sw2));
+                    break;
+                }
+                vkResetCommandBuffer(cbs[0], 0);
+                vk_note_command_buffer_reset(cbs[0]);
+                hdev.sweep_retired();
+                if (!hdev.all_retired()) {
+                    std::fprintf(stderr, "FAIL: Audit #8 Device did not reach all_retired()\n");
+                    break;
+                }
+                rc = 0;
+            } while (false);
+            hdev.unbind();
+        }
+    }
+    vkDestroyDevice(dev, nullptr);
+    vkDestroyInstance(inst, nullptr);
+    return rc;
+}
 }  // namespace onr
 
 static int test_wave_f_redteam_fixes() {
@@ -9609,8 +9777,23 @@ static int test_onrw_tensor_validation() {
     return 0;
 }
 
+struct OnrTestFrameDiag {
+    int ran_ingest = 0;
+    int direct_in = 0;
+    int direct_out = 0;
+    int direct_buf_out = 0;
+    int tl_view = 0;
+    int sss_view = 0;
+    int dm_view = 0;
+    int network = 0;
+    uint64_t out16_bytes = 0;
+};
 extern "C" void onr_test_log_vram_retirement(const wchar_t* path);
 extern "C" int onr_test_last_ran_ingest(void* context);
+extern "C" int onr_test_get_last_frame_diag(void* context, OnrTestFrameDiag* out);
+extern "C" void onr_test_set_no_direct_guides(int enabled);
+extern "C" void onr_test_set_force_pack_out16(int enabled);
+extern "C" uint64_t onr_test_vk_sweep_count(void* context);
 
 static int test_vram_log_retirement() {
     namespace fs = std::filesystem;
@@ -10212,21 +10395,22 @@ static bool create_synthetic_onrw_file(const std::filesystem::path& path) {
         tensor(prefix + ".b.in_a", c * x);
         tensor(prefix + ".b.in_b", c * x);
         tensor(prefix + ".b.out", c * x);
-        tensor(prefix + ".b.out_b", c, (stage == 0 || level == 0) ? uint16_t(0x3000u) : uint16_t(0));
-        tensor(prefix + ".b.fc1", 4 * c * c, (level == 0) ? uint16_t(0x3000u) : uint16_t(0));
+        tensor(prefix + ".b.out_b", c);
+        const uint16_t fc_fill = (level == 0) ? ((stage == 0) ? uint16_t(0x2800u) : uint16_t(0x2400u)) : uint16_t(0);
+        tensor(prefix + ".b.fc1", 4 * c * c, fc_fill);
         tensor(prefix + ".b.fc1_b", 4 * c);
-        tensor(prefix + ".b.fc2", 4 * c * c, (level == 0) ? uint16_t(0x3000u) : uint16_t(0));
+        tensor(prefix + ".b.fc2", 4 * c * c, fc_fill);
         tensor(prefix + ".b.fc2_b", c);
         tensor(prefix + ".b.bias", (x / 32) * 4096);
-        tensor(prefix + ".dfn_w", dfn * c, (stage == 0 && dfn) ? uint16_t(0x3000u) : uint16_t(0));
+        tensor(prefix + ".dfn_w", dfn * c, (stage == 0 && dfn) ? uint16_t(0x2c00u) : uint16_t(0));
         tensor(prefix + ".dfn_b", dfn);
         tensor(prefix + ".mrg_w", co ? co * 4 * c + (level == 1 ? 8192 : 0) : enc ? 16 : 0);
         tensor(prefix + ".mrg_b", co ? co + (level == 1 ? 64 : 0) : enc ? 16 : 0);
         tensor(prefix + ".up_w", 4 * c * cp);
         tensor(prefix + ".up_b", cp ? 4 * c : 0);
     }
-    tensor("embed_w", 6144, 0x3000u);   // 0.125 (exact e4m3) -> propagates attr[0..42] including SSS & DM
-    tensor("embed_b", 96, 0x2c00u);
+    tensor("embed_w", 6144, 0x2800u);   // 0.03125 (exact e4m3/fp16) -> non-saturating propagation of SSS & DM
+    tensor("embed_b", 96);
     tensor("lut", 2048, 0x3c00u);
     put(120, uint64_t(raw.size() - header));
     if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, raw.data() + header,
@@ -10865,6 +11049,885 @@ static int test_batch1_perf_audit_fixes() try {
     return 1;
 }
 
+static int test_batch2_perf_audit_fixes() try {
+    if (onr::VkTestAccess::run_batch2_sweep_tests() != 0) return 1;
+
+    struct ScopedBatch2Hooks {
+        std::string prev_small;
+        bool had_small = false;
+        ScopedBatch2Hooks() {
+            if (const char* v = std::getenv("ONR_RR_SMALL_VIEWS")) { had_small = true; prev_small = v; }
+        }
+        ~ScopedBatch2Hooks() {
+            onr_test_set_no_direct_guides(0);
+            onr_test_set_force_pack_out16(0);
+            _putenv_s("ONR_RR_SMALL_VIEWS", had_small ? prev_small.c_str() : "");
+        }
+    } hook_guard;
+
+    std::filesystem::path bdir = "build/asi";
+    wchar_t self_exe[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
+        const auto exe_dir = std::filesystem::path(self_exe).parent_path();
+        if (std::filesystem::exists(exe_dir / "stage" / "OtterRR" / "shaders")) bdir = exe_dir;
+    }
+    const auto data_dir = bdir / "stage" / "OtterRR";
+    const auto w_data = data_dir.wstring();
+    const auto onrw_path = std::filesystem::temp_directory_path() / ("openrr-batch2-onrw-" + std::to_string(GetCurrentProcessId()) + ".onrw");
+    if (!create_synthetic_onrw_file(onrw_path)) {
+        std::fprintf(stderr, "FAIL: could not write synthetic ONRW01 for Batch2 test\n");
+        return 1;
+    }
+    struct RmFile { std::filesystem::path p; ~RmFile() { std::error_code ec; std::filesystem::remove(p, ec); } } rm_onrw{onrw_path};
+    const auto w_onrw = onrw_path.wstring();
+
+    OnrRrApi5 api5{};
+    if (OnrRrGetApi(ONR_RR_ABI_VERSION_5, &api5.v4.v3.v2.v1) != ONR_RR_OK) return 1;
+    OnrRrApi4 api4{};
+    if (OnrRrGetApi(ONR_RR_ABI_VERSION_4, &api4.v3.v2.v1) != ONR_RR_OK) return 1;
+    OnrRrApi& api = api5.v4.v3.v2.v1;
+
+    uint32_t vk_ver = 0;
+    if (vkEnumerateInstanceVersion(&vk_ver) != VK_SUCCESS || vk_ver < VK_API_VERSION_1_3) return 0;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS || !inst) return 1;
+    struct VkFixture {
+        VkInstance inst = VK_NULL_HANDLE;
+        VkPhysicalDevice pd = VK_NULL_HANDLE;
+        VkDevice dev = VK_NULL_HANDLE;
+        uint32_t rf = 0, ri = 0;
+        VkQueue queue = VK_NULL_HANDLE;
+        VkCommandPool cpool = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        ~VkFixture() {
+            if (dev) {
+                vkDeviceWaitIdle(dev);
+                if (fence) vkDestroyFence(dev, fence, nullptr);
+                if (cpool) vkDestroyCommandPool(dev, cpool, nullptr);
+                vkDestroyDevice(dev, nullptr);
+            }
+            if (inst) vkDestroyInstance(inst, nullptr);
+        }
+    } vkfx{inst};
+
+    uint32_t npd = 0;
+    vkEnumeratePhysicalDevices(inst, &npd, nullptr);
+    std::vector<VkPhysicalDevice> pds(npd);
+    vkEnumeratePhysicalDevices(inst, &npd, pds.data());
+    for (auto cand : pds) {
+        VkPhysicalDeviceProperties pp{};
+        vkGetPhysicalDeviceProperties(cand, &pp);
+        if (pp.vendorID == 0x1002 && (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || !vkfx.pd)) vkfx.pd = cand;
+    }
+    if (!vkfx.pd) return 0;
+
+    uint32_t nqf = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(vkfx.pd, &nqf, nullptr);
+    std::vector<VkQueueFamilyProperties> qfs(nqf);
+    vkGetPhysicalDeviceQueueFamilyProperties(vkfx.pd, &nqf, qfs.data());
+    uint32_t gfx = 0;
+    while (gfx < nqf && !(qfs[gfx].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++gfx;
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueFamilyIndex = gfx; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+    VkDeviceCreateInfo patched{};
+    void* setup = nullptr;
+    if (api5.PrepareVkDevice(vkfx.pd, &dci, &patched, &setup) != ONR_RR_OK) return 1;
+    const VkResult vrc = vkCreateDevice(vkfx.pd, &patched, nullptr, &vkfx.dev);
+    api5.FinishVkDevice(setup, vkfx.dev, &vkfx.rf, &vkfx.ri);
+    if (vrc != VK_SUCCESS || !vkfx.dev) return 1;
+    vkGetDeviceQueue(vkfx.dev, vkfx.rf, vkfx.ri, &vkfx.queue);
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = vkfx.rf;
+    if (vkCreateCommandPool(vkfx.dev, &pci, nullptr, &vkfx.cpool) != VK_SUCCESS) return 1;
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkCreateFence(vkfx.dev, &fci, nullptr, &vkfx.fence) != VK_SUCCESS) return 1;
+
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(vkfx.pd, &mp);
+    auto find_mt = [&](uint32_t bits, VkMemoryPropertyFlags want) -> uint32_t {
+        for (uint32_t mt = 0; mt < mp.memoryTypeCount; ++mt)
+            if ((bits & (1u << mt)) && (mp.memoryTypes[mt].propertyFlags & want) == want) return mt;
+        return 0;
+    };
+    struct VkTestImg {
+        VkDevice dev = VK_NULL_HANDLE;
+        VkImage img = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        uint32_t w = 0, h = 0;
+        VkFormat fmt = VK_FORMAT_UNDEFINED;
+        VkImageUsageFlags usage = 0;
+        OnrRrVkImage desc{};
+        ~VkTestImg() {
+            if (view) vkDestroyImageView(dev, view, nullptr);
+            if (img) vkDestroyImage(dev, img, nullptr);
+            if (mem) vkFreeMemory(dev, mem, nullptr);
+        }
+    };
+    auto mk_img = [&](uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, std::unique_ptr<VkTestImg>& out) -> bool {
+        out = std::make_unique<VkTestImg>();
+        out->dev = vkfx.dev; out->w = w; out->h = h; out->fmt = fmt; out->usage = usage;
+        VkImageCreateInfo imci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        imci.imageType = VK_IMAGE_TYPE_2D; imci.format = fmt; imci.extent = {w, h, 1};
+        imci.mipLevels = 1; imci.arrayLayers = 1; imci.samples = VK_SAMPLE_COUNT_1_BIT;
+        imci.tiling = VK_IMAGE_TILING_OPTIMAL; imci.usage = usage;
+        imci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(vkfx.dev, &imci, nullptr, &out->img) != VK_SUCCESS) return false;
+        VkMemoryRequirements mr{};
+        vkGetImageMemoryRequirements(vkfx.dev, out->img, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mt(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (vkAllocateMemory(vkfx.dev, &mai, nullptr, &out->mem) != VK_SUCCESS) return false;
+        if (vkBindImageMemory(vkfx.dev, out->img, out->mem, 0) != VK_SUCCESS) return false;
+        if (usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) {
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vci.image = out->img; vci.viewType = VK_IMAGE_VIEW_TYPE_2D; vci.format = fmt;
+            vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(vkfx.dev, &vci, nullptr, &out->view) != VK_SUCCESS) return false;
+        }
+        out->desc = {uint64_t(out->img), uint64_t(out->view), uint32_t(fmt), w, h, 0, 0, usage};
+        return true;
+    };
+    auto fmt_bpp = [](VkFormat fmt) -> uint32_t {
+        switch (fmt) {
+        case VK_FORMAT_R16G16B16A16_SFLOAT: return 8;
+        case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R8G8B8A8_UNORM: return 4;
+        default: return 8;
+        }
+    };
+    auto upload_img = [&](VkTestImg& dst, const void* bytes, size_t nbytes) -> bool {
+        VkBuffer stg = VK_NULL_HANDLE;
+        VkDeviceMemory smem = VK_NULL_HANDLE;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = nbytes; bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (vkCreateBuffer(vkfx.dev, &bci, nullptr, &stg) != VK_SUCCESS) return false;
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(vkfx.dev, stg, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mt(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vkAllocateMemory(vkfx.dev, &mai, nullptr, &smem) != VK_SUCCESS) { vkDestroyBuffer(vkfx.dev, stg, nullptr); return false; }
+        vkBindBufferMemory(vkfx.dev, stg, smem, 0);
+        void* p = nullptr;
+        vkMapMemory(vkfx.dev, smem, 0, nbytes, 0, &p);
+        std::memcpy(p, bytes, nbytes);
+        vkUnmapMemory(vkfx.dev, smem);
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = vkfx.cpool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+        vkAllocateCommandBuffers(vkfx.dev, &cai, &cb);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        vkBeginCommandBuffer(cb, &bi);
+        VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        ib.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        ib.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = dst.img; ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1; di.pImageMemoryBarriers = &ib;
+        vkCmdPipelineBarrier2(cb, &di);
+        VkBufferImageCopy cp{};
+        cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.imageExtent = {dst.w, dst.h, 1};
+        vkCmdCopyBufferToImage(cb, stg, dst.img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        ib.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL; ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        vkCmdPipelineBarrier2(cb, &di);
+        vkEndCommandBuffer(cb);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+        vkQueueSubmit(vkfx.queue, 1, &si, vkfx.fence);
+        vkWaitForFences(vkfx.dev, 1, &vkfx.fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+        vkResetFences(vkfx.dev, 1, &vkfx.fence);
+        vkFreeCommandBuffers(vkfx.dev, vkfx.cpool, 1, &cb);
+        vkDestroyBuffer(vkfx.dev, stg, nullptr);
+        vkFreeMemory(vkfx.dev, smem, nullptr);
+        return true;
+    };
+    auto readback_img = [&](VkTestImg& src, std::vector<uint8_t>& out_bytes) -> bool {
+        const size_t nbytes = size_t(src.w) * src.h * fmt_bpp(src.fmt);
+        out_bytes.resize(nbytes);
+        VkBuffer stg = VK_NULL_HANDLE;
+        VkDeviceMemory smem = VK_NULL_HANDLE;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = nbytes; bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (vkCreateBuffer(vkfx.dev, &bci, nullptr, &stg) != VK_SUCCESS) return false;
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(vkfx.dev, stg, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mt(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vkAllocateMemory(vkfx.dev, &mai, nullptr, &smem) != VK_SUCCESS) { vkDestroyBuffer(vkfx.dev, stg, nullptr); return false; }
+        vkBindBufferMemory(vkfx.dev, stg, smem, 0);
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = vkfx.cpool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+        vkAllocateCommandBuffers(vkfx.dev, &cai, &cb);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        vkBeginCommandBuffer(cb, &bi);
+        VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        ib.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; ib.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        ib.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; ib.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL; ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = src.img; ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1; di.pImageMemoryBarriers = &ib;
+        vkCmdPipelineBarrier2(cb, &di);
+        VkBufferImageCopy cp{};
+        cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.imageExtent = {src.w, src.h, 1};
+        vkCmdCopyImageToBuffer(cb, src.img, VK_IMAGE_LAYOUT_GENERAL, stg, 1, &cp);
+        VkBufferMemoryBarrier2 bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+        bb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; bb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        bb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT; bb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.buffer = stg; bb.size = nbytes;
+        VkDependencyInfo bdi{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        bdi.bufferMemoryBarrierCount = 1; bdi.pBufferMemoryBarriers = &bb;
+        vkCmdPipelineBarrier2(cb, &bdi);
+        vkEndCommandBuffer(cb);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+        vkQueueSubmit(vkfx.queue, 1, &si, vkfx.fence);
+        vkWaitForFences(vkfx.dev, 1, &vkfx.fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+        vkResetFences(vkfx.dev, 1, &vkfx.fence);
+        void* p = nullptr;
+        vkMapMemory(vkfx.dev, smem, 0, nbytes, 0, &p);
+        std::memcpy(out_bytes.data(), p, nbytes);
+        vkUnmapMemory(vkfx.dev, smem);
+        vkFreeCommandBuffers(vkfx.dev, vkfx.cpool, 1, &cb);
+        vkDestroyBuffer(vkfx.dev, stg, nullptr);
+        vkFreeMemory(vkfx.dev, smem, nullptr);
+        return true;
+    };
+
+    auto make_rgba16f_pattern = [](uint32_t w, uint32_t h, int salt) {
+        std::vector<uint16_t> px(size_t(w) * h * 4);
+        const uint16_t vals[4] = {0x3400u, 0x3800u, 0x3a00u, 0x3c00u};
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t i = (size_t(y) * w + x) * 4;
+                px[i + 0] = vals[(x + y + salt) & 3u];
+                px[i + 1] = vals[(x * 2 + y + salt + 1) & 3u];
+                px[i + 2] = vals[(x + y * 3 + salt + 2) & 3u];
+                px[i + 3] = 0x3800u;
+            }
+        }
+        return px;
+    };
+    auto make_rg16f_mv = [](uint32_t w, uint32_t h) {
+        std::vector<uint16_t> px(size_t(w) * h * 2);
+        for (size_t i = 0; i < size_t(w) * h; ++i) {
+            px[i * 2 + 0] = 0x3800u;
+            px[i * 2 + 1] = 0xb000u;
+        }
+        return px;
+    };
+
+    // 1. Live RecordVk Audit #8: consolidated 1-sweep steady state, discard without submit, and 64-slot full BUSY + recovery
+    {
+        _putenv_s("ONR_RR_SMALL_VIEWS", "1");
+        const auto log_vk8 = (bdir / "audit-batch2-vk8.log").wstring();
+        OnrRrVkDevice vkd{sizeof vkd, VK_API_VERSION_1_3, vkfx.inst, vkfx.pd, vkfx.dev, vkfx.rf, vkfx.ri};
+        OnrRrCreateInfo ci{sizeof ci};
+        ci.max_render_width = 64; ci.max_render_height = 64;
+        ci.output_width = 64; ci.output_height = 64;
+        ci.dlssd_path = w_onrw.c_str();
+        ci.data_dir = w_data.c_str();
+        ci.log_path = log_vk8.c_str();
+        ci.backend = ONR_RR_BACKEND_CHOICE_AUTO;
+        ci.vk_device = &vkd;
+        void* ctx = nullptr;
+        if (api.Create(&ci, &ctx) != ONR_RR_OK || !ctx) {
+            std::fprintf(stderr, "FAIL: Audit #8 live Create failed\n");
+            return 1;
+        }
+        struct CtxGuard { OnrRrApi& a; void* c; std::wstring l; ~CtxGuard() { a.Destroy(c); std::error_code ec; std::filesystem::remove(l, ec); } } cg{api, ctx, log_vk8};
+
+        std::unique_ptr<VkTestImg> im_col, im_mv, im_out;
+        if (!mk_img(64, 64, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, im_col) ||
+            !mk_img(64, 64, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, im_mv) ||
+            !mk_img(64, 64, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, im_out))
+            return 1;
+        const auto pat_c = make_rgba16f_pattern(64, 64, 0);
+        const auto pat_m = make_rg16f_mv(64, 64);
+        const std::vector<uint16_t> pat_z(size_t(64) * 64 * 4, 0);
+        if (!upload_img(*im_col, pat_c.data(), pat_c.size() * 2) ||
+            !upload_img(*im_mv, pat_m.data(), pat_m.size() * 2) ||
+            !upload_img(*im_out, pat_z.data(), pat_z.size() * 2))
+            return 1;
+
+        std::vector<VkCommandBuffer> cbs(65, VK_NULL_HANDLE);
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = vkfx.cpool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = uint32_t(cbs.size());
+        if (vkAllocateCommandBuffers(vkfx.dev, &cai, cbs.data()) != VK_SUCCESS) return 1;
+        OnrRrNotifyVkCommandBuffersAllocated(vkfx.dev, vkfx.cpool, uint32_t(cbs.size()), reinterpret_cast<void* const*>(cbs.data()));
+
+        OnrRrFrame fr{};
+        fr.size = sizeof fr; fr.render_width = 64; fr.render_height = 64;
+        fr.mv_scale_x = 64.0f; fr.mv_scale_y = 64.0f;
+        for (int k = 0; k < 16; ++k) fr.world_to_view[k] = fr.view_to_clip[k] = (k % 5 == 0) ? 1.0f : 0.0f;
+        fr.color = {&im_col->desc, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+        fr.diffuse_albedo = fr.specular_albedo = fr.normals = fr.roughness = fr.depth = fr.color;
+        fr.motion = {&im_mv->desc, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+        fr.output = {&im_out->desc, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+
+        auto rec_one = [&](VkCommandBuffer cb, bool submit, bool reset) -> int32_t {
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(cb, &bi);
+            const int32_t rc = api5.RecordVk(ctx, &fr, cb);
+            vkEndCommandBuffer(cb);
+            if (rc == ONR_RR_OK && submit) {
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+                vkQueueSubmit(vkfx.queue, 1, &si, vkfx.fence);
+                vkWaitForFences(vkfx.dev, 1, &vkfx.fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+                vkResetFences(vkfx.dev, 1, &vkfx.fence);
+            }
+            if (reset) {
+                vkResetCommandBuffer(cb, 0);
+                OnrRrNotifyVkCommandBufferReset(cb);
+            }
+            return rc;
+        };
+        OnrRrInfo inf{sizeof inf};
+        for (int k = 0; k < 1500; ++k) {
+            if (rec_one(cbs[0], true, true) != ONR_RR_OK) return 1;
+            api.GetInfo(ctx, &inf);
+            if (inf.state == ONR_RR_STATE_READY || inf.state == ONR_RR_STATE_FAILED) break;
+            Sleep(10);
+        }
+        if (inf.state != ONR_RR_STATE_READY) {
+            std::fprintf(stderr, "FAIL: Audit #8 live context did not reach READY (state=%u)\n", inf.state);
+            return 1;
+        }
+        // Populate view sets and run 8 steady-state frames: must do 1 sweep per RecordVk frame.
+        uint64_t prev_sw = onr_test_vk_sweep_count(ctx);
+        for (int f = 0; f < 8; ++f) {
+            if (rec_one(cbs[f % 4], true, true) != ONR_RR_OK) return 1;
+            const uint64_t cur_sw = onr_test_vk_sweep_count(ctx);
+            if (f >= 2 && cur_sw - prev_sw != 1) {
+                std::fprintf(stderr, "FAIL: Audit #8 steady-state RecordVk performed %llu sweeps (expected 1)\n",
+                             static_cast<unsigned long long>(cur_sw - prev_sw));
+                return 1;
+            }
+            prev_sw = cur_sw;
+        }
+        // Discard & re-record without submit: must emit 0 samples while executed frames emit 1 sample.
+        if (rec_one(cbs[4], /*submit=*/false, /*reset=*/false) != ONR_RR_OK) return 1;
+        const size_t s_base = onr_test_gpu_sample_count(ctx);
+        vkResetCommandBuffer(cbs[4], 0);
+        OnrRrNotifyVkCommandBufferReset(cbs[4]);
+        if (rec_one(cbs[5], true, true) != ONR_RR_OK) return 1;
+        const size_t s_after_discard = onr_test_gpu_sample_count(ctx);
+        if (rec_one(cbs[6], true, true) != ONR_RR_OK) return 1;
+        const size_t s_after_exec = onr_test_gpu_sample_count(ctx);
+        if (s_after_discard != s_base || s_after_exec != s_base + 1) {
+            std::fprintf(stderr, "FAIL: Audit #8 discard/execute timing sample mismatch (base=%zu after_discard=%zu after_exec=%zu)\n",
+                         s_base, s_after_discard, s_after_exec);
+            return 1;
+        }
+        // Fill all 64 host slots with un-reset submitted CBs, verify 65th returns ONR_RR_BUSY, then reset cbs[0] and recover.
+        for (int i = 0; i < 64; ++i) {
+            if (rec_one(cbs[i], true, false) != ONR_RR_OK) {
+                std::fprintf(stderr, "FAIL: Audit #8 slot fill stopped early at i=%d\n", i);
+                return 1;
+            }
+        }
+        const int32_t busy_rc = rec_one(cbs[64], false, true);
+        if (busy_rc != ONR_RR_BUSY) {
+            std::fprintf(stderr, "FAIL: Audit #8 65th RecordVk with 64 active CBs returned %d (expected ONR_RR_BUSY)\n", busy_rc);
+            return 1;
+        }
+        vkResetCommandBuffer(cbs[0], 0);
+        OnrRrNotifyVkCommandBufferReset(cbs[0]);
+        if (rec_one(cbs[64], true, true) != ONR_RR_OK) {
+            std::fprintf(stderr, "FAIL: Audit #8 RecordVk did not recover after resetting 1 slot\n");
+            return 1;
+        }
+        for (int i = 1; i < 64; ++i) {
+            vkResetCommandBuffer(cbs[i], 0);
+            OnrRrNotifyVkCommandBufferReset(cbs[i]);
+        }
+        vkFreeCommandBuffers(vkfx.dev, vkfx.cpool, uint32_t(cbs.size()), cbs.data());
+        std::printf("[PASS] Audit #8: consolidated 1-sweep/frame, alloc_vset fast pop/on-demand, delayed/discard, 64-slot BUSY+recovery\n");
+    }
+
+    // Helper running a full isolated Vulkan RecordVk scenario (fresh context) and reading output pixels back.
+    struct VkFrameCase {
+        uint32_t rw = 64, rh = 64;
+        uint32_t out_w = 64, out_h = 64, out_x = 0, out_y = 0;
+        VkFormat out_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+        VkImageUsageFlags out_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        bool small_views = true;
+        bool direct_guides_enabled = true;
+        bool force_pack = false;
+        bool with_tl = false;
+        uint32_t tl_x = 0, tl_y = 0, tl_w = 64, tl_h = 64;
+        bool tl_has_nan = false;
+        bool with_sss = false;
+        bool with_dm = false;
+        uint32_t extra_flags = 0;
+        float dm_scale = 0.0f;
+        bool with_dof = false;
+        bool with_resp = false;
+        uint16_t out_sentinel_h = 0;
+        OnrTestFrameDiag diag{};
+        std::vector<uint8_t> pixels;
+    };
+    auto run_vk_case = [&](VkFrameCase& tc) -> bool {
+        _putenv_s("ONR_RR_SMALL_VIEWS", tc.small_views ? "1" : "");
+        onr_test_set_no_direct_guides(tc.direct_guides_enabled ? 0 : 1);
+        onr_test_set_force_pack_out16(tc.force_pack ? 1 : 0);
+        const auto log_p = (bdir / "audit-batch2-vkcase.log").wstring();
+        OnrRrVkDevice vkd{sizeof vkd, VK_API_VERSION_1_3, vkfx.inst, vkfx.pd, vkfx.dev, vkfx.rf, vkfx.ri};
+        OnrRrCreateInfo ci{sizeof ci};
+        ci.max_render_width = tc.rw; ci.max_render_height = tc.rh;
+        ci.output_width = tc.rw; ci.output_height = tc.rh;
+        ci.dlssd_path = w_onrw.c_str();
+        ci.data_dir = w_data.c_str();
+        ci.log_path = log_p.c_str();
+        ci.backend = ONR_RR_BACKEND_CHOICE_AUTO;
+        ci.vk_device = &vkd;
+        void* ctx = nullptr;
+        if (api.Create(&ci, &ctx) != ONR_RR_OK || !ctx) return false;
+        struct Guard {
+            OnrRrApi& a; void* c; std::wstring l;
+            ~Guard() { a.Destroy(c); onr_test_set_no_direct_guides(0); onr_test_set_force_pack_out16(0); std::error_code ec; std::filesystem::remove(l, ec); }
+        } gd{api, ctx, log_p};
+
+        std::unique_ptr<VkTestImg> im_col, im_mv, im_out, im_tl, im_sss, im_dm, im_dof, im_resp;
+        const VkImageUsageFlags in_u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (!mk_img(tc.rw, tc.rh, VK_FORMAT_R16G16B16A16_SFLOAT, in_u, im_col) ||
+            !mk_img(tc.rw, tc.rh, VK_FORMAT_R16G16_SFLOAT, in_u, im_mv) ||
+            !mk_img(tc.out_w, tc.out_h, tc.out_fmt, tc.out_usage, im_out))
+            return false;
+        const auto pat_c = make_rgba16f_pattern(tc.rw, tc.rh, 1);
+        const auto pat_m = make_rg16f_mv(tc.rw, tc.rh);
+        if (!upload_img(*im_col, pat_c.data(), pat_c.size() * 2) ||
+            !upload_img(*im_mv, pat_m.data(), pat_m.size() * 2))
+            return false;
+        if (tc.out_fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
+            std::vector<uint16_t> out_init(size_t(tc.out_w) * tc.out_h * 4, tc.out_sentinel_h);
+            if (!upload_img(*im_out, out_init.data(), out_init.size() * 2)) return false;
+        } else {
+            std::vector<uint8_t> out_init(size_t(tc.out_w) * tc.out_h * fmt_bpp(tc.out_fmt), 0);
+            if (!upload_img(*im_out, out_init.data(), out_init.size())) return false;
+        }
+        if (tc.with_tl) {
+            if (!mk_img(tc.tl_w, tc.tl_h, VK_FORMAT_R16G16B16A16_SFLOAT, in_u, im_tl)) return false;
+            auto tl_px = make_rgba16f_pattern(tc.tl_w, tc.tl_h, 2);
+            if (tc.tl_has_nan) {
+                tl_px[(size_t(tc.tl_y + 3) * tc.tl_w + tc.tl_x + 5) * 4 + 0] = 0x7e00u;
+                tl_px[(size_t(tc.tl_y + 3) * tc.tl_w + tc.tl_x + 5) * 4 + 3] = 0x3800u;
+            }
+            if (!upload_img(*im_tl, tl_px.data(), tl_px.size() * 2)) return false;
+        }
+        if (tc.with_sss) {
+            if (!mk_img(tc.rw, tc.rh, VK_FORMAT_R32_SFLOAT, in_u, im_sss)) return false;
+            std::vector<uint32_t> fpx(size_t(tc.rw) * tc.rh);
+            const float vals[4] = {0.25f, 1.5f, 0.75f, 0.0f};
+            for (size_t i = 0; i < fpx.size(); ++i) {
+                if (i == 19) fpx[i] = 0x7fc00000u;  // NaN
+                else std::memcpy(&fpx[i], &vals[i & 3u], 4);
+            }
+            if (!upload_img(*im_sss, fpx.data(), fpx.size() * 4)) return false;
+        }
+        if (tc.with_dm) {
+            if (!mk_img(tc.rw, tc.rh, VK_FORMAT_R32_SFLOAT, in_u, im_dm)) return false;
+            std::vector<uint32_t> fpx(size_t(tc.rw) * tc.rh);
+            const float vals[4] = {-0.5f, 0.25f, 2.5f, 0.9f};
+            for (size_t i = 0; i < fpx.size(); ++i) {
+                if (i == 23) fpx[i] = 0x7fc00000u;  // NaN
+                else std::memcpy(&fpx[i], &vals[i & 3u], 4);
+            }
+            if (!upload_img(*im_dm, fpx.data(), fpx.size() * 4)) return false;
+        }
+        if (tc.with_dof) {
+            if (!mk_img(tc.rw, tc.rh, VK_FORMAT_R32_SFLOAT, in_u, im_dof)) return false;
+            std::vector<uint32_t> fpx(size_t(tc.rw) * tc.rh, 0x3f000000u);
+            if (!upload_img(*im_dof, fpx.data(), fpx.size() * 4)) return false;
+        }
+        if (tc.with_resp) {
+            if (!mk_img(tc.rw, tc.rh, VK_FORMAT_R32_SFLOAT, in_u, im_resp)) return false;
+            std::vector<uint32_t> fpx(size_t(tc.rw) * tc.rh, 0x3e800000u);
+            if (!upload_img(*im_resp, fpx.data(), fpx.size() * 4)) return false;
+        }
+
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = vkfx.cpool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(vkfx.dev, &cai, &cb) != VK_SUCCESS) return false;
+        OnrRrNotifyVkCommandBuffersAllocated(vkfx.dev, vkfx.cpool, 1, reinterpret_cast<void* const*>(&cb));
+
+        auto build_frame = [&](uint32_t flags_in) {
+            OnrRrFrame fr{};
+            fr.size = sizeof fr; fr.render_width = tc.rw; fr.render_height = tc.rh;
+            fr.mv_scale_x = float(tc.rw); fr.mv_scale_y = float(tc.rh);
+            fr.disocclusion_mask_scale = tc.dm_scale;
+            fr.flags = flags_in | tc.extra_flags;
+            for (int k = 0; k < 16; ++k) fr.world_to_view[k] = fr.view_to_clip[k] = (k % 5 == 0) ? 1.0f : 0.0f;
+            fr.color = {&im_col->desc, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+            fr.diffuse_albedo = fr.specular_albedo = fr.normals = fr.roughness = fr.depth = fr.color;
+            fr.motion = {&im_mv->desc, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+            fr.output = {&im_out->desc, VK_IMAGE_LAYOUT_GENERAL, tc.out_x, tc.out_y};
+            if (im_tl) fr.transparency_layer = {&im_tl->desc, VK_IMAGE_LAYOUT_GENERAL, tc.tl_x, tc.tl_y};
+            if (im_sss) fr.sss_guide = {&im_sss->desc, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+            if (im_dm) fr.disocclusion_mask = {&im_dm->desc, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+            if (im_dof) fr.depth_of_field_guide = {&im_dof->desc, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+            if (im_resp) fr.responsivity_mask = {&im_resp->desc, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+            return fr;
+        };
+        auto submit_fr = [&](const OnrRrFrame& fr) -> bool {
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(cb, &bi);
+            const int32_t rc = api5.RecordVk(ctx, &fr, cb);
+            vkEndCommandBuffer(cb);
+            if (rc != ONR_RR_OK) return false;
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+            vkQueueSubmit(vkfx.queue, 1, &si, vkfx.fence);
+            vkWaitForFences(vkfx.dev, 1, &vkfx.fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+            vkResetFences(vkfx.dev, 1, &vkfx.fence);
+            vkResetCommandBuffer(cb, 0);
+            OnrRrNotifyVkCommandBufferReset(cb);
+            return true;
+        };
+        OnrRrInfo inf{sizeof inf};
+        for (int k = 0; k < 1500; ++k) {
+            if (!submit_fr(build_frame(ONR_RR_FRAME_RESET))) { vkFreeCommandBuffers(vkfx.dev, vkfx.cpool, 1, &cb); return false; }
+            api.GetInfo(ctx, &inf);
+            if (!tc.small_views || inf.state == ONR_RR_STATE_READY || inf.state == ONR_RR_STATE_FAILED) break;
+            Sleep(10);
+        }
+        if (tc.small_views && inf.state != ONR_RR_STATE_READY) {
+            vkFreeCommandBuffers(vkfx.dev, vkfx.cpool, 1, &cb);
+            return false;
+        }
+        if (!submit_fr(build_frame(0)) || !submit_fr(build_frame(0))) {
+            vkFreeCommandBuffers(vkfx.dev, vkfx.cpool, 1, &cb);
+            return false;
+        }
+        onr_test_get_last_frame_diag(ctx, &tc.diag);
+        vkFreeCommandBuffers(vkfx.dev, vkfx.cpool, 1, &cb);
+        return readback_img(*im_out, tc.pixels);
+    };
+
+    // 2. Audit #1: tight RGBA16F output bypass (Vulkan RecordVk fallback + TL + non-zero origin + non-tight/fmt/!network fallbacks + D3D12 RecordPost)
+    {
+        auto nonzero_half_bytes = [](const std::vector<uint8_t>& b) {
+            for (size_t i = 0; i + 1 < b.size(); i += 2) {
+                uint16_t v = 0; std::memcpy(&v, b.data() + i, 2);
+                if (v != 0) return true;
+            }
+            return false;
+        };
+
+        // 2a: tight 64x64 RGBA16F
+        VkFrameCase a_dir{}, a_pck{};
+        a_dir.force_pack = false; a_pck.force_pack = true;
+        if (!run_vk_case(a_dir) || !run_vk_case(a_pck)) {
+            std::fprintf(stderr, "FAIL: Audit #1 64x64 tight case execution failed\n"); return 1;
+        }
+        if (!a_dir.diag.network || a_dir.diag.direct_out || !a_dir.diag.direct_buf_out || a_dir.diag.out16_bytes != 0 ||
+            !a_pck.diag.network || a_pck.diag.direct_buf_out || a_pck.diag.out16_bytes == 0 ||
+            !nonzero_half_bytes(a_dir.pixels) || a_dir.pixels != a_pck.pixels) {
+            std::fprintf(stderr, "FAIL: Audit #1 tight 64x64 RGBA16F mismatch (dir_buf=%d/%d out16=%llu/%llu px_eq=%d)\n",
+                         a_dir.diag.direct_buf_out, a_pck.diag.direct_buf_out,
+                         static_cast<unsigned long long>(a_dir.diag.out16_bytes),
+                         static_cast<unsigned long long>(a_pck.diag.out16_bytes), int(a_dir.pixels == a_pck.pixels));
+            return 1;
+        }
+
+        // 2b: downsample_tl direct buffer output
+        VkFrameCase tl_dir{}, tl_pck{};
+        tl_dir.with_tl = true; tl_dir.force_pack = false;
+        tl_pck.with_tl = true; tl_pck.force_pack = true;
+        if (!run_vk_case(tl_dir) || !run_vk_case(tl_pck)) {
+            std::fprintf(stderr, "FAIL: Audit #1 downsample_tl case execution failed\n"); return 1;
+        }
+        if (!tl_dir.diag.direct_buf_out || tl_dir.diag.out16_bytes != 0 ||
+            tl_pck.diag.direct_buf_out || tl_pck.diag.out16_bytes == 0 ||
+            tl_dir.pixels != tl_pck.pixels || tl_dir.pixels == a_dir.pixels) {
+            std::fprintf(stderr, "FAIL: Audit #1 downsample_tl mismatch (dir_buf=%d/%d out16=%llu eq=%d diff_base=%d)\n",
+                         tl_dir.diag.direct_buf_out, tl_pck.diag.direct_buf_out,
+                         static_cast<unsigned long long>(tl_dir.diag.out16_bytes),
+                         int(tl_dir.pixels == tl_pck.pixels), int(tl_dir.pixels != a_dir.pixels));
+            return 1;
+        }
+
+        // 2c: non-zero output origin (16, 8) in 96x80 RGBA16F with sentinel border 0x3e00
+        VkFrameCase off_dir{}, off_pck{};
+        off_dir.out_w = 96; off_dir.out_h = 80; off_dir.out_x = 16; off_dir.out_y = 8; off_dir.out_sentinel_h = 0x3e00u; off_dir.force_pack = false;
+        off_pck.out_w = 96; off_pck.out_h = 80; off_pck.out_x = 16; off_pck.out_y = 8; off_pck.out_sentinel_h = 0x3e00u; off_pck.force_pack = true;
+        if (!run_vk_case(off_dir) || !run_vk_case(off_pck)) {
+            std::fprintf(stderr, "FAIL: Audit #1 non-zero origin execution failed\n"); return 1;
+        }
+        bool border_ok = true;
+        for (uint32_t y = 0; y < 80 && border_ok; ++y) {
+            for (uint32_t x = 0; x < 96 && border_ok; ++x) {
+                if (x >= 16 && x < 80 && y >= 8 && y < 72) continue;
+                for (int c = 0; c < 4; ++c) {
+                    uint16_t h = 0;
+                    std::memcpy(&h, off_dir.pixels.data() + ((size_t(y) * 96 + x) * 4 + c) * 2, 2);
+                    if (h != 0x3e00u) border_ok = false;
+                }
+            }
+        }
+        if (!off_dir.diag.direct_buf_out || off_dir.diag.out16_bytes != 0 ||
+            !border_ok || off_dir.pixels != off_pck.pixels) {
+            std::fprintf(stderr, "FAIL: Audit #1 non-zero origin mismatch (dir_buf=%d out16=%llu border=%d eq=%d)\n",
+                         off_dir.diag.direct_buf_out, static_cast<unsigned long long>(off_dir.diag.out16_bytes),
+                         int(border_ok), int(off_dir.pixels == off_pck.pixels));
+            return 1;
+        }
+
+        // 2d: fallbacks (non-tight pitch 48x64, non-RGBA16F R8G8B8A8_UNORM, !network small_view)
+        VkFrameCase fb_pitch{}; fb_pitch.rw = fb_pitch.out_w = 48; fb_pitch.rh = fb_pitch.out_h = 64;
+        VkFrameCase fb_fmt{}; fb_fmt.out_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        VkFrameCase fb_nonet{}; fb_nonet.small_views = false;
+        if (!run_vk_case(fb_pitch) || !run_vk_case(fb_fmt) || !run_vk_case(fb_nonet)) {
+            std::fprintf(stderr, "FAIL: Audit #1 fallback execution failed\n"); return 1;
+        }
+        if (!fb_pitch.diag.network || fb_pitch.diag.direct_buf_out || fb_pitch.diag.out16_bytes == 0 ||
+            !fb_fmt.diag.network || fb_fmt.diag.direct_buf_out || fb_fmt.diag.out16_bytes == 0 ||
+            fb_nonet.diag.network || fb_nonet.diag.direct_buf_out) {
+            std::fprintf(stderr, "FAIL: Audit #1 fallback guard violated (pitch=%d/%llu fmt=%d/%llu nonet=%d/%d)\n",
+                         fb_pitch.diag.direct_buf_out, static_cast<unsigned long long>(fb_pitch.diag.out16_bytes),
+                         fb_fmt.diag.direct_buf_out, static_cast<unsigned long long>(fb_fmt.diag.out16_bytes),
+                         fb_nonet.diag.network, fb_nonet.diag.direct_buf_out);
+            return 1;
+        }
+
+        // 2e: D3D12 split Record + RecordPost (ONR_RR_EDIT_LOOP) without UAV output
+        ID3D12Device* d3d = nullptr;
+        D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d3d));
+        if (d3d) {
+            struct D3dRel { ID3D12Device* p; ~D3dRel() { if (p) p->Release(); } } rel_d3d{d3d};
+            D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+            ID3D12CommandQueue* cq = nullptr;
+            ID3D12CommandAllocator* ca = nullptr;
+            ID3D12GraphicsCommandList* cl = nullptr;
+            ID3D12Fence* df = nullptr;
+            d3d->CreateCommandQueue(&qd, IID_PPV_ARGS(&cq));
+            d3d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca));
+            d3d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, nullptr, IID_PPV_ARGS(&cl));
+            cl->Close();
+            d3d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&df));
+            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            uint64_t fv = 0;
+            auto wait_d3d = [&]() {
+                const uint64_t v = ++fv;
+                cq->Signal(df, v);
+                if (df->GetCompletedValue() < v) { df->SetEventOnCompletion(v, ev); WaitForSingleObject(ev, 5000); }
+            };
+            auto mk_tex = [&](DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st) -> ID3D12Resource* {
+                D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+                D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, fmt, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, fl};
+                ID3D12Resource* r = nullptr;
+                d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r));
+                return r;
+            };
+            auto up_d3d = [&](ID3D12Resource* dst, D3D12_RESOURCE_STATES st, const void* src, uint32_t row_bytes) {
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT64 tot = 0;
+                D3D12_RESOURCE_DESC rd = dst->GetDesc();
+                d3d->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &tot);
+                D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
+                D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, tot, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+                ID3D12Resource* u = nullptr;
+                d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&u));
+                uint8_t* ptr = nullptr; u->Map(0, nullptr, reinterpret_cast<void**>(&ptr));
+                for (UINT y = 0; y < 64; ++y) std::memcpy(ptr + y * fp.Footprint.RowPitch, static_cast<const uint8_t*>(src) + y * row_bytes, row_bytes);
+                u->Unmap(0, nullptr);
+                ca->Reset(); cl->Reset(ca, nullptr);
+                D3D12_RESOURCE_BARRIER b{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+                b.Transition = {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, st, D3D12_RESOURCE_STATE_COPY_DEST};
+                if (st != D3D12_RESOURCE_STATE_COPY_DEST) cl->ResourceBarrier(1, &b);
+                D3D12_TEXTURE_COPY_LOCATION dloc{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, sloc{u, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                sloc.PlacedFootprint = fp;
+                cl->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
+                if (st != D3D12_RESOURCE_STATE_COPY_DEST) { std::swap(b.Transition.StateBefore, b.Transition.StateAfter); cl->ResourceBarrier(1, &b); }
+                cl->Close(); ID3D12CommandList* l[] = {cl}; cq->ExecuteCommandLists(1, l); wait_d3d(); u->Release();
+            };
+            auto rb_d3d = [&](ID3D12Resource* src, D3D12_RESOURCE_STATES st, std::vector<uint8_t>& out) {
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT64 tot = 0;
+                D3D12_RESOURCE_DESC rd = src->GetDesc();
+                d3d->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &tot);
+                D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+                D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, tot, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+                ID3D12Resource* rb = nullptr;
+                d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb));
+                ca->Reset(); cl->Reset(ca, nullptr);
+                D3D12_RESOURCE_BARRIER b{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+                b.Transition = {src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                if (st != D3D12_RESOURCE_STATE_COPY_SOURCE) cl->ResourceBarrier(1, &b);
+                D3D12_TEXTURE_COPY_LOCATION dloc{rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}}, sloc{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                dloc.PlacedFootprint = fp;
+                cl->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
+                if (st != D3D12_RESOURCE_STATE_COPY_SOURCE) { std::swap(b.Transition.StateBefore, b.Transition.StateAfter); cl->ResourceBarrier(1, &b); }
+                cl->Close(); ID3D12CommandList* l[] = {cl}; cq->ExecuteCommandLists(1, l); wait_d3d();
+                uint8_t* ptr = nullptr; rb->Map(0, nullptr, reinterpret_cast<void**>(&ptr));
+                out.resize(64 * 64 * 8);
+                for (UINT y = 0; y < 64; ++y) std::memcpy(out.data() + y * 512, ptr + y * fp.Footprint.RowPitch, 512);
+                rb->Unmap(0, nullptr); rb->Release();
+            };
+
+            ID3D12Resource* t_col = mk_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ID3D12Resource* t_mv = mk_tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ID3D12Resource* t_out = mk_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+            const auto pat_c = make_rgba16f_pattern(64, 64, 1);
+            const auto pat_m = make_rg16f_mv(64, 64);
+            up_d3d(t_col, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, pat_c.data(), 64 * 8);
+            up_d3d(t_mv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, pat_m.data(), 64 * 4);
+
+            auto run_d3d_split = [&](bool force_pack, OnrTestFrameDiag& diag_out, std::vector<uint8_t>& px_out) -> bool {
+                _putenv_s("ONR_RR_SMALL_VIEWS", "1");
+                onr_test_set_force_pack_out16(force_pack ? 1 : 0);
+                const auto log_d = (bdir / "audit-batch2-d3dpost.log").wstring();
+                OnrRrCreateInfo cid{sizeof cid};
+                cid.d3d12_device = d3d; cid.max_render_width = 64; cid.max_render_height = 64;
+                cid.output_width = 64; cid.output_height = 64;
+                cid.dlssd_path = w_onrw.c_str(); cid.data_dir = w_data.c_str(); cid.log_path = log_d.c_str();
+                cid.backend = ONR_RR_BACKEND_CHOICE_D3D12;
+                void* ctx = nullptr;
+                if (api.Create(&cid, &ctx) != ONR_RR_OK || !ctx) return false;
+                struct Gd { OnrRrApi& a; void* c; std::wstring l; ~Gd() { a.Destroy(c); onr_test_set_force_pack_out16(0); std::error_code ec; std::filesystem::remove(l, ec); } } gd{api, ctx, log_d};
+                OnrRrFrame fr{};
+                fr.size = sizeof fr; fr.render_width = 64; fr.render_height = 64;
+                fr.mv_scale_x = 64.0f; fr.mv_scale_y = 64.0f;
+                for (int k = 0; k < 16; ++k) fr.world_to_view[k] = fr.view_to_clip[k] = (k % 5 == 0) ? 1.0f : 0.0f;
+                fr.color = {t_col, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0};
+                fr.diffuse_albedo = fr.specular_albedo = fr.normals = fr.roughness = fr.depth = fr.color;
+                fr.motion = {t_mv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0};
+                fr.output = {t_out, D3D12_RESOURCE_STATE_COMMON, 0, 0};
+                OnrRrInfo inf{sizeof inf};
+                for (int k = 0; k < 1500; ++k) {
+                    fr.flags = ONR_RR_FRAME_RESET;
+                    ca->Reset(); cl->Reset(ca, nullptr);
+                    void* job = nullptr;
+                    const int32_t rrc = api4.Record(ctx, &fr, cl, ONR_RR_EDIT_OFF, nullptr, &job);
+                    cl->Close(); ID3D12CommandList* l[] = {cl}; cq->ExecuteCommandLists(1, l); wait_d3d();
+                    if (rrc != ONR_RR_OK) return false;
+                    api.GetInfo(ctx, &inf);
+                    if (inf.state == ONR_RR_STATE_READY || inf.state == ONR_RR_STATE_FAILED) break;
+                    Sleep(10);
+                }
+                if (inf.state != ONR_RR_STATE_READY) return false;
+                fr.flags = 0;
+                OnrRrDenoisedImage img{}; img.size = sizeof img;
+                void* job = nullptr;
+                ca->Reset(); cl->Reset(ca, nullptr);
+                if (api4.Record(ctx, &fr, cl, ONR_RR_EDIT_LOOP, &img, &job) != ONR_RR_OK || !img.buffer || !job) return false;
+                cl->Close(); ID3D12CommandList* l1[] = {cl}; cq->ExecuteCommandLists(1, l1); wait_d3d();
+                ca->Reset(); cl->Reset(ca, nullptr);
+                if (api4.RecordPost(ctx, job, cl, 0) != ONR_RR_OK) return false;
+                cl->Close(); ID3D12CommandList* l2[] = {cl}; cq->ExecuteCommandLists(1, l2); wait_d3d();
+                onr_test_get_last_frame_diag(ctx, &diag_out);
+                rb_d3d(t_out, D3D12_RESOURCE_STATE_COMMON, px_out);
+                return true;
+            };
+            OnrTestFrameDiag post_dir{}, post_pck{};
+            std::vector<uint8_t> post_px_dir, post_px_pck;
+            const bool post_ok = run_d3d_split(false, post_dir, post_px_dir) && run_d3d_split(true, post_pck, post_px_pck);
+            t_col->Release(); t_mv->Release(); t_out->Release();
+            CloseHandle(ev); df->Release(); cl->Release(); ca->Release(); cq->Release();
+            if (!post_ok || !post_dir.direct_buf_out || post_dir.out16_bytes != 0 ||
+                post_pck.direct_buf_out || post_pck.out16_bytes == 0 ||
+                !nonzero_half_bytes(post_px_dir) || post_px_dir != post_px_pck) {
+                std::fprintf(stderr, "FAIL: Audit #1 D3D12 RecordPost mismatch (ok=%d dir=%d/%llu pck=%d/%llu eq=%d)\n",
+                             int(post_ok), post_dir.direct_buf_out, static_cast<unsigned long long>(post_dir.out16_bytes),
+                             post_pck.direct_buf_out, static_cast<unsigned long long>(post_pck.out16_bytes),
+                             int(post_px_dir == post_px_pck));
+                return 1;
+            }
+        }
+        std::printf("[PASS] Audit #1: tight RGBA16F output (normal, TL, offset, D3D12 RecordPost) matches pack bit-for-bit & fallbacks hold\n");
+    }
+
+    // 3. Audit #4: native Vulkan narrow-path sss_view / dm_view / tl_view pixel equivalence & DOF/RESP wide gate preserved
+    {
+        const VkImageUsageFlags dir_out_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VkFrameCase base_vk{}; base_vk.out_usage = dir_out_usage;
+        VkFrameCase sss_dir{}; sss_dir.out_usage = dir_out_usage; sss_dir.with_sss = true; sss_dir.direct_guides_enabled = true;
+        VkFrameCase sss_cpy{}; sss_cpy.out_usage = dir_out_usage; sss_cpy.with_sss = true; sss_cpy.direct_guides_enabled = false;
+        VkFrameCase dm_uncl_dir{}; dm_uncl_dir.out_usage = dir_out_usage; dm_uncl_dir.with_dm = true; dm_uncl_dir.direct_guides_enabled = true;
+        VkFrameCase dm_uncl_cpy{}; dm_uncl_cpy.out_usage = dir_out_usage; dm_uncl_cpy.with_dm = true; dm_uncl_cpy.direct_guides_enabled = false;
+        VkFrameCase dm_cl_dir{}; dm_cl_dir.out_usage = dir_out_usage; dm_cl_dir.with_dm = true; dm_cl_dir.extra_flags = ONR_RR_FRAME_DM_CLAMP; dm_cl_dir.direct_guides_enabled = true;
+        VkFrameCase dm_cl_cpy{}; dm_cl_cpy.out_usage = dir_out_usage; dm_cl_cpy.with_dm = true; dm_cl_cpy.extra_flags = ONR_RR_FRAME_DM_CLAMP; dm_cl_cpy.direct_guides_enabled = false;
+        VkFrameCase dm_inv{}; dm_inv.out_usage = dir_out_usage; dm_inv.with_dm = true; dm_inv.extra_flags = ONR_RR_FRAME_DM_INVERT;
+        VkFrameCase dm_scl{}; dm_scl.out_usage = dir_out_usage; dm_scl.with_dm = true; dm_scl.dm_scale = 2.0f;
+        VkFrameCase tl_dir{}; tl_dir.out_usage = dir_out_usage; tl_dir.with_tl = true; tl_dir.tl_w = 80; tl_dir.tl_h = 80; tl_dir.tl_x = 8; tl_dir.tl_y = 4; tl_dir.tl_has_nan = true; tl_dir.direct_guides_enabled = true;
+        VkFrameCase tl_cpy{}; tl_cpy.out_usage = dir_out_usage; tl_cpy.with_tl = true; tl_cpy.tl_w = 80; tl_cpy.tl_h = 80; tl_cpy.tl_x = 8; tl_cpy.tl_y = 4; tl_cpy.tl_has_nan = true; tl_cpy.direct_guides_enabled = false;
+        VkFrameCase w_dof{}; w_dof.out_usage = dir_out_usage; w_dof.with_dof = true;
+        VkFrameCase w_resp{}; w_resp.out_usage = dir_out_usage; w_resp.with_resp = true;
+
+        if (!run_vk_case(base_vk) || !run_vk_case(sss_dir) || !run_vk_case(sss_cpy) ||
+            !run_vk_case(dm_uncl_dir) || !run_vk_case(dm_uncl_cpy) ||
+            !run_vk_case(dm_cl_dir) || !run_vk_case(dm_cl_cpy) ||
+            !run_vk_case(dm_inv) || !run_vk_case(dm_scl) ||
+            !run_vk_case(tl_dir) || !run_vk_case(tl_cpy) ||
+            !run_vk_case(w_dof) || !run_vk_case(w_resp)) {
+            std::fprintf(stderr, "FAIL: Audit #4 RecordVk execution failed\n"); return 1;
+        }
+        if (!sss_dir.diag.direct_in || !sss_dir.diag.direct_out || !sss_dir.diag.sss_view || sss_dir.diag.ran_ingest ||
+            sss_cpy.diag.sss_view || !sss_cpy.diag.ran_ingest || sss_dir.pixels != sss_cpy.pixels ||
+            sss_dir.pixels == base_vk.pixels) {
+            std::fprintf(stderr, "FAIL: Audit #4 SSS direct vs copy mismatch (dir=%d sss_v=%d ing=%d cpy_ing=%d eq=%d diff_base=%d)\n",
+                         sss_dir.diag.direct_in, sss_dir.diag.sss_view, sss_dir.diag.ran_ingest,
+                         sss_cpy.diag.ran_ingest, int(sss_dir.pixels == sss_cpy.pixels),
+                         int(sss_dir.pixels != base_vk.pixels));
+            return 1;
+        }
+        if (!dm_uncl_dir.diag.dm_view || dm_uncl_dir.diag.ran_ingest || !dm_uncl_cpy.diag.ran_ingest ||
+            dm_uncl_dir.pixels != dm_uncl_cpy.pixels || dm_uncl_dir.pixels == base_vk.pixels ||
+            !dm_cl_dir.diag.dm_view || dm_cl_dir.diag.ran_ingest || !dm_cl_cpy.diag.ran_ingest ||
+            dm_cl_dir.pixels != dm_cl_cpy.pixels || dm_cl_dir.pixels == dm_uncl_dir.pixels) {
+            std::fprintf(stderr, "FAIL: Audit #4 DM direct vs copy mismatch (uncl=%d/%d/%d/%d clamp=%d/%d/%d/%d)\n",
+                         dm_uncl_dir.diag.dm_view, dm_uncl_dir.diag.ran_ingest,
+                         int(dm_uncl_dir.pixels == dm_uncl_cpy.pixels), int(dm_uncl_dir.pixels != base_vk.pixels),
+                         dm_cl_dir.diag.dm_view, dm_cl_dir.diag.ran_ingest,
+                         int(dm_cl_dir.pixels == dm_cl_cpy.pixels), int(dm_cl_dir.pixels != dm_uncl_dir.pixels));
+            return 1;
+        }
+        if (!dm_inv.diag.direct_in || dm_inv.diag.dm_view || !dm_inv.diag.ran_ingest ||
+            !dm_scl.diag.direct_in || dm_scl.diag.dm_view || !dm_scl.diag.ran_ingest) {
+            std::fprintf(stderr, "FAIL: Audit #4 DM invert/scale failed to fall back to ingest\n");
+            return 1;
+        }
+        if (!tl_dir.diag.tl_view || tl_dir.diag.ran_ingest || !tl_cpy.diag.ran_ingest ||
+            tl_dir.pixels != tl_cpy.pixels || tl_dir.pixels == base_vk.pixels) {
+            std::fprintf(stderr, "FAIL: Audit #4 TL direct vs copy mismatch (tl_v=%d ing=%d eq=%d diff_base=%d)\n",
+                         tl_dir.diag.tl_view, tl_dir.diag.ran_ingest, int(tl_dir.pixels == tl_cpy.pixels),
+                         int(tl_dir.pixels != base_vk.pixels));
+            return 1;
+        }
+        if (w_dof.diag.direct_in || w_dof.diag.direct_out || !w_dof.diag.ran_ingest ||
+            w_resp.diag.direct_in || w_resp.diag.direct_out || !w_resp.diag.ran_ingest) {
+            std::fprintf(stderr, "FAIL: Audit #4 DOF/RESP wide gate unexpectedly opened (dof=%d/%d/%d resp=%d/%d/%d)\n",
+                         w_dof.diag.direct_in, w_dof.diag.direct_out, w_dof.diag.ran_ingest,
+                         w_resp.diag.direct_in, w_resp.diag.direct_out, w_resp.diag.ran_ingest);
+            return 1;
+        }
+        std::printf("[PASS] Audit #4: Vulkan narrow SSS/DM/TL direct views match copy bit-for-bit; DM invert/scale & DOF/RESP gated\n");
+    }
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: test_batch2_perf_audit_fixes exception: %s\n", e.what());
+    return 1;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -11059,6 +12122,7 @@ int main() {
         std::printf("[PASS] D3D12 zeroed-buffer make/resize skips fill/batch and mid-frame K32(32B)->48B SSS OFF->ON->OFF->ON relayouts in-place (0 allocs)\n");
     }
     if (test_batch1_perf_audit_fixes() != 0) return 1;
+    if (test_batch2_perf_audit_fixes() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;
 }
