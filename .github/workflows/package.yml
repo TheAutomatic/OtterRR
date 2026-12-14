@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       package_name:
-        description: 'Optional custom zip stem (leave empty for OtterRR-v<version>-OptiScaler)'
+        description: 'Optional custom zip stem (leave empty for OtterRR-v<version>)'
         required: false
         default: ''
         type: string
@@ -123,7 +123,7 @@ jobs:
       - name: Upload release package artifact
         uses: actions/upload-artifact@v7
         with:
-          name: OtterRR-OptiScaler-Package
+          name: OtterRR-Package
           path: dist/*
           if-no-files-found: error
           retention-days: 30
@@ -140,7 +140,7 @@ jobs:
       - name: Download packaged release artifacts
         uses: actions/download-artifact@v8
         with:
-          name: OtterRR-OptiScaler-Package
+          name: OtterRR-Package
           path: dist
 
       - name: Publish GitHub Release

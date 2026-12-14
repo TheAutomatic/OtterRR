@@ -594,7 +594,7 @@ def main() -> int:
         ap.error("--jobs must be >= 1")
 
     version = ns.version or _read_version_header(repo_root)
-    name = ns.name if ns.name is not None else f"OtterRR-v{version}-OptiScaler"
+    name = ns.name if ns.name is not None else f"OtterRR-v{version}"
     try:
         zip_path, sha_path, zip_sha, count, raw_bytes = package_release(ns.stage, ns.out_dir, name, jobs=ns.jobs)
     except Exception as exc:
