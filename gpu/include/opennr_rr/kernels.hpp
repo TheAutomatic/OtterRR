@@ -195,15 +195,19 @@ public:
     void enc_block(Gpu& d, const EncBlockPC& p, uint32_t windows, int C, int X, bool k8 = false) const;
     void enc_qv_fp8(Gpu& d, const EncQvFp8PC& p, uint32_t windows) const;
     void enc_stage(Gpu& d, const EncStagePC& p, uint32_t windows, int C, int X, int Co) const;
+    bool empty() const { return k_.empty(); }
+    size_t size() const { return k_.size(); }
+    uint64_t generation() const { return gen_; }
     bool has(const std::string& n) const { return k_.count(n) != 0; }
     void run(Gpu& d, const std::string& n, const void* pc, uint32_t size, uint32_t groups) const;
 #ifdef OPENRR_TEST_HOOKS
-    void insert_for_test(const std::string& n) { k_[n] = Kernel{}; }
+    void insert_for_test(const std::string& n) { k_[n] = Kernel{}; ++gen_; }
 #endif
 
 private:
     friend struct EngineTestAccess;
     std::map<std::string, Kernel> k_;
+    uint64_t gen_ = 0;
 };
 
 }  // namespace onr

@@ -567,6 +567,9 @@ struct Ctx {
     VkImageLayout logged_layout[G_COUNT + 1] = {};
     int logged_flow = -1;
     int logged_paths = -1;
+#ifdef OPENRR_TEST_HOOKS
+    bool last_ran_ingest = false;
+#endif
 
     void set_message(const std::string& s) {
         message = s;
@@ -1623,6 +1626,7 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
             gt.buf[G_COLOR] = 0;
         }
     }
+    bool ran_ingest = false;
     if (ingest) {
         rr_marker(r.diagnostic_list, L"OpenRR: ingest inputs");
         const size_t bpp8[8] = {8, 4, 4, 8, 2, 4, 4, 2};
@@ -1631,6 +1635,7 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
                 c->guides[s] = d.create(size_t(c->guide_size.x) * c->guide_size.y * bpp8[s] + 64), ip.dst[s] = c->guides[s].addr;
         }
         d.dispatch(r.k[r.ingest], &ip, sizeof ip, div_up(render.x, 16), div_up(render.y, 16));
+        ran_ingest = true;
     }
     // the layer read by d3d_downsample_tl from the game's texture (the output written in place, no hop): not ingested
     const bool tl_view = network && !split && direct && !c->vk_host && j.in[G_TL].present && j.in[G_TL].direct && r.out_fmt && c->engine.output_image_ok();
@@ -1665,11 +1670,15 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
             tp.g[k][3] = cp.x | cp.y << 16;
             if (++k == 8) {
                 d.dispatch(r.k[r.ingest], &tp, sizeof tp, div_up(render.x, 16), div_up(render.y, 16));
+                ran_ingest = true;
                 k = 0;
                 memset(tp.dst, 0, sizeof tp.dst);
             }
         }
-        if (k) d.dispatch(r.k[r.ingest], &tp, sizeof tp, div_up(render.x, 16), div_up(render.y, 16));
+        if (k) {
+            d.dispatch(r.k[r.ingest], &tp, sizeof tp, div_up(render.x, 16), div_up(render.y, 16));
+            ran_ingest = true;
+        }
         // the layer's motion vectors: NGX reads them at the output pixel, so they come in up to the output size
         if (const Copy& cp = j.in[G_TLMV]; cp.present && j.in[G_TL].present) {
             const I2 ext = tlmv_extent(c, j);
@@ -1681,10 +1690,14 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
             mp.g[0][2] = uint32_t(cp.tf) | 5u << 8;
             mp.g[0][3] = cp.x | cp.y << 16;
             d.dispatch(r.k[r.ingest], &mp, sizeof mp, div_up(ext.x, 16), div_up(ext.y, 16));
+            ran_ingest = true;
         }
     }
     if (network) {
-        d.barrier();
+#ifdef OPENRR_TEST_HOOKS
+        c->last_ran_ingest = ran_ingest;
+#endif
+        if (ran_ingest) d.barrier();
         const bool flow = flow_env_enabled();
         c->engine.set_flow(flow);
         if (int(flow) != c->logged_flow) {
@@ -1986,7 +1999,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
         }
     }
     if (network && c->lite_built) {
-        const bool lx = c->lx_want && c->lx_built && !c->net_lx.names().empty();
+        const bool lx = c->lx_want && c->lx_built && !c->net_lx.empty();
         const bool use_lite = c->lite_want && (!c->lx_want || lx);
         const bool use_hfa4 = use_lite && !lx && c->headfa_want && c->hfa4_ok;
         c->engine.set_lite(lx ? &c->net_lx : (use_lite ? &c->net_lite : nullptr));
@@ -3892,12 +3905,8 @@ void d3d_plan_direct(Ctx* c, Job& j, std::vector<D3D12_RESOURCE_BARRIER>& back) 
         if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.SampleDesc.Count == 1 &&
             !(rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
             const DXGI_FORMAT vf = direct_view(rd.Format);
-            if (vf != DXGI_FORMAT_UNKNOWN) {
-                D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{vf};
-                if (SUCCEEDED(c->d3d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) &&
-                    (fs.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD))
-                    view[i] = vf;
-            }
+            if (vf != DXGI_FORMAT_UNKNOWN && c->dx->format_supports_shader_load(uint32_t(vf)))
+                view[i] = vf;
         }
     }
     for (int i = 0; i < G_COUNT; ++i)
@@ -3974,10 +3983,7 @@ bool d3d_direct_output(Ctx* c, const Job& j, Rec& r, std::vector<D3D12_RESOURCE_
         for (int i = 0; i < G_COUNT; ++i)
             if (j.in[i].present && j.in[i].direct && tex[i]->resource == out) return false;
     }
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{uav_fmt};
-    if (FAILED(c->d3d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) ||
-        !(fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) ||
-        !(fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
+    if (!c->dx->format_supports_typed_uav_store(uint32_t(uav_fmt)))
         return false;
     c->dx->uav(out, 16, uav_fmt);
     r.out_fmt = uint32_t(j.out_tf) | 256u, r.out_pitch = j.f.output.x | j.f.output.y << 16;
@@ -4529,9 +4535,7 @@ uint32_t vk_plan_direct(Ctx* c, Job& j, bool allow_direct_in, std::string& fallb
         const bool lay_ok = vk_sampled_layout(lay, fmt);
         bool fmt_ok = vk_direct_format(fmt);
         if (fmt_ok && c->dev.physical()) {
-            VkFormatProperties fp{};
-            vkGetPhysicalDeviceFormatProperties(c->dev.physical(), fmt, &fp);
-            fmt_ok = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+            fmt_ok = c->dev.format_supports_sampled_optimal(fmt);
         }
         const bool rect_ok = tex[i]->x <= 65535 && tex[i]->y <= 65535 &&
                              uint64_t(tex[i]->x) + j.f.render_width <= im.width &&
@@ -4584,7 +4588,7 @@ bool vk_direct_output(Ctx* c, const Job& j, Rec& r, bool allow_direct_out, std::
     auto& im = *static_cast<const OnrRrVkImage*>(j.f.output.resource);
     const VkImageLayout lay = vk_layout(c, G_COUNT, j.f.output.state);
     if (!vk_direct_output_tf(j.out_tf)) { fallback_reason = "output format needs software pack (" + std::to_string(im.format) + ")"; return false; }
-    if (!vk_format_can_write_without_format(c->dev.physical(), VkFormat(im.format))) {
+    if (!c->dev.format_supports_storage_write_without_format(VkFormat(im.format))) {
         fallback_reason = "output format lacks formatless storage write (" + std::to_string(im.format) + ")";
         return false;
     }
@@ -5161,6 +5165,13 @@ extern "C" size_t onr_test_gpu_sample_count(void* context) {
     auto* c = static_cast<Ctx*>(context);
     std::lock_guard l(c->m);
     return c->gpu_raw_hist.size();
+}
+
+extern "C" int onr_test_last_ran_ingest(void* context) {
+    if (!context) return -1;
+    auto* c = static_cast<Ctx*>(context);
+    std::lock_guard l(c->m);
+    return c->last_ran_ingest ? 1 : 0;
 }
 #endif
 

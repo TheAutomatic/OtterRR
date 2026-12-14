@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 struct ID3D12Device;
 struct ID3D12CommandQueue;
@@ -161,6 +162,11 @@ public:
     void sampler_off() { srd_ok_ = false; for (auto& b : tex_smp_) b = 0; srd_.reset(); }
     Image alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat fmt, uint32_t bpp) override;
     bool supports_rw_image(VkFormat fmt) const override;
+    bool format_supports_shader_load(uint32_t dxgi_fmt) const;
+    bool format_supports_typed_uav_store(uint32_t dxgi_fmt) const;
+#ifdef OPENRR_TEST_HOOKS
+    uint64_t format_query_count_for_test() const;
+#endif
     Image create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) override;
     void destroy(Image& i) override;
     VkSampler sampler(bool linear, bool unnormalized) override;
@@ -270,6 +276,19 @@ private:
     bool serial_retired(uint64_t serial);
     void reap(bool all = false);
     void bury(IUnknown* u);
+
+    struct CachedD3dFmt {
+        bool ok = false;
+        uint32_t s1 = 0;
+        uint32_t s2 = 0;
+    };
+    mutable std::mutex fmt_cache_m_;
+    mutable ID3D12Device* fmt_cache_dev_ = nullptr;
+    mutable std::unordered_map<uint32_t, CachedD3dFmt> fmt_cache_;
+#ifdef OPENRR_TEST_HOOKS
+    mutable uint64_t fmt_query_count_ = 0;
+#endif
+    bool query_format_support(uint32_t dxgi_fmt, uint32_t& s1, uint32_t& s2) const;
 };
 
 }  // namespace onr

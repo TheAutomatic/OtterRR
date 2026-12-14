@@ -192,7 +192,12 @@ public:
     void destroy();
     bool cap_busy() const;
     void set_fast(bool fast) { fast_ = fast; }
-    void set_kernels(const Kernels* k, bool fast) { k_ = k, fast_ = fast; }
+    void set_kernels(const Kernels* k, bool fast) {
+        k_ = k, fast_ = fast;
+        flow_k_cached_ = nullptr;
+        flow_k_cached_gen_ = 0;
+        flow_k_cached_ok_ = false;
+    }
     const Kernels* kernels() const { return k_; }
     bool fast() const { return fast_; }
     // resize() sizes some buffers for the mode (the fast record, the faithful post's fixup list)
@@ -303,6 +308,7 @@ public:
     static std::vector<std::string> kernel_names(const Weights& w, bool fast);
     // the small levels without barriers between them (optional: without them every level keeps its barrier)
     static std::vector<std::string> flow_kernel_names();
+    bool has_flow_kernels() const;
     // off: the small levels keep their barriers even with the flow kernels loaded (their row flags spin-wait)
     void set_flow(bool on) { flow_on_ = on; }
     uint64_t frames() const { return frame_; }
@@ -383,6 +389,9 @@ private:
     Gpu* dev_ = nullptr;
     const Kernels* k_ = nullptr;
     const Kernels* lk_ = nullptr;
+    mutable const Kernels* flow_k_cached_ = nullptr;
+    mutable uint64_t flow_k_cached_gen_ = 0;
+    mutable bool flow_k_cached_ok_ = false;
     bool lite_on_ = false, frame_lite_ = false;   // frame_lite_: this frame's, taken in record_net
     const Weights* w_ = nullptr;
     bool fast_ = true, sized_fast_ = true, flow_on_ = true, fp8_ok_ = false;

@@ -17,9 +17,8 @@ struct EngineRuntimeTraceAccess {
     static bool fresh(const Engine& e) { return e.fresh_net_ || e.fresh_post_; }
     static bool sampled(const Engine& e) {return e.fast_ && e.sampler_ && e.hist_img_[0].img && e.hist_img_[1].img;}
     static bool flow(const Engine& e) {
-        bool on=e.flow_on_ && e.fast_ && (e.pad_.y>>2)/8+1<=240;
-        for(const auto& n:Engine::flow_kernel_names())on=on && e.k_->has(n);
-        return on;
+        const bool on = e.flow_on_ && e.fast_ && (e.pad_.y >> 2) / 8 + 1 <= 240;
+        return on && e.has_flow_kernels();
     }
     static void align_phase(Engine& e) {e.frame_=0;e.fresh_net_=e.fresh_post_=true;}
     static std::vector<Buffer> roots(const Engine& e) {

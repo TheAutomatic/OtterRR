@@ -193,6 +193,11 @@ public:
     // otherwise. destroy() leaves the buffer's memory alone (mem stays null).
     Image alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat fmt, uint32_t bpp) override;
     bool supports_rw_image(VkFormat fmt) const override;
+    bool format_supports_sampled_optimal(VkFormat fmt) const;
+    bool format_supports_storage_write_without_format(VkFormat fmt) const;
+#ifdef OPENRR_TEST_HOOKS
+    uint64_t format_query_count_for_test() const;
+#endif
     Image create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) override;
     void destroy(Image& i) override;
     VkSampler sampler(bool linear, bool unnormalized) override;
@@ -379,6 +384,21 @@ private:
     bool batch_dirty_ = false;
     std::function<void()> host_queue_lock_;
     std::function<void()> host_queue_unlock_;
+
+    struct CachedVkFmt {
+        VkFormatFeatureFlags optimal_v1 = 0;
+        VkFormatFeatureFlags2 optimal_v3 = 0;
+        bool has_v1 = false;
+        bool has_v3 = false;
+    };
+    mutable std::mutex fmt_cache_m_;
+    mutable VkPhysicalDevice fmt_cache_phys_ = VK_NULL_HANDLE;
+    mutable std::unordered_map<int32_t, CachedVkFmt> fmt_cache_;
+#ifdef OPENRR_TEST_HOOKS
+    mutable uint64_t fmt_query_count_ = 0;
+#endif
+    VkFormatFeatureFlags query_optimal_features_v1(VkFormat fmt) const;
+    VkFormatFeatureFlags2 query_optimal_features_v3(VkFormat fmt) const;
 };
 
 // Game-side Vulkan command buffer / pool reset retirement tracking (Item #3)

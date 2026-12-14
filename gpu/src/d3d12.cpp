@@ -443,6 +443,11 @@ void d3d12_test_set_host_tracked(bool tracked) {
 D3dDevice::~D3dDevice() {
     if (q_ && fence_) wait_own();
     reap(true);
+    {
+        std::lock_guard<std::mutex> lock(fmt_cache_m_);
+        fmt_cache_.clear();
+        fmt_cache_dev_ = nullptr;
+    }
     if (clear_range_.pso) static_cast<ID3D12PipelineState*>(clear_range_.pso)->Release();
     if (qrb_ && done_map_) qrb_->Unmap(0, nullptr);
     if (ring_ && ring_map_) ring_->Unmap(0, nullptr);
@@ -460,6 +465,11 @@ D3dDevice::~D3dDevice() {
 
 bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& cache_dir, std::string& err) {
     try {
+        {
+            std::lock_guard<std::mutex> lock(fmt_cache_m_);
+            fmt_cache_.clear();
+            fmt_cache_dev_ = nullptr;
+        }
         aco_enabled_ = true;
         aco_strict_ = true;
         dev_ = unwrap_d3d12_device(dev, /*allow_heap_fallback=*/true);
@@ -1476,15 +1486,64 @@ static DXGI_FORMAT rw_dxgi_format(VkFormat fmt) {
     }
 }
 
+bool D3dDevice::query_format_support(uint32_t dxgi_fmt, uint32_t& s1, uint32_t& s2) const {
+    if (!dev_) return false;
+    std::lock_guard<std::mutex> lock(fmt_cache_m_);
+    if (fmt_cache_dev_ != dev_) {
+        fmt_cache_.clear();
+        fmt_cache_dev_ = dev_;
+    }
+    if (const auto it = fmt_cache_.find(dxgi_fmt); it != fmt_cache_.end()) {
+        s1 = it->second.s1;
+        s2 = it->second.s2;
+        return it->second.ok;
+    }
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{DXGI_FORMAT(dxgi_fmt)};
+    const bool ok = SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs));
+#ifdef OPENRR_TEST_HOOKS
+    ++fmt_query_count_;
+#endif
+    CachedD3dFmt entry{};
+    entry.ok = ok;
+    if (ok) {
+        entry.s1 = uint32_t(fs.Support1);
+        entry.s2 = uint32_t(fs.Support2);
+    }
+    fmt_cache_.emplace(dxgi_fmt, entry);
+    s1 = entry.s1;
+    s2 = entry.s2;
+    return entry.ok;
+}
+
+bool D3dDevice::format_supports_shader_load(uint32_t dxgi_fmt) const {
+    uint32_t s1 = 0, s2 = 0;
+    if (!query_format_support(dxgi_fmt, s1, s2)) return false;
+    return (s1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0;
+}
+
+bool D3dDevice::format_supports_typed_uav_store(uint32_t dxgi_fmt) const {
+    uint32_t s1 = 0, s2 = 0;
+    if (!query_format_support(dxgi_fmt, s1, s2)) return false;
+    return (s1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0 &&
+           (s2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+}
+
+#ifdef OPENRR_TEST_HOOKS
+uint64_t D3dDevice::format_query_count_for_test() const {
+    std::lock_guard<std::mutex> lock(fmt_cache_m_);
+    return fmt_query_count_;
+}
+#endif
+
 bool D3dDevice::supports_rw_image(VkFormat fmt) const {
     if (!dev_ || !heap_ || !srd_ok_) return false;
     const DXGI_FORMAT dfmt = rw_dxgi_format(fmt);
     if (dfmt == DXGI_FORMAT_UNKNOWN) return false;
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{dfmt};
-    if (FAILED(dev_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs))) return false;
+    uint32_t s1 = 0, s2 = 0;
+    if (!query_format_support(uint32_t(dfmt), s1, s2)) return false;
     const UINT need1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
                        D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
-    return (fs.Support1 & need1) == need1 && (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+    return (s1 & need1) == need1 && (s2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
 }
 
 Image D3dDevice::create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) {

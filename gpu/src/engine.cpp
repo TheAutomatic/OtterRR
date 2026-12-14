@@ -636,12 +636,33 @@ void Engine::destroy() {
     sized_wide_attr_ = false;
     planned_edit_ = DfnEdit::none;
     alloc_render_ = alloc_output_ = {};
+    flow_k_cached_ = nullptr;
+    flow_k_cached_gen_ = 0;
+    flow_k_cached_ok_ = false;
     dev_ = nullptr;
 }
 
 std::vector<std::string> Engine::flow_kernel_names() {
     return {"enc_stage_96_128_128_fl", "enc_stage_128_128_160_fl", "enc_stage_160_256_160_fl", "enc_stage_160_256_0_fl", "dec_up_160_256_160_fl",
             "dec_dfn_160_256_fl", "dec_up_128_128_160_fl", "dec_dfn_128_128_fl", "dec_up_96_128_128_fl", "dec_dfn_96_128_fl"};
+}
+
+bool Engine::has_flow_kernels() const {
+    if (!k_) return false;
+    const uint64_t gen = k_->generation();
+    if (flow_k_cached_ == k_ && flow_k_cached_gen_ == gen) return flow_k_cached_ok_;
+    static const std::vector<std::string> kFlow = flow_kernel_names();
+    bool ok = true;
+    for (const auto& n : kFlow) {
+        if (!k_->has(n)) {
+            ok = false;
+            break;
+        }
+    }
+    flow_k_cached_ = k_;
+    flow_k_cached_gen_ = gen;
+    flow_k_cached_ok_ = ok;
+    return ok;
 }
 
 std::vector<std::string> Engine::kernel_names(const Weights& w, bool fast) {
@@ -1163,17 +1184,31 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     Enc0BlockInput bi{f.render, internal_, ds_, {f.jitter[0], f.jitter[1]}, {pj[0], pj[1]},
                       {f.mv_scale[0], f.mv_scale[1]}, {mvo[0], mvo[1]}, w2v, v2c, pw2v, pv2c, W.enc0_scalars, f.depth_sign};
     auto blk = enc0_block(bi);
+    // Construct optional guide table (OPT_*, 64 bytes right after the 1088-byte block) ahead of AE so non-empty
+    // tables merge into a single prm_ upload, eliminating the mid-frame transfer + wide barrier pair.
+    const uint64_t opt_keep = (!fast_ || wide) ? 1ull : 0ull;
+    const uint64_t opt_tab[8] = {f.responsivity * opt_keep, f.color_before_transparency, f.depth_of_field * opt_keep,
+                                 f.specular_motion, f.no_hit ? 1ull : 0ull};
+    const bool has_opt_tab = (opt_tab[0] | opt_tab[1] | opt_tab[2] | opt_tab[3] | opt_tab[4]) != 0;
     if (clear_post_state) {
         // AE clears its own sum and counter only when the last workgroup sees the expected count.
         d.fill(acc_, 0, 16, 0);
         d.fill(expo_[old], 0, 4, 0);
     }
-    d.update(prm_, 0, kBlockBytes, blk.data());
+    static_assert(sizeof(blk) == kBlockBytes);
+    if (has_opt_tab) {
+        alignas(8) uint8_t prm_data[kBlockBytes + sizeof opt_tab];
+        memcpy(prm_data, blk.data(), kBlockBytes);
+        memcpy(prm_data + kBlockBytes, opt_tab, sizeof opt_tab);
+        d.update(prm_, 0, sizeof prm_data, prm_data);
+    } else {
+        d.update(prm_, 0, kBlockBytes, blk.data());
+    }
     if (dg) d.update(gtab_, 0, sizeof(GuideTable), g.direct);
     // the small levels (enc2 .. dec2_1) on row flags instead of barriers (the _fl kernels), while level 2 has at most
     // 240 window rows (onr_flow.glsl FLOW_ROWS; the shifts add at most one)
     bool flow = flow_on_ && fast_ && !use_v2_l2 && !use_v2_l3 && (pad_.y >> 2) / 8 + 1 <= 240;
-    for (const auto& n : flow_kernel_names()) flow = flow && K.has(n);
+    if (flow) flow = has_flow_kernels();
     // the deep levels from an earlier frame (set_deep): reuse skips them this frame, late reads the previous frame's
     const int DL = deep_level_;
     bool reuse = false, late = false, half_active = false;
@@ -1272,15 +1307,10 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         a.color = a.albedo = a.normals = a.rough = a.depth = a.mv = a.hit = 0;
         a.spec = gtab_.addr;
     }
-    // the optional guide table after the block (enc0_attr.comp, OPT_*), only when something is in it; attributes 32 / 33
-    // need the 64-byte record in the fast mode, without its kernels those two guides are left out
+    // the optional guide table after the block (enc0_attr.comp, OPT_*), uploaded together with blk above when
+    // non-empty; attributes 32 / 33 need the 64-byte record in the fast mode, without its kernels those two guides are left out
     {
-        const uint64_t keep = !fast_ || wide;
-        uint64_t t[8] = {f.responsivity * keep, f.color_before_transparency, f.depth_of_field * keep, f.specular_motion, f.no_hit ? 1u : 0u};
-        if (t[0] || t[1] || t[2] || t[3] || t[4]) {
-            d.update(prm_, kBlockBytes, sizeof t, t);
-            a.hist_off |= 2u;
-        }
+        if (has_opt_tab) a.hist_off |= 2u;
         if (wide && !pair_e8) {
             const I2 apad = {(alloc_render_.x + 31) & ~31, (alloc_render_.y + 31) & ~31};
             // Wide attributes must not relocate views inside the lifetime arena.

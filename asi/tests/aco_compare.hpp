@@ -46,6 +46,14 @@ struct EngineTestAccess {
     static bool to_last(const Engine& e) { return e.to_last_; }
     static const Buffer& exposure_block(const Engine& e) { return e.blk_; }
     static const Buffer& exposure_accumulator(const Engine& e) { return e.acc_; }
+    static const Buffer& prm_buffer(const Engine& e) { return e.prm_; }
+    static const Buffer& expo_buffer(const Engine& e, int i) { return e.expo_[i]; }
+    static void insert_named(Kernels& k, const std::string& n) {
+        Kernel kk{};
+        kk.name = n;
+        k.k_[n] = kk;
+        ++k.gen_;
+    }
     static void set_no_ds2(Kernels& k, const std::string& name, bool v) { k.k_.at(name).no_ds2 = v; }
     static bool cap_has_io(const Engine& e) { return e.cap_.io != nullptr; }
     static bool cap_has_writer_thread(const Engine& e) { return e.cap_has_writer_thread(); }

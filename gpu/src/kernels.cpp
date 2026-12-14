@@ -18,6 +18,7 @@ void Kernels::load(Gpu& dev, const std::string& dir) {
         if (e.path().extension() != ".spv") continue;
         std::string n = path_to_u8(e.path().stem());
         k_[n] = dev.load(path_to_u8(e.path()), subgroup_of(n));
+        ++gen_;
     }
 }
 
@@ -30,6 +31,7 @@ void Kernels::load(Gpu& dev, const std::string& dir, const std::vector<std::stri
         if (!std::filesystem::exists(p))
             throw std::runtime_error("missing required SPIR-V: " + fname + " (expected at " + path_to_u8(p) + ")");
         k_[n] = dev.load(path_to_u8(p), subgroup_of(n));
+        ++gen_;
     }
 }
 
@@ -37,7 +39,10 @@ void Kernels::load_lite(Gpu& dev, const std::string& dir, const std::vector<std:
     const auto base = u8_to_path(dir);
     for (auto& n : names) {
         auto p = base / u8_to_path(n + suffix + ".spv");
-        if (!k_.count(n) && std::filesystem::exists(p)) k_[n] = dev.load(path_to_u8(p), subgroup_of(n));
+        if (!k_.count(n) && std::filesystem::exists(p)) {
+            k_[n] = dev.load(path_to_u8(p), subgroup_of(n));
+            ++gen_;
+        }
     }
 }
 
@@ -50,6 +55,7 @@ void Kernels::load_required_variants(Gpu& dev, const std::string& dir, const std
         if (!std::filesystem::exists(p))
             throw std::runtime_error("missing required SPIR-V: " + fname + " (expected at " + path_to_u8(p) + ")");
         k_[n] = dev.load(path_to_u8(p), subgroup_of(n));
+        ++gen_;
     }
 }
 
@@ -66,6 +72,7 @@ void Kernels::run(Gpu& d, const std::string& n, const void* pc, uint32_t size, u
 void Kernels::unload(Gpu& dev) {
     for (auto& [n, k] : k_) dev.destroy(k);
     k_.clear();
+    ++gen_;
 }
 
 void Kernels::clear_range(Gpu& d, const ClearRangePC& p) const {

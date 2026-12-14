@@ -1063,6 +1063,11 @@ void Device::submit_own() {
 Device::Device() = default;
 
 Device::~Device() {
+    {
+        std::lock_guard<std::mutex> lock(fmt_cache_m_);
+        fmt_cache_.clear();
+        fmt_cache_phys_ = VK_NULL_HANDLE;
+    }
     if (!dev_) return;
     InternalVkScope vk_scope;
     aco_state_.reset();
@@ -1104,6 +1109,11 @@ Device::~Device() {
 
 bool Device::init(std::string& err, const DeviceOptions& opt) {
     try {
+        {
+            std::lock_guard<std::mutex> lock(fmt_cache_m_);
+            fmt_cache_.clear();
+            fmt_cache_phys_ = VK_NULL_HANDLE;
+        }
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "openrr";
         app.apiVersion = VK_API_VERSION_1_3;
@@ -1319,6 +1329,11 @@ void Device::setup_common() {
 
 bool Device::adopt(const HostDevice& h, std::string& err) {
     try {
+        {
+            std::lock_guard<std::mutex> lock(fmt_cache_m_);
+            fmt_cache_.clear();
+            fmt_cache_phys_ = VK_NULL_HANDLE;
+        }
         hosted_ = true;
         phys_ = h.physical;
         dev_ = h.device;
@@ -2066,16 +2081,70 @@ Image Device::alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat fmt,
     return im;
 }
 
+VkFormatFeatureFlags Device::query_optimal_features_v1(VkFormat fmt) const {
+    if (!phys_) return 0;
+    std::lock_guard<std::mutex> lock(fmt_cache_m_);
+    if (fmt_cache_phys_ != phys_) {
+        fmt_cache_.clear();
+        fmt_cache_phys_ = phys_;
+    }
+    auto& entry = fmt_cache_[int32_t(fmt)];
+    if (!entry.has_v1) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(phys_, fmt, &fp);
+        entry.optimal_v1 = fp.optimalTilingFeatures;
+        entry.has_v1 = true;
+#ifdef OPENRR_TEST_HOOKS
+        ++fmt_query_count_;
+#endif
+    }
+    return entry.optimal_v1;
+}
+
+VkFormatFeatureFlags2 Device::query_optimal_features_v3(VkFormat fmt) const {
+    if (!phys_) return 0;
+    std::lock_guard<std::mutex> lock(fmt_cache_m_);
+    if (fmt_cache_phys_ != phys_) {
+        fmt_cache_.clear();
+        fmt_cache_phys_ = phys_;
+    }
+    auto& entry = fmt_cache_[int32_t(fmt)];
+    if (!entry.has_v3) {
+        VkFormatProperties3 fp3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 fp2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &fp3};
+        vkGetPhysicalDeviceFormatProperties2(phys_, fmt, &fp2);
+        entry.optimal_v3 = fp3.optimalTilingFeatures;
+        entry.has_v3 = true;
+#ifdef OPENRR_TEST_HOOKS
+        ++fmt_query_count_;
+#endif
+    }
+    return entry.optimal_v3;
+}
+
+bool Device::format_supports_sampled_optimal(VkFormat fmt) const {
+    return (query_optimal_features_v1(fmt) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+}
+
+bool Device::format_supports_storage_write_without_format(VkFormat fmt) const {
+    const VkFormatFeatureFlags2 need =
+        VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+    return (query_optimal_features_v3(fmt) & need) == need;
+}
+
+#ifdef OPENRR_TEST_HOOKS
+uint64_t Device::format_query_count_for_test() const {
+    std::lock_guard<std::mutex> lock(fmt_cache_m_);
+    return fmt_query_count_;
+}
+#endif
+
 bool Device::supports_rw_image(VkFormat fmt) const {
-    if (!phys_) return false;
-    VkFormatProperties3 fp3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
-    VkFormatProperties2 fp2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &fp3};
-    vkGetPhysicalDeviceFormatProperties2(phys_, fmt, &fp2);
     const VkFormatFeatureFlags2 need_feat =
         VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
         VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT |
         VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
-    return (fp3.optimalTilingFeatures & need_feat) == need_feat;
+    return (query_optimal_features_v3(fmt) & need_feat) == need_feat;
 }
 
 Image Device::create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) {

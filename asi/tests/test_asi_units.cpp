@@ -9610,6 +9610,7 @@ static int test_onrw_tensor_validation() {
 }
 
 extern "C" void onr_test_log_vram_retirement(const wchar_t* path);
+extern "C" int onr_test_last_ran_ingest(void* context);
 
 static int test_vram_log_retirement() {
     namespace fs = std::filesystem;
@@ -10163,6 +10164,707 @@ static int test_onrv2c1_loader() {
     return 0;
 }
 
+static bool create_synthetic_onrw_file(const std::filesystem::path& path) {
+    constexpr size_t header = 144, meta = 16 * 24, entry = 64;
+    constexpr uint32_t tensor_count = 16 * 15 + 3;
+    constexpr uint32_t widths[] = {32, 64, 96, 128, 160, 160};
+    constexpr uint32_t attention[] = {64, 64, 128, 128, 256, 256};
+    std::vector<uint8_t> raw(header + meta + tensor_count * entry, 0);
+    auto put = [&](size_t off, auto value) { std::memcpy(raw.data() + off, &value, sizeof value); };
+    std::memcpy(raw.data(), "ONRW01\0\0", 8);
+    put(8, uint32_t(1));
+    put(16, tensor_count);
+    put(20, uint32_t(meta));
+    const float scalars[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    for (int i = 0; i < 4; ++i) put(56 + size_t(i) * 4, scalars[i]);
+    put(72, 8.0f);   // head_k_scale
+    put(76, 0.0f);   // head_k_tanh
+    put(80, 0.0f);   // post_gate
+    size_t dir = header + meta;
+    auto tensor = [&](const std::string& name, uint32_t count, uint16_t fill_h16 = 0) {
+        std::memcpy(raw.data() + dir, name.data(), name.size());
+        put(dir + 36, count);
+        put(dir + 40, uint64_t(raw.size() - header));
+        put(dir + 48, uint64_t(count) * 2);
+        const size_t base = raw.size();
+        raw.resize(base + size_t(count) * 2, 0);
+        if (fill_h16 != 0) {
+            for (uint32_t i = 0; i < count; ++i) {
+                std::memcpy(raw.data() + base + size_t(i) * 2, &fill_h16, 2);
+            }
+        }
+        dir += entry;
+        return base;
+    };
+    for (uint32_t stage = 0; stage < 16; ++stage) {
+        const bool enc = stage < 6, up = stage >= 6 && stage < 11;
+        const uint32_t level = enc ? stage : (stage - 6) % 5;
+        const uint32_t c = widths[level], x = attention[level];
+        const uint32_t co = enc && level >= 1 && level <= 4 ? widths[level + 1] : 0;
+        const uint32_t cp = up ? widths[level + 1] : 0;
+        const uint32_t dfn = enc || (!up && level > 0) ? 16 : 0;
+        const size_t m = header + stage * 24;
+        put(m, int32_t(c)); put(m + 4, int32_t(x)); put(m + 8, int32_t(co)); put(m + 12, int32_t(cp));
+        put(m + 16, uint32_t(0x3c003c00u));
+        put(m + 20, uint16_t(0x3c00u));
+        put(m + 22, uint16_t(0x3c00u));
+        const std::string prefix = (enc ? "enc." : up ? "dec0." : "dec1.") + std::to_string(level);
+        tensor(prefix + ".b.in_a", c * x);
+        tensor(prefix + ".b.in_b", c * x);
+        tensor(prefix + ".b.out", c * x);
+        tensor(prefix + ".b.out_b", c, (stage == 0 || level == 0) ? uint16_t(0x3000u) : uint16_t(0));
+        tensor(prefix + ".b.fc1", 4 * c * c, (level == 0) ? uint16_t(0x3000u) : uint16_t(0));
+        tensor(prefix + ".b.fc1_b", 4 * c);
+        tensor(prefix + ".b.fc2", 4 * c * c, (level == 0) ? uint16_t(0x3000u) : uint16_t(0));
+        tensor(prefix + ".b.fc2_b", c);
+        tensor(prefix + ".b.bias", (x / 32) * 4096);
+        tensor(prefix + ".dfn_w", dfn * c, (stage == 0 && dfn) ? uint16_t(0x3000u) : uint16_t(0));
+        tensor(prefix + ".dfn_b", dfn);
+        tensor(prefix + ".mrg_w", co ? co * 4 * c + (level == 1 ? 8192 : 0) : enc ? 16 : 0);
+        tensor(prefix + ".mrg_b", co ? co + (level == 1 ? 64 : 0) : enc ? 16 : 0);
+        tensor(prefix + ".up_w", 4 * c * cp);
+        tensor(prefix + ".up_b", cp ? 4 * c : 0);
+    }
+    tensor("embed_w", 6144, 0x3000u);   // 0.125 (exact e4m3) -> propagates attr[0..42] including SSS & DM
+    tensor("embed_b", 96, 0x2c00u);
+    tensor("lut", 2048, 0x3c00u);
+    put(120, uint64_t(raw.size() - header));
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, raw.data() + header,
+                   ULONG(raw.size() - header), raw.data() + 88, 32) != 0)
+        return false;
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size()));
+    file.close();
+    return bool(file);
+}
+
+static int test_batch1_perf_audit_fixes() try {
+    // 1. Audit #5 & #10: Merged prm_ upload, Kernels::empty(), and Engine::has_flow_kernels()
+    {
+        struct UpdateRec { uint64_t seq; uint64_t addr; VkDeviceSize off; VkDeviceSize size; std::vector<uint8_t> data; };
+        struct FillRec { uint64_t addr; VkDeviceSize off; VkDeviceSize size; uint32_t value; };
+        struct DispatchRec { uint64_t seq; std::string name; std::vector<uint8_t> pc; };
+        struct Batch1MockGpu : public onr::Gpu {
+            uint64_t next_addr = 0x200000000ull;
+            uint64_t next_seq = 1;
+            std::vector<UpdateRec> updates;
+            std::vector<FillRec> fills;
+            std::vector<DispatchRec> dispatches;
+            onr::Buffer create(VkDeviceSize sz) override {
+                onr::Buffer b{};
+                b.addr = next_addr;
+                b.size = sz;
+                next_addr += ((sz + 4095ull) & ~4095ull);
+                return b;
+            }
+            onr::Buffer create_unzeroed(VkDeviceSize sz) override { return create(sz); }
+            void destroy(onr::Buffer& b) override { b = {}; }
+            onr::Buffer create_readback(VkDeviceSize, void**) override { return {}; }
+            void destroy_readback(onr::Buffer& b) override { b = {}; }
+            void upload(const onr::Buffer&, const void*, VkDeviceSize, VkDeviceSize) override {}
+            void download(const onr::Buffer&, void*, VkDeviceSize, VkDeviceSize) override {}
+            void fill(const onr::Buffer&, uint32_t) override {}
+            void fill(const onr::Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) override {
+                fills.push_back({b.addr, off, size, value});
+            }
+            onr::Kernel load(const std::string&, uint32_t) override { return {}; }
+            void destroy(onr::Kernel&) override {}
+            void dispatch(const onr::Kernel& k, const void* push, uint32_t push_size, uint32_t, uint32_t, uint32_t) override {
+                std::vector<uint8_t> pc(push_size);
+                if (push && push_size) std::memcpy(pc.data(), push, push_size);
+                dispatches.push_back({next_seq++, k.name, std::move(pc)});
+            }
+            void dispatch_indirect(const onr::Kernel& k, const void* push, uint32_t push_size, const onr::Buffer&, VkDeviceSize) override {
+                dispatch(k, push, push_size, 1, 1, 1);
+            }
+            void update(const onr::Buffer& b, VkDeviceSize off, VkDeviceSize size, const void* data) override {
+                std::vector<uint8_t> bytes(static_cast<size_t>(size));
+                if (data && size) std::memcpy(bytes.data(), data, static_cast<size_t>(size));
+                updates.push_back({next_seq++, b.addr, off, size, std::move(bytes)});
+            }
+            void copy_recorded(const onr::Buffer&, VkDeviceSize, const onr::Buffer&, VkDeviceSize, VkDeviceSize) override {}
+            void barrier() override {}
+            void barrier_wide() override {}
+            void stamp() override {}
+            uint32_t queries() const override { return 0; }
+            onr::Image alias_image(const onr::Buffer&, uint32_t, uint32_t, VkFormat, uint32_t) override { return {}; }
+            void destroy(onr::Image& i) override { i = {}; }
+            VkSampler sampler(bool, bool) override { return VK_NULL_HANDLE; }
+            void destroy(VkSampler) override {}
+            void set_texture(uint32_t, const onr::Image&, VkSampler) override {}
+        };
+
+        // Kernels::empty() and Engine::has_flow_kernels() cache invalidation
+        onr::Kernels k_empty;
+        if (!k_empty.empty() || k_empty.size() != 0) {
+            std::fprintf(stderr, "FAIL: Kernels::empty() expected true on fresh instance\n");
+            return 1;
+        }
+        k_empty.insert_for_test("dummy_kernel");
+        if (k_empty.empty() || k_empty.size() != 1) {
+            std::fprintf(stderr, "FAIL: Kernels::empty() expected false after insert\n");
+            return 1;
+        }
+
+        constexpr int widths[] = {32, 64, 96, 128, 160, 160};
+        constexpr int attention[] = {64, 64, 128, 128, 256, 256};
+        onr::Weights w{};
+        auto fill_stage = [](onr::StageWeights& st, int c, int x, int co, int cp, bool has_dfn) {
+            st.b.C = c;
+            st.b.X = x;
+            st.Co = co;
+            st.Cp = cp;
+            st.b.in_a.assign(size_t(c) * x, 0);
+            st.b.in_b.assign(size_t(c) * x, 0);
+            st.b.out.assign(size_t(c) * x, 0);
+            st.b.out_b.assign(size_t(c), 0);
+            st.b.fc1.assign(4 * size_t(c) * c, 0);
+            st.b.fc1_b.assign(4 * size_t(c), 0);
+            st.b.fc2.assign(4 * size_t(c) * c, 0);
+            st.b.fc2_b.assign(size_t(c), 0);
+            st.b.bias.assign(size_t(x / 32) * 4096, 0);
+            if (has_dfn) {
+                st.dfn_w.assign(16 * size_t(c), 0);
+                st.dfn_b.assign(16, 0);
+            }
+            if (co) {
+                st.mrg_w.assign(size_t(co) * 4 * c + (c == 64 ? 8192 : 0), 0);
+                st.mrg_b.assign(size_t(co) + (c == 64 ? 64 : 0), 0);
+            }
+            if (cp) {
+                st.up_w.assign(4 * size_t(c) * cp, 0);
+                st.up_b.assign(4 * size_t(c), 0);
+            }
+        };
+        for (int s = 0; s < 6; ++s) {
+            fill_stage(w.enc[s], widths[s], attention[s], (s >= 1 && s <= 4) ? widths[s + 1] : 0, 0, true);
+            if (s == 0 || s == 5) {
+                w.enc[s].mrg_w.assign(16, 0);
+                w.enc[s].mrg_b.assign(16, 0);
+            }
+        }
+        for (int l = 0; l < 5; ++l) {
+            fill_stage(w.dec0[l], widths[l], attention[l], 0, widths[l + 1], false);
+            fill_stage(w.dec1[l], widths[l], attention[l], 0, 0, l > 0);
+        }
+        w.embed_w.assign(6144, 0);
+        w.embed_b.assign(96, 0);
+        w.lut.assign(2048, 0);
+        for (int i = 0; i < 4; ++i) w.enc0_scalars[i] = 1.0f;
+
+        onr::Kernels k;
+        for (const auto& n : onr::Engine::kernel_names(w, true)) onr::EngineTestAccess::insert_named(k, n);
+        onr::EngineTestAccess::insert_named(k, "enc0_attr_f_w");
+        onr::EngineTestAccess::insert_named(k, "enc0_stage_32_64_f_w");
+
+        Batch1MockGpu gpu;
+        onr::Engine eng;
+        if (!eng.init(gpu, k, w, /*pack_fp8=*/false)) {
+            std::fprintf(stderr, "FAIL: Batch1MockGpu Engine::init failed: %s\n", eng.last_init_error().c_str());
+            return 1;
+        }
+        eng.set_fast(true);
+        eng.set_flow(false);
+        eng.resize({64, 64}, {96, 96});
+
+        if (eng.has_flow_kernels()) {
+            std::fprintf(stderr, "FAIL: has_flow_kernels() expected false before flow kernels loaded\n");
+            return 1;
+        }
+        const auto flow_names = onr::Engine::flow_kernel_names();
+        for (size_t i = 0; i + 1 < flow_names.size(); ++i) onr::EngineTestAccess::insert_named(k, flow_names[i]);
+        if (eng.has_flow_kernels()) {
+            std::fprintf(stderr, "FAIL: has_flow_kernels() expected false with 9/10 flow kernels\n");
+            return 1;
+        }
+        onr::EngineTestAccess::insert_named(k, flow_names.back());
+        if (!eng.has_flow_kernels()) {
+            std::fprintf(stderr, "FAIL: has_flow_kernels() did not invalidate cache when 10th flow kernel added\n");
+            return 1;
+        }
+        eng.set_kernels(&k_empty, true);
+        if (eng.has_flow_kernels()) {
+            std::fprintf(stderr, "FAIL: has_flow_kernels() expected false after set_kernels(&k_empty)\n");
+            return 1;
+        }
+        eng.set_kernels(&k, true);
+
+        const uint64_t prm_addr = onr::EngineTestAccess::prm_buffer(eng).addr;
+        const uint64_t acc_addr = onr::EngineTestAccess::exposure_accumulator(eng).addr;
+        const uint64_t exp1_addr = onr::EngineTestAccess::expo_buffer(eng, 1).addr;
+
+        onr::Guides g{0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, nullptr};
+        onr::EngineFrame ef{};
+        ef.render = {64, 64};
+        ef.output = {96, 96};
+
+        // Case A: all-zero optional table -> single 1088 B update before ae; acc_ & expo_[old] still cleared on fresh frame
+        gpu.updates.clear();
+        gpu.fills.clear();
+        gpu.dispatches.clear();
+        eng.record_net(ef, g);
+        const bool cleared_acc = std::any_of(gpu.fills.begin(), gpu.fills.end(), [&](const FillRec& f) {
+            return f.addr == acc_addr && f.off == 0 && f.size == 16 && f.value == 0;
+        });
+        const bool cleared_exp = std::any_of(gpu.fills.begin(), gpu.fills.end(), [&](const FillRec& f) {
+            return f.addr == exp1_addr && f.off == 0 && f.size == 4 && f.value == 0;
+        });
+        if (!cleared_acc || !cleared_exp) {
+            std::fprintf(stderr, "FAIL: clear_post_state did not clear acc_ (%d) / expo_[old] (%d)\n", int(cleared_acc), int(cleared_exp));
+            return 1;
+        }
+        std::vector<UpdateRec> prm_updates;
+        for (const auto& u : gpu.updates) if (u.addr == prm_addr) prm_updates.push_back(u);
+        if (prm_updates.size() != 1 || prm_updates[0].off != 0 || prm_updates[0].size != 1088) {
+            std::fprintf(stderr, "FAIL: Case A prm_ updates count=%zu (expected 1 of size 1088)\n", prm_updates.size());
+            return 1;
+        }
+        onr::Enc0AttrPC attr_pc_a{};
+        uint64_t ae_seq_a = 0, attr_seq_a = 0;
+        for (const auto& dp : gpu.dispatches) {
+            if (dp.name == "ae") ae_seq_a = dp.seq;
+            if (dp.name == "enc0_attr_f" && dp.pc.size() == sizeof(attr_pc_a)) {
+                attr_seq_a = dp.seq;
+                std::memcpy(&attr_pc_a, dp.pc.data(), sizeof(attr_pc_a));
+            }
+        }
+        const bool mid_upd_a = std::any_of(gpu.updates.begin(), gpu.updates.end(), [&](const UpdateRec& u) {
+            return u.seq > ae_seq_a && u.seq < attr_seq_a;
+        });
+        if (!ae_seq_a || !attr_seq_a || !(prm_updates[0].seq < ae_seq_a) || mid_upd_a || (attr_pc_a.hist_off & 2u) != 0u) {
+            std::fprintf(stderr, "FAIL: Case A enc0_attr_f ordering/hist_off mismatch (ae=%llu prm=%llu attr=%llu mid=%d hist=0x%x)\n",
+                         (unsigned long long)ae_seq_a, (unsigned long long)prm_updates[0].seq, (unsigned long long)attr_seq_a,
+                         int(mid_upd_a), attr_pc_a.hist_off);
+            return 1;
+        }
+
+        // Case B: non-empty optional table -> single merged 1152 B update before ae, exact table at +1088, hist_off |= 2u
+        ef.responsivity = 0x44440000ull;
+        ef.color_before_transparency = 0x11110000ull;
+        ef.depth_of_field = 0x33330000ull;
+        ef.specular_motion = 0x22220000ull;
+        ef.no_hit = true;
+        gpu.updates.clear();
+        gpu.fills.clear();
+        gpu.dispatches.clear();
+        eng.record_net(ef, g);
+        prm_updates.clear();
+        for (const auto& u : gpu.updates) if (u.addr == prm_addr) prm_updates.push_back(u);
+        if (prm_updates.size() != 1 || prm_updates[0].off != 0 || prm_updates[0].size != 1088 + 64) {
+            std::fprintf(stderr, "FAIL: Case B prm_ updates count=%zu size=%llu (expected 1 of size 1152)\n",
+                         prm_updates.size(), prm_updates.empty() ? 0ull : (unsigned long long)prm_updates[0].size);
+            return 1;
+        }
+        uint64_t got_tab[8]{};
+        std::memcpy(got_tab, prm_updates[0].data.data() + 1088, sizeof(got_tab));
+        if (got_tab[0] != 0x44440000ull || got_tab[1] != 0x11110000ull || got_tab[2] != 0x33330000ull ||
+            got_tab[3] != 0x22220000ull || got_tab[4] != 1ull || got_tab[5] != 0 || got_tab[6] != 0 || got_tab[7] != 0) {
+            std::fprintf(stderr, "FAIL: Case B merged optional table payload mismatch\n");
+            return 1;
+        }
+        onr::Enc0AttrPC attr_pc_b{};
+        uint64_t ae_seq_b = 0, attr_seq_b = 0;
+        for (const auto& dp : gpu.dispatches) {
+            if (dp.name == "ae") ae_seq_b = dp.seq;
+            if (dp.name == "enc0_attr_f_w" && dp.pc.size() == sizeof(attr_pc_b)) {
+                attr_seq_b = dp.seq;
+                std::memcpy(&attr_pc_b, dp.pc.data(), sizeof(attr_pc_b));
+            }
+        }
+        const bool mid_upd_b = std::any_of(gpu.updates.begin(), gpu.updates.end(), [&](const UpdateRec& u) {
+            return u.seq > ae_seq_b && u.seq < attr_seq_b;
+        });
+        if (!ae_seq_b || !attr_seq_b || !(prm_updates[0].seq < ae_seq_b) || mid_upd_b || (attr_pc_b.hist_off & 2u) != 2u) {
+            std::fprintf(stderr, "FAIL: Case B enc0_attr_f_w ordering/hist_off mismatch (ae=%llu prm=%llu attr=%llu mid=%d hist=0x%x)\n",
+                         (unsigned long long)ae_seq_b, (unsigned long long)prm_updates[0].seq, (unsigned long long)attr_seq_b,
+                         int(mid_upd_b), attr_pc_b.hist_off);
+            return 1;
+        }
+        eng.destroy();
+        std::printf("[PASS] Audit #5 & #10: merged prm_ upload (1088/1152 B, clear_post_state intact), Kernels::empty(), and cached has_flow_kernels()\n");
+        std::fflush(stdout);
+    }
+
+    // 2. Audit #7: Per-device format capability caching on Vulkan Device and D3D12 D3dDevice
+    {
+        for (int run = 0; run < 2; ++run) {
+            onr::Device vk;
+            std::string verr;
+            if (!vk.init(verr)) {
+                std::fprintf(stderr, "FAIL: Batch1 Vulkan Device::init failed: %s\n", verr.c_str());
+                return 1;
+            }
+            if (vk.format_query_count_for_test() != 0) {
+                std::fprintf(stderr, "FAIL: fresh Vulkan Device format_query_count=%llu != 0\n",
+                             (unsigned long long)vk.format_query_count_for_test());
+                return 1;
+            }
+            VkFormatProperties fp16{};
+            vkGetPhysicalDeviceFormatProperties(vk.physical(), VK_FORMAT_R16G16B16A16_SFLOAT, &fp16);
+            const bool expect_sampled = (fp16.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+            const bool s1 = vk.format_supports_sampled_optimal(VK_FORMAT_R16G16B16A16_SFLOAT);
+            const uint64_t q1 = vk.format_query_count_for_test();
+            const bool s2 = vk.format_supports_sampled_optimal(VK_FORMAT_R16G16B16A16_SFLOAT);
+            const uint64_t q2 = vk.format_query_count_for_test();
+            if (s1 != expect_sampled || s2 != expect_sampled || q1 != 1 || q2 != 1) {
+                std::fprintf(stderr, "FAIL: Vulkan sampled cache mismatch s1=%d s2=%d expect=%d q1=%llu q2=%llu\n",
+                             int(s1), int(s2), int(expect_sampled), (unsigned long long)q1, (unsigned long long)q2);
+                return 1;
+            }
+            const bool w1 = vk.format_supports_storage_write_without_format(VK_FORMAT_R16G16B16A16_SFLOAT);
+            const uint64_t q3 = vk.format_query_count_for_test();
+            const bool w2 = vk.format_supports_storage_write_without_format(VK_FORMAT_R16G16B16A16_SFLOAT);
+            const bool rw1 = vk.supports_rw_image(VK_FORMAT_R16G16B16A16_SFLOAT);
+            const uint64_t q4 = vk.format_query_count_for_test();
+            const bool rw_e5_a = vk.supports_rw_image(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+            const bool rw_e5_b = vk.supports_rw_image(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+            const uint64_t q5 = vk.format_query_count_for_test();
+            if (w1 != w2 || rw_e5_a != rw_e5_b || q3 != 2 || q4 != 2 || q5 != 3) {
+                std::fprintf(stderr, "FAIL: Vulkan v3 cache mismatch q3=%llu q4=%llu q5=%llu rw1=%d\n",
+                             (unsigned long long)q3, (unsigned long long)q4, (unsigned long long)q5, int(rw1));
+                return 1;
+            }
+        }
+
+        IDXGIFactory4* fac = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac) {
+            IDXGIAdapter1* ad = nullptr;
+            ID3D12Device* d3d = nullptr;
+            for (UINT i = 0; fac->EnumAdapters1(i, &ad) != DXGI_ERROR_NOT_FOUND; ++i) {
+                DXGI_ADAPTER_DESC1 desc{};
+                ad->GetDesc1(&desc);
+                if (desc.VendorId == 0x1002) {
+                    if (SUCCEEDED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d3d)))) {
+                        ad->Release();
+                        break;
+                    }
+                }
+                ad->Release();
+            }
+            fac->Release();
+            if (d3d) {
+                for (int run = 0; run < 2; ++run) {
+                    onr::Device comp;
+                    std::string cerr;
+                    if (!comp.init(cerr)) { d3d->Release(); return 1; }
+                    onr::D3dDevice dx;
+                    std::string derr;
+                    if (!dx.init(d3d, &comp, L"", derr)) { d3d->Release(); return 1; }
+                    if (dx.format_query_count_for_test() != 0) {
+                        d3d->Release();
+                        std::fprintf(stderr, "FAIL: fresh D3dDevice format_query_count != 0\n");
+                        return 1;
+                    }
+                    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{DXGI_FORMAT_R16G16B16A16_FLOAT};
+                    const bool raw_ok = SUCCEEDED(d3d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs));
+                    const bool raw_load = raw_ok && (fs.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD);
+                    const bool raw_uav = raw_ok && (fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
+                                         (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+                    const bool l1 = dx.format_supports_shader_load(DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    const bool l2 = dx.format_supports_shader_load(DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    const bool u1 = dx.format_supports_typed_uav_store(DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    const bool u2 = dx.format_supports_typed_uav_store(DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    const uint64_t q_after = dx.format_query_count_for_test();
+                    if (l1 != raw_load || l2 != raw_load || u1 != raw_uav || u2 != raw_uav || q_after != 1) {
+                        d3d->Release();
+                        std::fprintf(stderr, "FAIL: D3dDevice format cache mismatch q=%llu\n", (unsigned long long)q_after);
+                        return 1;
+                    }
+                    std::string why;
+                    if (dx.init_sampler(why)) {
+                        const bool rw_on = dx.supports_rw_image(VK_FORMAT_R16G16B16A16_SFLOAT);
+                        dx.sampler_off();
+                        const bool rw_off = dx.supports_rw_image(VK_FORMAT_R16G16B16A16_SFLOAT);
+                        if (!rw_on || rw_off || dx.format_query_count_for_test() != 1) {
+                            d3d->Release();
+                            std::fprintf(stderr, "FAIL: D3dDevice sampler_off() invalidated or extra-queried cache (on=%d off=%d q=%llu)\n",
+                                         int(rw_on), int(rw_off), (unsigned long long)dx.format_query_count_for_test());
+                            return 1;
+                        }
+                    }
+                }
+                d3d->Release();
+            }
+        }
+        std::printf("[PASS] Audit #7: per-device format capability caching verified on Vulkan Device and D3D12 D3dDevice\n");
+        std::fflush(stdout);
+    }
+
+    // 3. Audit #6: Conditional post-ingest global barrier across all 3 ingest paths (core / optional / G_TLMV)
+    {
+        wchar_t self_exe[MAX_PATH]{};
+        std::filesystem::path bdir = "build/asi";
+        if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
+            const auto exe_dir = std::filesystem::path(self_exe).parent_path();
+            if (std::filesystem::exists(exe_dir / "stage" / "OtterRR" / "shaders")) bdir = exe_dir;
+        }
+        const auto data_dir = bdir / "stage" / "OtterRR";
+        const auto w_data = data_dir.wstring();
+        const auto onrw_path = std::filesystem::temp_directory_path() / ("openrr-batch1-onrw-" + std::to_string(GetCurrentProcessId()) + ".onrw");
+        if (!create_synthetic_onrw_file(onrw_path)) {
+            std::fprintf(stderr, "FAIL: could not write synthetic ONRW01 for Batch1 test\n");
+            return 1;
+        }
+        struct RmFile { std::filesystem::path p; ~RmFile() { std::error_code ec; std::filesystem::remove(p, ec); } } rm_onrw{onrw_path};
+
+        OnrRrApi5 api5{};
+        if (OnrRrGetApi(ONR_RR_ABI_VERSION_5, &api5.v4.v3.v2.v1) != ONR_RR_OK) return 1;
+        OnrRrApi& api = api5.v4.v3.v2.v1;
+
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ici.pApplicationInfo = &app;
+        VkInstance inst = VK_NULL_HANDLE;
+        if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS || !inst) return 1;
+        uint32_t npd = 0;
+        vkEnumeratePhysicalDevices(inst, &npd, nullptr);
+        std::vector<VkPhysicalDevice> pds(npd);
+        vkEnumeratePhysicalDevices(inst, &npd, pds.data());
+        VkPhysicalDevice pd = VK_NULL_HANDLE;
+        for (auto cand : pds) {
+            VkPhysicalDeviceProperties pp{};
+            vkGetPhysicalDeviceProperties(cand, &pp);
+            if (pp.vendorID == 0x1002 && (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || !pd)) pd = cand;
+        }
+        if (pd) {
+            uint32_t nqf = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(pd, &nqf, nullptr);
+            std::vector<VkQueueFamilyProperties> qfs(nqf);
+            vkGetPhysicalDeviceQueueFamilyProperties(pd, &nqf, qfs.data());
+            uint32_t gfx = 0;
+            while (gfx < nqf && !(qfs[gfx].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++gfx;
+            float prio = 1.0f;
+            VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+            qci.queueFamilyIndex = gfx; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+            VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+            dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+            VkDeviceCreateInfo patched{};
+            void* setup = nullptr;
+            if (api5.PrepareVkDevice(pd, &dci, &patched, &setup) == ONR_RR_OK) {
+                VkDevice hdev = VK_NULL_HANDLE;
+                const VkResult vrc = vkCreateDevice(pd, &patched, nullptr, &hdev);
+                uint32_t rf = 0, ri = 0;
+                api5.FinishVkDevice(setup, hdev, &rf, &ri);
+                if (vrc == VK_SUCCESS && hdev) {
+                    const auto log_b1 = (bdir / "audit-batch1-ingest.log").wstring();
+                    OnrRrVkDevice vkd{sizeof vkd, VK_API_VERSION_1_3, inst, pd, hdev, rf, ri};
+                    OnrRrCreateInfo ci{sizeof ci};
+                    ci.max_render_width = 64; ci.max_render_height = 64;
+                    ci.output_width = 64; ci.output_height = 64;
+                    const auto w_onrw = onrw_path.wstring();
+                    ci.dlssd_path = w_onrw.c_str();
+                    ci.data_dir = w_data.c_str();
+                    ci.log_path = log_b1.c_str();
+                    ci.backend = ONR_RR_BACKEND_CHOICE_AUTO;
+                    ci.vk_device = &vkd;
+                    struct ScopedSmallViewsEnv {
+                        std::string prev;
+                        bool had = false;
+                        ScopedSmallViewsEnv() {
+                            if (const char* v = std::getenv("ONR_RR_SMALL_VIEWS")) { had = true; prev = v; }
+                            _putenv_s("ONR_RR_SMALL_VIEWS", "1");
+                        }
+                        ~ScopedSmallViewsEnv() { _putenv_s("ONR_RR_SMALL_VIEWS", had ? prev.c_str() : ""); }
+                    } env_small_views;
+                    void* ctx = nullptr;
+                    if (api.Create(&ci, &ctx) == ONR_RR_OK && ctx) {
+                        auto mk_vk_img = [&](uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
+                                             VkImage& out_im, VkDeviceMemory& out_mem, VkImageView& out_iv) {
+                            VkImageCreateInfo imci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                            imci.imageType = VK_IMAGE_TYPE_2D;
+                            imci.format = fmt;
+                            imci.extent = {w, h, 1};
+                            imci.mipLevels = 1; imci.arrayLayers = 1;
+                            imci.samples = VK_SAMPLE_COUNT_1_BIT;
+                            imci.tiling = VK_IMAGE_TILING_OPTIMAL;
+                            imci.usage = usage;
+                            imci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                            vkCreateImage(hdev, &imci, nullptr, &out_im);
+                            VkMemoryRequirements mr{};
+                            vkGetImageMemoryRequirements(hdev, out_im, &mr);
+                            VkPhysicalDeviceMemoryProperties mp{};
+                            vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+                            uint32_t mt = 0;
+                            for (; mt < mp.memoryTypeCount; ++mt) {
+                                if ((mr.memoryTypeBits & (1u << mt)) &&
+                                    (mp.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) break;
+                            }
+                            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                            mai.allocationSize = mr.size;
+                            mai.memoryTypeIndex = mt;
+                            vkAllocateMemory(hdev, &mai, nullptr, &out_mem);
+                            vkBindImageMemory(hdev, out_im, out_mem, 0);
+                            if (usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) {
+                                VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                                vci.image = out_im; vci.viewType = VK_IMAGE_VIEW_TYPE_2D; vci.format = fmt;
+                                vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                                vkCreateImageView(hdev, &vci, nullptr, &out_iv);
+                            }
+                        };
+                        VkImage im_col = VK_NULL_HANDLE, im_out = VK_NULL_HANDLE, im_mv = VK_NULL_HANDLE, im_copy = VK_NULL_HANDLE;
+                        VkDeviceMemory m_col = VK_NULL_HANDLE, m_out = VK_NULL_HANDLE, m_mv = VK_NULL_HANDLE, m_copy = VK_NULL_HANDLE;
+                        VkImageView iv_col = VK_NULL_HANDLE, iv_out = VK_NULL_HANDLE, iv_mv = VK_NULL_HANDLE, iv_copy = VK_NULL_HANDLE;
+                        mk_vk_img(64, 64, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, im_col, m_col, iv_col);
+                        mk_vk_img(64, 64, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, im_out, m_out, iv_out);
+                        mk_vk_img(64, 64, VK_FORMAT_R16G16_SFLOAT,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, im_mv, m_mv, iv_mv);
+                        mk_vk_img(64, 64, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT, im_copy, m_copy, iv_copy);
+
+                        VkCommandPool cpool = VK_NULL_HANDLE;
+                        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+                        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+                        pci.queueFamilyIndex = gfx;
+                        vkCreateCommandPool(hdev, &pci, nullptr, &cpool);
+                        VkCommandBuffer cb = VK_NULL_HANDLE;
+                        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                        cai.commandPool = cpool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+                        vkAllocateCommandBuffers(hdev, &cai, &cb);
+                        OnrRrNotifyVkCommandBuffersAllocated(hdev, cpool, 1, reinterpret_cast<void* const*>(&cb));
+                        VkQueue q_gfx = VK_NULL_HANDLE;
+                        vkGetDeviceQueue(hdev, gfx, 0, &q_gfx);
+                        VkFence fen = VK_NULL_HANDLE;
+                        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                        vkCreateFence(hdev, &fci, nullptr, &fen);
+
+                        {
+                            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                            vkBeginCommandBuffer(cb, &bi);
+                            VkImage ims[4] = {im_col, im_out, im_mv, im_copy};
+                            VkImageMemoryBarrier2 ib[4]{};
+                            for (int k = 0; k < 4; ++k) {
+                                ib[k] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                                ib[k].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                                ib[k].dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                                ib[k].dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                                ib[k].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                                ib[k].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                                ib[k].srcQueueFamilyIndex = ib[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                ib[k].image = ims[k];
+                                ib[k].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                            }
+                            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                            di.imageMemoryBarrierCount = 4; di.pImageMemoryBarriers = ib;
+                            vkCmdPipelineBarrier2(cb, &di);
+                            vkEndCommandBuffer(cb);
+                            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+                            vkQueueSubmit(q_gfx, 1, &si, fen);
+                            vkWaitForFences(hdev, 1, &fen, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+                            vkResetFences(hdev, 1, &fen);
+                            vkResetCommandBuffer(cb, 0);
+                            OnrRrNotifyVkCommandBufferReset(cb);
+                        }
+
+                        OnrRrVkImage d_col{uint64_t(im_col), uint64_t(iv_col), VK_FORMAT_R16G16B16A16_SFLOAT, 64, 64, 0, 0,
+                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                        OnrRrVkImage d_col_copy{uint64_t(im_copy), 0, VK_FORMAT_R16G16B16A16_SFLOAT, 64, 64, 0, 0,
+                                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                        OnrRrVkImage d_out{uint64_t(im_out), uint64_t(iv_out), VK_FORMAT_R16G16B16A16_SFLOAT, 64, 64, 0, 0,
+                                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+                        OnrRrVkImage d_mv{uint64_t(im_mv), uint64_t(iv_mv), VK_FORMAT_R16G16_SFLOAT, 64, 64, 0, 0,
+                                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                        auto run_rec = [&](const OnrRrFrame& fr) -> int {
+                            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                            vkBeginCommandBuffer(cb, &bi);
+                            const int32_t rc = api5.RecordVk(ctx, &fr, cb);
+                            vkEndCommandBuffer(cb);
+                            if (rc != ONR_RR_OK) {
+                                char err[512]{};
+                                api.GetLastError(err, sizeof err);
+                                std::fprintf(stderr, "FAIL: Audit #6 RecordVk returned %d (%s)\n", rc, err);
+                                return -1;
+                            }
+                            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+                            vkQueueSubmit(q_gfx, 1, &si, fen);
+                            vkWaitForFences(hdev, 1, &fen, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+                            vkResetFences(hdev, 1, &fen);
+                            vkResetCommandBuffer(cb, 0);
+                            OnrRrNotifyVkCommandBufferReset(cb);
+                            return onr_test_last_ran_ingest(ctx);
+                        };
+                        auto base_frame = [&]() {
+                            OnrRrFrame fr{};
+                            fr.size = sizeof fr;
+                            fr.render_width = 64; fr.render_height = 64;
+                            fr.mv_scale_x = 64.0f; fr.mv_scale_y = 64.0f;
+                            for (int k = 0; k < 16; ++k) fr.world_to_view[k] = fr.view_to_clip[k] = (k % 5 == 0) ? 1.0f : 0.0f;
+                            fr.color = {&d_col, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+                            fr.diffuse_albedo = fr.specular_albedo = fr.normals = fr.roughness = fr.depth = fr.color;
+                            fr.motion = {&d_mv, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+                            fr.output = {&d_out, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+                            return fr;
+                        };
+                        OnrRrInfo inf{sizeof inf};
+                        for (int k = 0; k < 1500; ++k) {
+                            if (run_rec(base_frame()) < 0) break;
+                            api.GetInfo(ctx, &inf);
+                            if (inf.state == ONR_RR_STATE_READY || inf.state == ONR_RR_STATE_FAILED) break;
+                            Sleep(10);
+                        }
+                        if (inf.state != ONR_RR_STATE_READY) {
+                            api.Destroy(ctx);
+                            { std::error_code ec; std::filesystem::remove(log_b1, ec); }
+                            vkDestroyFence(hdev, fen, nullptr);
+                            vkDestroyCommandPool(hdev, cpool, nullptr);
+                            vkDestroyImageView(hdev, iv_col, nullptr); vkDestroyImage(hdev, im_col, nullptr); vkFreeMemory(hdev, m_col, nullptr);
+                            vkDestroyImageView(hdev, iv_out, nullptr); vkDestroyImage(hdev, im_out, nullptr); vkFreeMemory(hdev, m_out, nullptr);
+                            vkDestroyImageView(hdev, iv_mv, nullptr); vkDestroyImage(hdev, im_mv, nullptr); vkFreeMemory(hdev, m_mv, nullptr);
+                            vkDestroyImageView(hdev, iv_copy, nullptr); vkDestroyImage(hdev, im_copy, nullptr); vkFreeMemory(hdev, m_copy, nullptr);
+                            vkDestroyDevice(hdev, nullptr);
+                            vkDestroyInstance(inst, nullptr);
+                            std::fprintf(stderr, "FAIL: Batch1 RecordVk context did not reach READY (state=%u msg=%s)\n", inf.state, inf.message);
+                            return 1;
+                        }
+                        // 3a: all direct core guides -> ran_ingest == 0
+                        const int r_none = run_rec(base_frame());
+                        // 3b: core ingest forced (G_HIT non-sampled) -> ran_ingest == 1
+                        OnrRrFrame f_core = base_frame();
+                        f_core.specular_hit_distance = {&d_col_copy, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+                        const int r_core = run_rec(f_core);
+                        // 3c: optional ingest only (all core direct, G_CBT non-sampled) -> ran_ingest == 1
+                        OnrRrFrame f_opt = base_frame();
+                        f_opt.color_before_transparency = {&d_col_copy, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+                        const int r_opt = run_rec(f_opt);
+                        // 3d: G_TLMV ingest (all core direct, G_TL direct, G_TLMV present) -> ran_ingest == 1
+                        OnrRrFrame f_tlmv = base_frame();
+                        f_tlmv.transparency_layer = {&d_col, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+                        f_tlmv.transparency_motion = {&d_mv, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+                        const int r_tlmv = run_rec(f_tlmv);
+
+                        api.Destroy(ctx);
+                        { std::error_code ec; std::filesystem::remove(log_b1, ec); }
+                        vkDestroyFence(hdev, fen, nullptr);
+                        vkDestroyCommandPool(hdev, cpool, nullptr);
+                        vkDestroyImageView(hdev, iv_col, nullptr); vkDestroyImage(hdev, im_col, nullptr); vkFreeMemory(hdev, m_col, nullptr);
+                        vkDestroyImageView(hdev, iv_out, nullptr); vkDestroyImage(hdev, im_out, nullptr); vkFreeMemory(hdev, m_out, nullptr);
+                        vkDestroyImageView(hdev, iv_mv, nullptr); vkDestroyImage(hdev, im_mv, nullptr); vkFreeMemory(hdev, m_mv, nullptr);
+                        vkDestroyImageView(hdev, iv_copy, nullptr); vkDestroyImage(hdev, im_copy, nullptr); vkFreeMemory(hdev, m_copy, nullptr);
+                        vkDestroyDevice(hdev, nullptr);
+                        vkDestroyInstance(inst, nullptr);
+                        if (r_none != 0 || r_core != 1 || r_opt != 1 || r_tlmv != 1) {
+                            std::fprintf(stderr, "FAIL: Audit #6 ran_ingest mismatch none=%d core=%d opt=%d tlmv=%d (expected 0,1,1,1)\n",
+                                         r_none, r_core, r_opt, r_tlmv);
+                            return 1;
+                        }
+                        std::printf("[PASS] Audit #6: ran_ingest tracked across direct(0), core(1), optional(1), and G_TLMV(1)\n");
+                        return 0;
+                    }
+                    vkDestroyDevice(hdev, nullptr);
+                }
+            }
+        }
+        vkDestroyInstance(inst, nullptr);
+    }
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: test_batch1_perf_audit_fixes exception: %s\n", e.what());
+    return 1;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -10356,6 +11058,7 @@ int main() {
         }
         std::printf("[PASS] D3D12 zeroed-buffer make/resize skips fill/batch and mid-frame K32(32B)->48B SSS OFF->ON->OFF->ON relayouts in-place (0 allocs)\n");
     }
+    if (test_batch1_perf_audit_fixes() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;
 }
