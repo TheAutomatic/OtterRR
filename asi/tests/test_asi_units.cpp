@@ -2804,9 +2804,21 @@ static int test_d3d12_gpu_and_engine() {
                     const onr::DfnImport imp = use_dlt ? onr::DfnImport{w_dfn.addr, uint32_t(r_a.x) * 8u, 1u} : onr::DfnImport{};
                     for (onr::Engine* e : {&eng_keep, &eng_reset}) {
                         d3d.begin_own();
+                        // Simulate a fresh allocation with a stale exposure sum and workgroup counter.
+                        if (f == 0) {
+                            d3d.fill(onr::EngineTestAccess::exposure_accumulator(*e), 0, 16, e == &eng_keep ? 1u : 0u);
+                            d3d.fill(onr::EngineTestAccess::exposure_block(*e), 0, 16, 0u);
+                        }
                         e->record_net(wef, wg, use_dlt ? w_dfn.addr : 0, use_dlt ? uint32_t(r_a.x) * 8u : 0u, edit, true);
                         e->record_post(wef, w_out.addr, edit, imp);
                         d3d.submit_own();
+                    }
+                    if (f == 0) {
+                        float dirty{}, clean{};
+                        d3d.download(onr::EngineTestAccess::exposure_block(eng_keep), &dirty, sizeof dirty);
+                        d3d.download(onr::EngineTestAccess::exposure_block(eng_reset), &clean, sizeof clean);
+                        if (!(dirty > 0.f && dirty == clean))
+                            fail_wpb4("invalid first-frame exposure with a dirty accumulator");
                     }
                 }
                 std::vector<uint16_t> out_steady(wp_opx * 4);

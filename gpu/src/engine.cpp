@@ -1163,7 +1163,11 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     Enc0BlockInput bi{f.render, internal_, ds_, {f.jitter[0], f.jitter[1]}, {pj[0], pj[1]},
                       {f.mv_scale[0], f.mv_scale[1]}, {mvo[0], mvo[1]}, w2v, v2c, pw2v, pv2c, W.enc0_scalars, f.depth_sign};
     auto blk = enc0_block(bi);
-    if (clear_post_state) d.fill(expo_[old], 0, 4, 0);
+    if (clear_post_state) {
+        // AE clears its own sum and counter only when the last workgroup sees the expected count.
+        d.fill(acc_, 0, 16, 0);
+        d.fill(expo_[old], 0, 4, 0);
+    }
     d.update(prm_, 0, kBlockBytes, blk.data());
     if (dg) d.update(gtab_, 0, sizeof(GuideTable), g.direct);
     // the small levels (enc2 .. dec2_1) on row flags instead of barriers (the _fl kernels), while level 2 has at most

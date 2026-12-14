@@ -45,6 +45,7 @@ struct EngineTestAccess {
     static bool tl_last(const Engine& e) { return e.tl_last_; }
     static bool to_last(const Engine& e) { return e.to_last_; }
     static const Buffer& exposure_block(const Engine& e) { return e.blk_; }
+    static const Buffer& exposure_accumulator(const Engine& e) { return e.acc_; }
     static void set_no_ds2(Kernels& k, const std::string& name, bool v) { k.k_.at(name).no_ds2 = v; }
     static bool cap_has_io(const Engine& e) { return e.cap_.io != nullptr; }
     static bool cap_has_writer_thread(const Engine& e) { return e.cap_has_writer_thread(); }
