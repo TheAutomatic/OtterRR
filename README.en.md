@@ -26,44 +26,17 @@ Derived from **[OpenRR](https://github.com/OpenNeuralRendering/OpenRR)** by [Mat
 
 ## 1. Key Highlights
 
-<table>
-<tr>
-<td width="50%" valign="top">
+- **⚡ Fast, Low-VRAM RDNA 4 Pipeline**<br>
+  Offline-precompiled ACO pipeline + native FP8 hardware acceleration + unified VRAM pool. Steady-state frame time on RX 9070 XT at 4K Quality reaches **7.1–9.4 ms** with only **~680 MiB** VRAM usage (**over 50% lower** than official NGX).
 
-**⚡ Fast, Low-VRAM RDNA 4 Pipeline**
+- **🎯 Unified 7-Preset Dropdown: Fidelity to Extreme Speed**<br>
+  **Fidelity** reproduces model quality beyond stock hardware precision via unpruned reference kernels for quality purists and diagnostics; across the **6 Accelerated Presets**, `Full` matches NVIDIA compute precision, default `Balanced` stays fast and stable, and extreme-speed `v2.0` (currently RDNA 4 only) cuts frame time by **~17.9%** vs RTX 5070.
 
-• Offline-precompiled ACO pipeline + native FP8 hardware acceleration + unified VRAM pool.<br>
-• Steady-state frame time on RX 9070 XT at 4K Quality reaches **7.1–9.4 ms** with only **~680 MiB** VRAM usage (**over 50% lower** than official NGX).
+- **🧩 Native OptiScaler Plugin · Windows & Linux**<br>
+  Built for OptiScaler Nightly as a drop-in `.asi` plugin. Live GPU timings, instant preset switching without restart, ~0.5 s `OtterRR.ini` auto hot-reload, and built-in English / Chinese / Japanese / Korean UI (plus custom language files); one unified archive supports **Windows x64** and **Linux / SteamOS** (verified on Mesa RADV 26.2.8 & 26.3.0).
 
-</td>
-<td width="50%" valign="top">
-
-**🎯 Unified 7-Preset Dropdown: Fidelity to Extreme Speed**
-
-• **Fidelity**: Reproduces model quality beyond stock hardware precision via unpruned reference kernels—ideal for quality purists and diagnostics.<br>
-• **6 Accelerated Presets**: `Full` matches NVIDIA compute precision, default `Balanced` stays fast and stable, and extreme-speed `v2.0` (currently RDNA 4 only) cuts frame time by **~17.9%** vs RTX 5070.
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-
-**🧩 Native OptiScaler Plugin · Windows & Linux**
-
-• Built for OptiScaler Nightly as a drop-in `.asi` plugin.<br>
-• Live GPU timings, instant preset switching without restart, ~0.5 s `OtterRR.ini` auto hot-reload, and built-in English / Chinese / Japanese / Korean UI (plus custom language files); one unified archive supports **Windows x64** and **Linux / SteamOS** (verified on Mesa RADV 26.2.8 & 26.3.0).
-
-</td>
-<td width="50%" valign="top">
-
-**🛡️ Zero Stock Weights · Fail-Closed Safety**
-
-• Ships zero proprietary stock weights—only self-developed delta/compact packages.<br>
-• Automatically reads a local legitimate `nvngx_dlssd.dll` (supports `310.9.1.0` / `310.9.16.0`) at startup and disables safely on missing or mismatched files.
-
-</td>
-</tr>
-</table>
+- **🛡️ Zero Stock Weights · Fail-Closed Safety**<br>
+  Ships zero proprietary stock weights—only self-developed delta/compact packages. Automatically reads a local legitimate `nvngx_dlssd.dll` (supports `310.9.1.0` / `310.9.16.0`) at startup and disables safely on missing or mismatched files.
 
 ---
 
