@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "vk_host.hpp"
+#include "opennr_rr_api.h"
 #include "opennr_rr/vk.hpp"
 #include "../../gpu/src/rr_device_chain_sizes.hpp"
 
@@ -55,6 +56,7 @@ struct Setup {
     VkPhysicalDeviceMaintenance5FeaturesKHR m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
     VkPhysicalDevicePipelineBinaryFeaturesKHR pbin{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
     uint32_t qfam = 0, qindex = 0;
+    bool shared_queue = false;
     bool binary_enabled = false;
     bool compute_full_subgroups_enabled = false;
     bool saw_unknown = false;
@@ -326,32 +328,49 @@ int prepare(VkPhysicalDevice phys, const VkDeviceCreateInfo* in, VkDeviceCreateI
                 pick = int(f), used = n;
             }
         if (pick < 0) {
-            why = "no queue family has a queue left for the runtime";
-            return -1;
-        }
-        st->qfam = uint32_t(pick), st->qindex = used;
-        st->prios.resize(st->queues.size() + 1);
-        bool bumped = false;
-        for (size_t i = 0; i < st->queues.size(); ++i) {
-            auto& q = st->queues[i];
-            st->prios[i].assign(q.pQueuePriorities, q.pQueuePriorities + q.queueCount);
-            if (q.queueFamilyIndex == st->qfam && !bumped) {
-                st->prios[i].push_back(*std::min_element(st->prios[i].begin(), st->prios[i].end()));
-                ++q.queueCount;
-                bumped = true;
+            bool has_unflagged_compute_queue = false;
+            for (const auto& q : st->queues) {
+                if (q.flags == 0 && q.queueCount > 0 && q.queueFamilyIndex < nq &&
+                    (qf[q.queueFamilyIndex].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+                    has_unflagged_compute_queue = true;
+                    break;
+                }
             }
-            q.pQueuePriorities = st->prios[i].data();
+            if (!has_unflagged_compute_queue) {
+                why = "no compute-capable queue family available for the runtime";
+                return -1;
+            }
+            // All compute queues are already claimed by the host (e.g., vkd3d-proton on RDNA4).
+            // Still inject extensions/features without altering queue create infos; the host must
+            // supply a concrete shared compute queue with queue_lock/queue_unlock at Create().
+            st->shared_queue = true;
+            st->qfam = ONR_RR_VK_QUEUE_SHARED;
+            st->qindex = ONR_RR_VK_QUEUE_SHARED;
+        } else {
+            st->qfam = uint32_t(pick), st->qindex = used;
+            st->prios.resize(st->queues.size() + 1);
+            bool bumped = false;
+            for (size_t i = 0; i < st->queues.size(); ++i) {
+                auto& q = st->queues[i];
+                st->prios[i].assign(q.pQueuePriorities, q.pQueuePriorities + q.queueCount);
+                if (q.queueFamilyIndex == st->qfam && !bumped) {
+                    st->prios[i].push_back(*std::min_element(st->prios[i].begin(), st->prios[i].end()));
+                    ++q.queueCount;
+                    bumped = true;
+                }
+                q.pQueuePriorities = st->prios[i].data();
+            }
+            if (!bumped) {
+                st->prios.back() = {0.5f};
+                VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+                q.queueFamilyIndex = st->qfam;
+                q.queueCount = 1;
+                q.pQueuePriorities = st->prios.back().data();
+                st->queues.push_back(q);
+            }
+            st->out.queueCreateInfoCount = uint32_t(st->queues.size());
+            st->out.pQueueCreateInfos = st->queues.data();
         }
-        if (!bumped) {
-            st->prios.back() = {0.5f};
-            VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-            q.queueFamilyIndex = st->qfam;
-            q.queueCount = 1;
-            q.pQueuePriorities = st->prios.back().data();
-            st->queues.push_back(q);
-        }
-        st->out.queueCreateInfoCount = uint32_t(st->queues.size());
-        st->out.pQueueCreateInfos = st->queues.data();
 
         st->exts.assign(in->ppEnabledExtensionNames, in->ppEnabledExtensionNames + in->enabledExtensionCount);
         add_ext_unique(st->exts, st->added, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);

@@ -3,6 +3,7 @@
 
 #include <vulkan/vulkan.h>
 #include <cstdint>
+#include <string>
 
 namespace openrr::pe {
 // Ensure vulkan-1.dll entry points are resolved (vulkan_lazy.c).
@@ -20,6 +21,8 @@ struct DeviceInfo {
     uint32_t queue_index = 0;
     bool prepared = false;
     bool has_fp8_ext = false;
+    bool shared_queue = false;
+    std::string prepare_error;
 };
 
 // Called inside hooked vkCreateDevice: runs OnrRrApi5::PrepareVkDevice + create + OnrRrApi5::FinishVkDevice.

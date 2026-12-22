@@ -190,6 +190,7 @@ public:
     bool init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8 = true);
     const std::string& last_init_error() const { return last_init_error_; }
     void destroy();
+    void stop_capture_writer(bool discard = false);
     bool cap_busy() const;
     void set_fast(bool fast) { fast_ = fast; }
     void set_kernels(const Kernels* k, bool fast) {

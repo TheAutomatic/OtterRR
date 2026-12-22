@@ -1855,6 +1855,10 @@ void main() {
             }
             precise float16_t ow = sk.w * omg;
             o.w = min(ow, 65504.0hf);
+#if DEC_HEAD
+            // dfn_out is 0 when the DFN image is not exported (as in onr_block_w1.glsl)
+            if (uint64_t(pc.dfn_out) != 0ul)
+#endif
             F16x4Buf(uint64_t(pc.dfn_out)).v[pi >> 2] = o;
 #if DEC_HEAD
             if (p.x < pc.out_w) {

@@ -28,6 +28,7 @@
 #include "opennr_rr/weights.hpp"
 #include "rr_pal_binary.hpp"
 #include "vk_host.hpp"
+#include "../../gpu/src/rr_device_chain_sizes.hpp"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -979,6 +980,15 @@ static int test_d3d12_gpu_and_engine() {
         }
         std::printf("[INFO] D3D12 Direct GPU initialized on %s (driver: %s)\n",
                     vk.info().name.c_str(), vk.info().driver_info.c_str());
+        if (vk.info().vendor == 0x1002) {
+            const std::string& dkey = d3d.driver_key_for_test();
+            if (dkey.rfind("pci 1002:", 0) != 0) {
+                std::fprintf(stderr, "FAIL: D3DKMT physical PCI ID missing from driver_key_: '%s'\n", dkey.c_str());
+                dev->Release();
+                return 1;
+            }
+            std::printf("[PASS] D3DKMT physical PCI ID in D3dDevice cache key: %s\n", dkey.c_str());
+        }
 
         wchar_t self_exe[MAX_PATH]{};
         std::filesystem::path bdir = "build/asi";
@@ -6833,6 +6843,204 @@ static int test_stage10_r2_fixes() {
                 std::printf("[PASS] [RADV] Simulated Mesa RADV PrepareVkDevice + RADV native ACO Create/Build\n");
             }
 
+            // 4b. [Issue #7] Vulkan 1.4.370 device chain sType 1000659000 (cooperativeMatrixMaintenance1) on PAGE_READONLY
+            {
+                static_assert(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT == 1000659000);
+                if (onr_host::pnext_struct_size(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT) !=
+                    sizeof(VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT)) {
+                    std::fprintf(stderr, "FAIL: [Issue #7] pnext_struct_size mismatch for cooperativeMatrixMaintenance1\n");
+                    vkDestroyInstance(inst, nullptr);
+                    return 1;
+                }
+                struct Maint1RoLayout {
+                    float prio;
+                    VkDeviceQueueCreateInfo qci;
+                    VkPhysicalDeviceVulkan12Features v12;
+                    VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT cmm1;
+                    VkDeviceCreateInfo dci;
+                };
+                static_assert(sizeof(Maint1RoLayout) <= 4096);
+                void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (!page) { vkDestroyInstance(inst, nullptr); return 1; }
+                auto* ro = static_cast<Maint1RoLayout*>(page);
+                memset(page, 0, 4096);
+                ro->prio = 1.0f;
+                ro->qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+                ro->qci.queueFamilyIndex = gfx;
+                ro->qci.queueCount = 1;
+                ro->qci.pQueuePriorities = &ro->prio;
+                ro->v12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+                ro->v12.bufferDeviceAddress = VK_FALSE;
+                ro->cmm1 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT, &ro->v12};
+                ro->dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &ro->cmm1};
+                ro->dci.queueCreateInfoCount = 1;
+                ro->dci.pQueueCreateInfos = &ro->qci;
+                DWORD old_p = 0;
+                VirtualProtect(page, 4096, PAGE_READONLY, &old_p);
+                std::vector<uint8_t> before(4096);
+                memcpy(before.data(), page, 4096);
+                VkDeviceCreateInfo out_ci{};
+                void* setup = nullptr;
+                const int32_t rc = api5.PrepareVkDevice(pd, &ro->dci, &out_ci, &setup);
+                bool found_cmm1_cloned = false;
+                if (rc == ONR_RR_OK) {
+                    for (const auto* n = static_cast<const VkBaseInStructure*>(out_ci.pNext); n; n = n->pNext) {
+                        if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT &&
+                            n != reinterpret_cast<const VkBaseInStructure*>(&ro->cmm1)) {
+                            found_cmm1_cloned = true;
+                            break;
+                        }
+                    }
+                }
+                const bool unchanged = memcmp(page, before.data(), 4096) == 0;
+                if (setup) api5.FinishVkDevice(setup, VK_NULL_HANDLE, nullptr, nullptr);
+                VirtualProtect(page, 4096, PAGE_READWRITE, &old_p);
+                VirtualFree(page, 0, MEM_RELEASE);
+                if (rc != ONR_RR_OK || !unchanged || !found_cmm1_cloned) {
+                    std::fprintf(stderr, "FAIL: [Issue #7] PrepareVkDevice rejected sType=1000659000, omitted clone, or mutated PAGE_READONLY (rc=%d unchanged=%d cloned=%d)\n",
+                                 rc, int(unchanged), int(found_cmm1_cloned));
+                    vkDestroyInstance(inst, nullptr);
+                    return 1;
+                }
+                std::printf("[PASS] [Issue #7] Vulkan 1.4.370 sType=1000659000 cloned cleanly on PAGE_READONLY\n");
+            }
+
+            // 4c. [Issue #8 Bug 1] Full-queue PrepareVkDevice enters shared-queue mode, injects extensions,
+            //     rejects Create without queue_lock, and succeeds with locked concrete compute queue.
+            {
+                uint32_t nqf = 0;
+                vkGetPhysicalDeviceQueueFamilyProperties(pd, &nqf, nullptr);
+                std::vector<VkQueueFamilyProperties> qfs(nqf);
+                vkGetPhysicalDeviceQueueFamilyProperties(pd, &nqf, qfs.data());
+                std::vector<std::vector<float>> prios;
+                std::vector<VkDeviceQueueCreateInfo> qcis;
+                uint32_t compute_fam = UINT32_MAX;
+                for (uint32_t f = 0; f < nqf; ++f) {
+                    if (!(qfs[f].queueFlags & VK_QUEUE_COMPUTE_BIT) || qfs[f].queueCount == 0) continue;
+                    if (compute_fam == UINT32_MAX || !(qfs[f].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                        if (compute_fam == UINT32_MAX || (qfs[compute_fam].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+                            compute_fam = f;
+                    }
+                    prios.emplace_back(qfs[f].queueCount, 1.0f);
+                }
+                size_t pi_idx = 0;
+                for (uint32_t f = 0; f < nqf; ++f) {
+                    if (!(qfs[f].queueFlags & VK_QUEUE_COMPUTE_BIT) || qfs[f].queueCount == 0) continue;
+                    VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+                    q.queueFamilyIndex = f;
+                    q.queueCount = qfs[f].queueCount;
+                    q.pQueuePriorities = prios[pi_idx++].data();
+                    qcis.push_back(q);
+                }
+                VkDeviceCreateInfo fci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+                fci.queueCreateInfoCount = uint32_t(qcis.size());
+                fci.pQueueCreateInfos = qcis.data();
+                VkDeviceCreateInfo fci_out{};
+                void* fsetup = nullptr;
+                const int32_t fp_rc = api5.PrepareVkDevice(pd, &fci, &fci_out, &fsetup);
+                bool has_cm_inj = false, has_wl_inj = false, has_f8_inj = false;
+                for (uint32_t ei = 0; ei < fci_out.enabledExtensionCount; ++ei) {
+                    const char* en = fci_out.ppEnabledExtensionNames[ei];
+                    if (std::strcmp(en, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) has_cm_inj = true;
+                    else if (std::strcmp(en, VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME) == 0) has_wl_inj = true;
+                    else if (std::strcmp(en, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME) == 0) has_f8_inj = true;
+                }
+                bool qcounts_unchanged = (fci_out.queueCreateInfoCount == qcis.size());
+                for (uint32_t qi = 0; qcounts_unchanged && qi < fci_out.queueCreateInfoCount; ++qi) {
+                    if (fci_out.pQueueCreateInfos[qi].queueFamilyIndex != qcis[qi].queueFamilyIndex ||
+                        fci_out.pQueueCreateInfos[qi].queueCount != qcis[qi].queueCount) {
+                        qcounts_unchanged = false;
+                    }
+                }
+                const bool expect_f8 = (rdna4_pd == pd);
+                if (fp_rc != ONR_RR_OK || !fsetup || !has_cm_inj || !has_wl_inj ||
+                    (expect_f8 && !has_f8_inj) || !qcounts_unchanged) {
+                    if (fsetup) api5.FinishVkDevice(fsetup, VK_NULL_HANDLE, nullptr, nullptr);
+                    std::fprintf(stderr, "FAIL: [Issue #8] full-queue PrepareVkDevice failed (rc=%d cm=%d wl=%d f8=%d/%d qc=%d)\n",
+                                 fp_rc, int(has_cm_inj), int(has_wl_inj), int(has_f8_inj), int(expect_f8), int(qcounts_unchanged));
+                    vkDestroyInstance(inst, nullptr);
+                    return 1;
+                }
+                VkDevice sdev = VK_NULL_HANDLE;
+                const VkResult scr = vkCreateDevice(pd, &fci_out, nullptr, &sdev);
+                uint32_t sf = 0, si = 0;
+                const int32_t ff_rc = api5.FinishVkDevice(fsetup, scr == VK_SUCCESS ? sdev : VK_NULL_HANDLE, &sf, &si);
+                if (scr != VK_SUCCESS || !sdev || ff_rc != ONR_RR_OK ||
+                    sf != ONR_RR_VK_QUEUE_SHARED || si != ONR_RR_VK_QUEUE_SHARED) {
+                    if (sdev) { OnrRrNotifyVkDeviceDestroyed(sdev); vkDestroyDevice(sdev, nullptr); }
+                    std::fprintf(stderr, "FAIL: [Issue #8] full-queue vkCreateDevice/FinishVkDevice failed (scr=%d ff=%d sf=%u si=%u)\n",
+                                 int(scr), ff_rc, sf, si);
+                    vkDestroyInstance(inst, nullptr);
+                    return 1;
+                }
+                // Negative check: passing ONR_RR_VK_QUEUE_SHARED without lock must fail cleanly.
+                const auto sq_log = (fs::temp_directory_path() / "openrr_unit_shared_queue.log").wstring();
+                {
+                    OnrRrVkDevice vkd_bad{sizeof vkd_bad, VK_API_VERSION_1_3, inst, pd, sdev, sf, si};
+                    OnrRrCreateInfo ci_bad{sizeof ci_bad, ONR_RR_MODE_FAST, nullptr, 64, 64, 64, 64,
+                                           dlssd.c_str(), nullptr, stage_data.c_str(), sq_log.c_str(),
+                                           ONR_RR_BACKEND_CHOICE_AUTO, &vkd_bad};
+                    void* bad_ctx = nullptr;
+                    const int32_t bad_rc = api.Create(&ci_bad, &bad_ctx);
+                    if (bad_ctx) api.Destroy(bad_ctx);
+                    if (bad_rc == ONR_RR_OK || bad_ctx != nullptr) {
+                        OnrRrNotifyVkDeviceDestroyed(sdev);
+                        vkDestroyDevice(sdev, nullptr);
+                        std::fprintf(stderr, "FAIL: [Issue #8] Create unexpectedly accepted ONR_RR_VK_QUEUE_SHARED\n");
+                        vkDestroyInstance(inst, nullptr);
+                        return 1;
+                    }
+                }
+                // Positive check (when dlssd is present): concrete compute queue with lock/unlock callbacks.
+                std::atomic<int> lock_calls{0}, unlock_calls{0};
+                bool sq_ready = true;
+                if (fs::exists(dlssd) && compute_fam != UINT32_MAX) {
+                    sq_ready = false;
+                    struct LockCounters { std::atomic<int>* locks; std::atomic<int>* unlocks; } lc{&lock_calls, &unlock_calls};
+                    OnrRrVkDevice vkd_ok{sizeof vkd_ok, VK_API_VERSION_1_3, inst, pd, sdev, compute_fam, 0};
+                    vkd_ok.queue_user = &lc;
+                    vkd_ok.queue_lock = [](void* u) -> int32_t {
+                        static_cast<LockCounters*>(u)->locks->fetch_add(1, std::memory_order_relaxed);
+                        return ONR_RR_OK;
+                    };
+                    vkd_ok.queue_unlock = [](void* u) {
+                        static_cast<LockCounters*>(u)->unlocks->fetch_add(1, std::memory_order_relaxed);
+                    };
+                    OnrRrCreateInfo ci_ok{sizeof ci_ok, ONR_RR_MODE_FAST, nullptr, 64, 64, 64, 64,
+                                          dlssd.c_str(), nullptr, stage_data.c_str(), sq_log.c_str(),
+                                          ONR_RR_BACKEND_CHOICE_AUTO, &vkd_ok};
+                    void* sctx = nullptr;
+                    if (api.Create(&ci_ok, &sctx) == ONR_RR_OK && sctx) {
+                        for (int t = 0; t < 300; ++t) {
+                            OnrRrInfo inf{sizeof inf};
+                            api.GetInfo(sctx, &inf);
+                            if (inf.state == ONR_RR_STATE_READY) { sq_ready = true; break; }
+                            if (inf.state == ONR_RR_STATE_FAILED) break;
+                            Sleep(25);
+                        }
+                        api.Destroy(sctx);
+                    }
+                }
+                vkDeviceWaitIdle(sdev);
+                OnrRrNotifyVkDeviceDestroyed(sdev);
+                vkDestroyDevice(sdev, nullptr);
+                { std::error_code ec_rm; fs::remove(sq_log, ec_rm); }
+                const int got_locks = lock_calls.load(std::memory_order_acquire);
+                const int got_unlocks = unlock_calls.load(std::memory_order_acquire);
+                if (!sq_ready || (fs::exists(dlssd) && (got_locks == 0 || got_locks != got_unlocks))) {
+                    std::fprintf(stderr, "FAIL: [Issue #8] shared-queue Create failed (ready=%d lock=%d unlock=%d)\n",
+                                 int(sq_ready), got_locks, got_unlocks);
+                    vkDestroyInstance(inst, nullptr);
+                    return 1;
+                }
+                if (fs::exists(dlssd) && compute_fam != UINT32_MAX) {
+                    std::printf("[PASS] [Issue #8] Full-queue PrepareVkDevice shared mode + locked compute queue Create (locks=%d)\n",
+                                got_locks);
+                } else {
+                    std::printf("[PASS] [Issue #8] Full-queue PrepareVkDevice shared mode (locked Create skipped: nvngx_dlssd.dll absent)\n");
+                }
+            }
+
             // 5. [P1-1] Missing Fast-mode _lx / _lt SPV must never report READY or partial fallback
             if (fs::exists(dlssd)) {
                 const auto iso_root = fs::temp_directory_path() / "openrr_unit_p1_1_iso";
@@ -9787,6 +9995,7 @@ struct OnrTestFrameDiag {
     int dm_view = 0;
     int network = 0;
     uint64_t out16_bytes = 0;
+    int reset = 0;
 };
 extern "C" void onr_test_log_vram_retirement(const wchar_t* path);
 extern "C" int onr_test_last_ran_ingest(void* context);
@@ -12001,10 +12210,311 @@ static int test_batch2_perf_audit_fixes() try {
         }
         std::printf("[PASS] Audit #4: Vulkan narrow SSS/DM/TL direct views match copy bit-for-bit; DM invert/scale & DOF/RESP gated\n");
     }
+
+    // 3. OpenRR 0.2.1 ports: synthetic recording_view (view==0), required-guide format refusal, and tiny <= 16px bypass
+    {
+        _putenv_s("ONR_RR_SMALL_VIEWS", "1");
+        onr_test_set_no_direct_guides(0);
+        onr_test_set_force_pack_out16(0);
+        const auto log_p = (bdir / "openrr021-vk.log").wstring();
+        OnrRrVkDevice vkd{sizeof vkd, VK_API_VERSION_1_3, vkfx.inst, vkfx.pd, vkfx.dev, vkfx.rf, vkfx.ri};
+        OnrRrCreateInfo ci{sizeof ci};
+        ci.max_render_width = 64; ci.max_render_height = 64;
+        ci.output_width = 64; ci.output_height = 64;
+        ci.dlssd_path = w_onrw.c_str();
+        ci.data_dir = w_data.c_str();
+        ci.log_path = log_p.c_str();
+        ci.backend = ONR_RR_BACKEND_CHOICE_AUTO;
+        ci.vk_device = &vkd;
+        void* ctx = nullptr;
+        if (api.Create(&ci, &ctx) != ONR_RR_OK || !ctx) {
+            std::fprintf(stderr, "FAIL: OpenRR 0.2.1 RecordVk Create failed\n");
+            return 1;
+        }
+        struct CtxGuard {
+            OnrRrApi& a; void* c; std::wstring l;
+            ~CtxGuard() { a.Destroy(c); std::error_code ec; std::filesystem::remove(l, ec); }
+        } cg{api, ctx, log_p};
+
+        std::unique_ptr<VkTestImg> im_col, im_mv, im_out, im_sss;
+        const VkImageUsageFlags in_u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        const VkImageUsageFlags out_u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (!mk_img(64, 64, VK_FORMAT_R16G16B16A16_SFLOAT, in_u, im_col) ||
+            !mk_img(64, 64, VK_FORMAT_R16G16_SFLOAT, in_u, im_mv) ||
+            !mk_img(64, 64, VK_FORMAT_R16G16B16A16_SFLOAT, out_u, im_out) ||
+            !mk_img(64, 64, VK_FORMAT_R32_SFLOAT, in_u, im_sss))
+            return 1;
+        const auto pat_c = make_rgba16f_pattern(64, 64, 3);
+        const auto pat_m = make_rg16f_mv(64, 64);
+        const std::vector<uint16_t> pat_z(size_t(64) * 64 * 4, 0);
+        const std::vector<uint32_t> pat_s(size_t(64) * 64, 0x3f000000u);
+        if (!upload_img(*im_col, pat_c.data(), pat_c.size() * 2) ||
+            !upload_img(*im_mv, pat_m.data(), pat_m.size() * 2) ||
+            !upload_img(*im_out, pat_z.data(), pat_z.size() * 2) ||
+            !upload_img(*im_sss, pat_s.data(), pat_s.size() * 4))
+            return 1;
+
+        // Leave caller descriptors with view == 0 to exercise Device::recording_view().
+        OnrRrVkImage col_nv = im_col->desc; col_nv.view = 0;
+        OnrRrVkImage mv_nv = im_mv->desc;   mv_nv.view = 0;
+        OnrRrVkImage out_nv = im_out->desc; out_nv.view = 0;
+        OnrRrVkImage sss_nv = im_sss->desc; sss_nv.view = 0;
+
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = vkfx.cpool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(vkfx.dev, &cai, &cb) != VK_SUCCESS) return 1;
+        struct CbGuard {
+            VkDevice dev;
+            VkQueue queue;
+            VkCommandPool pool;
+            VkCommandBuffer cb;
+            bool pending = false;
+            ~CbGuard() {
+                if (pending) (void)vkQueueWaitIdle(queue);
+                if (cb) vkFreeCommandBuffers(dev, pool, 1, &cb);
+            }
+        } cb_guard{vkfx.dev, vkfx.queue, vkfx.cpool, cb, false};
+        OnrRrNotifyVkCommandBuffersAllocated(vkfx.dev, vkfx.cpool, 1, reinterpret_cast<void* const*>(&cb));
+
+        auto make_fr = [&](uint32_t rw, uint32_t rh, uint32_t flags_in) {
+            OnrRrFrame fr{};
+            fr.size = sizeof fr; fr.render_width = rw; fr.render_height = rh;
+            fr.mv_scale_x = float(rw); fr.mv_scale_y = float(rh);
+            fr.flags = flags_in;
+            for (int k = 0; k < 16; ++k) fr.world_to_view[k] = fr.view_to_clip[k] = (k % 5 == 0) ? 1.0f : 0.0f;
+            fr.color = {&col_nv, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+            fr.diffuse_albedo = fr.specular_albedo = fr.normals = fr.roughness = fr.depth = fr.color;
+            fr.motion = {&mv_nv, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+            fr.output = {&out_nv, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+            return fr;
+        };
+        auto submit_rc = [&](const OnrRrFrame& fr, bool submit) -> int32_t {
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return ONR_RR_FAILED;
+            const int32_t rc = api5.RecordVk(ctx, &fr, cb);
+            if (vkEndCommandBuffer(cb) != VK_SUCCESS) return ONR_RR_FAILED;
+            if (rc == ONR_RR_OK && submit) {
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+                if (vkQueueSubmit(vkfx.queue, 1, &si, vkfx.fence) != VK_SUCCESS) return ONR_RR_FAILED;
+                cb_guard.pending = true;
+                if (vkWaitForFences(vkfx.dev, 1, &vkfx.fence, VK_TRUE, 10ull * 1000 * 1000 * 1000) != VK_SUCCESS) return ONR_RR_FAILED;
+                cb_guard.pending = false;
+                if (vkResetFences(vkfx.dev, 1, &vkfx.fence) != VK_SUCCESS) return ONR_RR_FAILED;
+            }
+            if (vkResetCommandBuffer(cb, 0) != VK_SUCCESS) return ONR_RR_FAILED;
+            OnrRrNotifyVkCommandBufferReset(cb);
+            return rc;
+        };
+
+        OnrRrInfo inf{sizeof inf};
+        for (int k = 0; k < 1500; ++k) {
+            if (submit_rc(make_fr(64, 64, ONR_RR_FRAME_RESET), true) != ONR_RR_OK) {
+                std::fprintf(stderr, "FAIL: OpenRR 0.2.1 recording_view warmup RecordVk failed\n");
+                return 1;
+            }
+            api.GetInfo(ctx, &inf);
+            if (inf.state == ONR_RR_STATE_READY || inf.state == ONR_RR_STATE_FAILED) break;
+            Sleep(10);
+        }
+        if (inf.state != ONR_RR_STATE_READY) {
+            std::fprintf(stderr, "FAIL: OpenRR 0.2.1 context did not reach READY (state=%u msg=%s)\n", inf.state, inf.message);
+            return 1;
+        }
+        // Synthetic views must preserve 1 sweep per steady-state frame and enable direct_in + direct_out.
+        uint64_t prev_sw = onr_test_vk_sweep_count(ctx);
+        for (int f = 0; f < 4; ++f) {
+            if (submit_rc(make_fr(64, 64, 0), true) != ONR_RR_OK) {
+                std::fprintf(stderr, "FAIL: OpenRR 0.2.1 recording_view steady-state RecordVk failed\n");
+                return 1;
+            }
+            const uint64_t cur_sw = onr_test_vk_sweep_count(ctx);
+            if (f >= 1 && cur_sw - prev_sw != 1) {
+                std::fprintf(stderr, "FAIL: OpenRR 0.2.1 recording_view caused %llu sweeps (expected 1)\n",
+                             static_cast<unsigned long long>(cur_sw - prev_sw));
+                return 1;
+            }
+            prev_sw = cur_sw;
+        }
+        OnrTestFrameDiag nv_diag{};
+        OnrRrDirectStatus dst{sizeof dst};
+        onr_test_get_last_frame_diag(ctx, &nv_diag);
+        OnrRrGetDirectStatus(ctx, &dst);
+        std::vector<uint8_t> nv_px;
+        const bool rb_ok = readback_img(*im_out, nv_px);
+        bool any_nz = false;
+        for (size_t i = 0; i + 1 < nv_px.size(); i += 2) {
+            uint16_t v = 0; std::memcpy(&v, nv_px.data() + i, 2);
+            if (v != 0) { any_nz = true; break; }
+        }
+        if (!rb_ok || !any_nz || !nv_diag.network || !nv_diag.direct_in || !nv_diag.direct_out ||
+            dst.direct_in_views_mask == 0 || col_nv.view != 0 || mv_nv.view != 0 || out_nv.view != 0) {
+            std::fprintf(stderr, "FAIL: OpenRR 0.2.1 recording_view check failed (rb=%d nz=%d net=%d din=%d dout=%d mask=0x%x mutated=%d)\n",
+                         int(rb_ok), int(any_nz), nv_diag.network, nv_diag.direct_in, nv_diag.direct_out,
+                         dst.direct_in_views_mask, int(col_nv.view != 0 || mv_nv.view != 0 || out_nv.view != 0));
+            return 1;
+        }
+        std::printf("[PASS] OpenRR 0.2.1: synthetic recording_view enables direct in/out with view==0, 1 sweep/frame, caller immutable\n");
+
+        // Required guide format refusal (diffuse_albedo, normals) vs optional guide skip (sss_guide).
+        char err[512]{};
+        for (uint32_t bad_fmt : {uint32_t(60), uint32_t(0)}) {
+            OnrRrVkImage bad_alb = col_nv; bad_alb.format = bad_fmt;
+            OnrRrFrame fa = make_fr(64, 64, 0);
+            fa.diffuse_albedo.resource = &bad_alb;
+            const int32_t rca = submit_rc(fa, false);
+            api.GetLastError(err, sizeof err);
+            if (rca != ONR_RR_UNSUPPORTED || !std::strstr(err, "which is not read")) {
+                std::fprintf(stderr, "FAIL: diffuse_albedo bad VkFormat=%u returned rc=%d err='%s'\n", bad_fmt, rca, err);
+                return 1;
+            }
+            OnrRrVkImage bad_nrm = col_nv; bad_nrm.format = bad_fmt;
+            OnrRrFrame fn = make_fr(64, 64, 0);
+            fn.normals.resource = &bad_nrm;
+            const int32_t rcn = submit_rc(fn, false);
+            api.GetLastError(err, sizeof err);
+            if (rcn != ONR_RR_UNSUPPORTED || !std::strstr(err, "which is not read")) {
+                std::fprintf(stderr, "FAIL: normals bad VkFormat=%u returned rc=%d err='%s'\n", bad_fmt, rcn, err);
+                return 1;
+            }
+            OnrRrVkImage bad_sss = sss_nv; bad_sss.format = bad_fmt;
+            OnrRrFrame fs = make_fr(64, 64, 0);
+            fs.sss_guide = {&bad_sss, VK_IMAGE_LAYOUT_GENERAL, 0, 0};
+            const int32_t rcs = submit_rc(fs, true);
+            if (rcs != ONR_RR_OK) {
+                std::fprintf(stderr, "FAIL: optional sss_guide bad VkFormat=%u unexpectedly refused rc=%d\n", bad_fmt, rcs);
+                return 1;
+            }
+        }
+        {
+            OnrRrVkImage bad_null = col_nv;
+            bad_null.image = 0;
+            OnrRrFrame fn = make_fr(64, 64, 0);
+            fn.diffuse_albedo.resource = &bad_null;
+            const int32_t rcn = submit_rc(fn, false);
+            api.GetLastError(err, sizeof err);
+            if (rcn != ONR_RR_UNSUPPORTED || !std::strstr(err, "null Vulkan image or zero extent")) {
+                std::fprintf(stderr, "FAIL: diffuse_albedo null VkImage returned rc=%d err='%s'\n", rcn, err);
+                return 1;
+            }
+        }
+        std::printf("[PASS] OpenRR 0.2.1: unsupported VkFormat and null VkImage refused on required guides, optional skipped\n");
+
+        // Tiny <= 16px render (both axes and single axis) bypasses the network and resumes cleanly at 64x64.
+        if (submit_rc(make_fr(16, 16, 0), true) != ONR_RR_OK) {
+            std::fprintf(stderr, "FAIL: tiny 16x16 RecordVk failed\n");
+            return 1;
+        }
+        OnrTestFrameDiag tiny_diag{};
+        onr_test_get_last_frame_diag(ctx, &tiny_diag);
+        if (tiny_diag.network != 0) {
+            std::fprintf(stderr, "FAIL: tiny 16x16 render did not bypass network (network=%d)\n", tiny_diag.network);
+            return 1;
+        }
+        if (submit_rc(make_fr(16, 64, ONR_RR_FRAME_RESET), true) != ONR_RR_OK) {
+            std::fprintf(stderr, "FAIL: tiny 16x64 RecordVk failed\n");
+            return 1;
+        }
+        OnrTestFrameDiag tiny_axis_diag{};
+        onr_test_get_last_frame_diag(ctx, &tiny_axis_diag);
+        if (tiny_axis_diag.network != 0) {
+            std::fprintf(stderr, "FAIL: tiny 16x64 render did not bypass network (network=%d)\n", tiny_axis_diag.network);
+            return 1;
+        }
+        if (submit_rc(make_fr(64, 64, 0), true) != ONR_RR_OK) {
+            std::fprintf(stderr, "FAIL: resuming 64x64 RecordVk after tiny frame failed\n");
+            return 1;
+        }
+        OnrTestFrameDiag resume_diag{};
+        onr_test_get_last_frame_diag(ctx, &resume_diag);
+        if (resume_diag.network == 0 || resume_diag.reset == 0) {
+            std::fprintf(stderr, "FAIL: 64x64 render after tiny frame did not resume network with deferred reset (net=%d reset=%d)\n",
+                         resume_diag.network, resume_diag.reset);
+            return 1;
+        }
+        if (submit_rc(make_fr(64, 64, 0), true) != ONR_RR_OK) {
+            std::fprintf(stderr, "FAIL: steady 64x64 RecordVk after resumed frame failed\n");
+            return 1;
+        }
+        OnrTestFrameDiag steady_diag{};
+        onr_test_get_last_frame_diag(ctx, &steady_diag);
+        if (steady_diag.network == 0 || steady_diag.reset != 0) {
+            std::fprintf(stderr, "FAIL: deferred reset stuck across steady 64x64 frame (net=%d reset=%d)\n",
+                         steady_diag.network, steady_diag.reset);
+            return 1;
+        }
+        std::printf("[PASS] OpenRR 0.2.1: tiny 16x16/16x64 bypasses network, preserves reset, and resumes cleanly at 64x64\n");
+    }
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: test_batch2_perf_audit_fixes exception: %s\n", e.what());
     return 1;
+}
+
+static int test_wine_radv_spoof_classifier() {
+    auto expect = [](const char* label, const onr::WineRadvSpoofProbe& p, bool want_radv,
+                     onr::arch::GpuArch want_arch) -> bool {
+        onr::arch::GpuArch got_arch = onr::arch::GpuArch::Unknown;
+        const bool got = onr::classify_spoofed_wine_radv(p, &got_arch);
+        if (got != want_radv || (want_radv && got_arch != want_arch)) {
+            std::fprintf(stderr, "FAIL: [Issue #8] classify_spoofed_wine_radv(%s) got=(%d,%s) want=(%d,%s)\n",
+                         label, int(got), onr::arch::arch_name(got_arch),
+                         int(want_radv), onr::arch::arch_name(want_arch));
+            return false;
+        }
+        return true;
+    };
+    bool ok = true;
+    ok &= expect("windows_non_wine", {false, 0x10de, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, 32, 64, true, true},
+                 false, onr::arch::GpuArch::Unknown);
+    ok &= expect("wine_real_nvidia", {true, 0x10de, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, 32, 32, true, true},
+                 false, onr::arch::GpuArch::Unknown);
+    ok &= expect("wine_real_intel", {true, 0x8086, VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, false, 8, 32, true, false},
+                 false, onr::arch::GpuArch::Unknown);
+    ok &= expect("wine_amd_open_source", {true, 0x1002, VK_DRIVER_ID_AMD_OPEN_SOURCE, true, 32, 64, true, true},
+                 false, onr::arch::GpuArch::Unknown);
+    ok &= expect("wine_already_radv", {true, 0x1002, VK_DRIVER_ID_MESA_RADV, true, 32, 64, true, true},
+                 false, onr::arch::GpuArch::Unknown);
+    ok &= expect("wine_spoofed_rx9070xt", {true, 0x10de, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, 32, 64, true, true},
+                 true, onr::arch::GpuArch::Rdna4);
+    ok &= expect("wine_spoofed_rx7900xt", {true, 0x10de, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, 32, 64, true, false},
+                 true, onr::arch::GpuArch::Rdna3);
+    ok &= expect("wine_spoofed_rdna2_igpu", {true, 0x10de, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, 32, 64, false, false},
+                 true, onr::arch::GpuArch::Unknown);
+    ok &= expect("wine_intel_mesa_anv", {true, 0x8086, VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, true, 32, 64, true, false},
+                 false, onr::arch::GpuArch::Unknown);
+    ok &= expect("wine_mesa_nvk", {true, 0x10de, VK_DRIVER_ID_MESA_NVK, true, 32, 64, true, true},
+                 false, onr::arch::GpuArch::Unknown);
+    ok &= expect("wine_mesa_llvmpipe", {true, 0x10005, VK_DRIVER_ID_MESA_LLVMPIPE, true, 32, 64, false, false},
+                 false, onr::arch::GpuArch::Unknown);
+    if (!ok) return 1;
+    std::printf("[PASS] [Issue #8] classify_spoofed_wine_radv 11-case matrix\n");
+    return 0;
+}
+
+static int test_radv_aco_set_wave() {
+    auto expect = [](const char* stem, uint32_t want) -> bool {
+        const uint32_t got = onr::radv_aco_set_wave(stem);
+        if (got != want) {
+            std::fprintf(stderr, "FAIL: radv_aco_set_wave(%s) got %u want %u\n", stem, got, want);
+            return false;
+        }
+        return true;
+    };
+    bool ok = true;
+    for (const char* s : {"post_f_lt", "post_f_lx", "post_dlt_f_lt", "post_dlt_f_lx",
+                          "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx", "d3d_enc0_attr_f_w_lt", "d3d_enc0_attr_f_w_lx",
+                          "d3d_enc0_attr_f_k32steady_lt", "d3d_downsample_lt", "d3d_downsample_tl_lt",
+                          "d3d_ae", "pooled_history2_lt", "downsample_lt"}) {
+        ok &= expect(s, 64u);
+    }
+    for (const char* s : {"enc0_stage_32_64_f_lt", "dec_head_32_64_f_hfa_lt", "enc_slim_1p_4w_lt", "post_f"}) {
+        ok &= expect(s, 32u);
+    }
+    if (!ok) return 1;
+    std::printf("[PASS] OpenRR 0.2.1: radv_aco_set_wave Wave64/Wave32 table\n");
+    return 0;
 }
 
 int main() {
@@ -12203,6 +12713,8 @@ int main() {
     }
     if (test_batch1_perf_audit_fixes() != 0) return 1;
     if (test_batch2_perf_audit_fixes() != 0) return 1;
+    if (test_wine_radv_spoof_classifier() != 0) return 1;
+    if (test_radv_aco_set_wave() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;
 }

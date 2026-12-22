@@ -572,6 +572,7 @@ struct Engine::CapIo {
     uint32_t gpu_pending = 0;
     uint32_t io_pending = 0;
     bool stop = false;
+    bool discard = false;
     bool recording = false;
     bool io_error = false;
     bool io_error_logged = false;
@@ -2099,6 +2100,26 @@ void Engine::cap_init() {
     cap_debug_log(msg);
 }
 
+void Engine::stop_capture_writer(bool discard) {
+    if (!cap_.enabled || !cap_.io) return;
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lock(cap_.io->mutex);
+        cap_.io->recording = false;
+        cap_.io->stop = true;
+        if (discard) {
+            cap_.io->discard = true;
+            cap_.io->q_head = 0;
+            cap_.io->q_tail = 0;
+            cap_.io->q_count = 0;
+            cap_.io->io_pending = 0;
+        }
+        to_join = std::move(cap_.io->writer);
+    }
+    cap_.io->cv.notify_all();
+    if (to_join.joinable()) to_join.join();
+}
+
 void Engine::cap_destroy() {
     if (!cap_.enabled) return;
     if (cap_.io) {
@@ -2106,16 +2127,7 @@ void Engine::cap_destroy() {
         cap_.io->recording = false;
     }
     cap_drain_ready(true);
-    if (cap_.io) {
-        std::thread to_join;
-        {
-            std::lock_guard<std::mutex> lock(cap_.io->mutex);
-            cap_.io->stop = true;
-            to_join = std::move(cap_.io->writer);
-        }
-        cap_.io->cv.notify_all();
-        if (to_join.joinable()) to_join.join();
-    }
+    stop_capture_writer();
     cap_maybe_report_clip();
     for (uint32_t i = 0; i < kCapRing; ++i) {
         auto& s = cap_.ring[i];
@@ -2251,7 +2263,7 @@ void Engine::cap_writer_loop() {
         {
             std::unique_lock<std::mutex> lock(cap_.io->mutex);
             cap_.io->cv.wait(lock, [&] { return cap_.io->q_count > 0 || cap_.io->stop; });
-            if (cap_.io->q_count == 0 && cap_.io->stop) return;
+            if (cap_.io->discard || (cap_.io->q_count == 0 && cap_.io->stop)) return;
             idx = cap_.io->queue[cap_.io->q_head];
             cap_.io->q_head = (cap_.io->q_head + 1u) % kCapRing;
             --cap_.io->q_count;

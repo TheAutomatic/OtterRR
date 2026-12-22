@@ -634,7 +634,7 @@ struct TabState {
         bool more_presets = bool_val(get_opt("MorePresets", "false"), false);
         const int32_t current_level = (mode_idx == 0) ? -1 : preset_level;
 
-        // Unified preset selector: 4 core presets by default (Full, Balanced, Ultra Performance, v2.0 (Exp));
+        // Unified preset selector: 4 core presets by default (Full, Balanced, Ultra Performance, v2.0 (Not Recommended));
         // enable "More Presets" to reveal Fidelity, Quality, and Performance (existing INI choices stay visible).
         int32_t slot_levels[7]{};
         const char* preset_items[7]{};
@@ -652,7 +652,7 @@ struct TabState {
         add_slot(2, tr("Balanced (Default)"), !preset_probe.balanced_ok);
         if (more_presets || current_level == 3) add_slot(3, tr("Performance"), !preset_probe.performance_ok);
         add_slot(4, tr("Ultra Performance"), false);
-        add_slot(5, tr("v2.0 (Exp)"), !preset_probe.v2_ok);
+        add_slot(5, tr("v2.0 (Not Recommended)"), !preset_probe.v2_ok);
 
         int32_t combo_idx = 0;
         for (int32_t i = 0; i < item_count; ++i) {
@@ -669,13 +669,13 @@ struct TabState {
             }
             trigger_reinit = true;
         }
-        g_api->ItemTooltip(tr("Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM on RDNA4. v2.0 (Exp): extreme-speed experimental model on RDNA4 (lower visual quality than Ultra Performance). Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."));
+        g_api->ItemTooltip(tr("Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM. v2.0 (Not Recommended): experimental speed-focused model with noticeably lower visual quality than Ultra Performance. Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."));
         if (g_api->Checkbox(tr_id(tr("More Presets"), "##rr_more_presets"), &more_presets)) {
             set_opt("MorePresets", more_presets ? "true" : "false");
         }
         g_api->ItemTooltip(tr("Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."));
         if (current_level == 5 && !preset_probe.v2_ok && !preset_probe.v2_reason.empty()) {
-            g_api->TextDisabled(fmt(tr("v2.0 (Exp) preset unavailable: %s"), preset_probe.v2_reason.c_str()).c_str());
+            g_api->TextDisabled(fmt(tr("v2.0 (Not Recommended) preset unavailable: %s"), preset_probe.v2_reason.c_str()).c_str());
         }
         if ((!preset_probe.balanced_ok || !preset_probe.performance_ok) && !preset_probe.reason.empty()) {
             g_api->TextDisabled(fmt(tr("Some performance presets unavailable: %s"), preset_probe.reason.c_str()).c_str());
@@ -696,7 +696,7 @@ struct TabState {
                 tr("Balanced"),
                 tr("Performance"),
                 tr("Ultra Performance"),
-                tr("v2.0 (Exp)"),
+                tr("v2.0 (Not Recommended)"),
             };
             if (st.fast_mode == 0) {
                 g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Fidelity (Best Quality)")).c_str());

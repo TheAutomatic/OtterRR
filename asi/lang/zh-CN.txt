@@ -249,22 +249,22 @@ msgstr "未在 OtterRR\\lang\\fonts 或系统字体目录找到可用的中文�
 msgid "Could not write OptiScaler.ini. Check file permissions."
 msgstr "无法写入 OptiScaler.ini，请检查文件权限。"
 
-msgid "v2.0 (Exp)"
-msgstr "v2.0（实验）"
+msgid "v2.0 (Not Recommended)"
+msgstr "v2.0（仅实验）"
 
 
 msgid "More Presets"
 msgstr "更多预设"
 
 
-msgid "v2.0 (Exp) preset unavailable: %s"
-msgstr "v2.0（实验）预设不可用：%s"
+msgid "v2.0 (Not Recommended) preset unavailable: %s"
+msgstr "v2.0（仅实验）预设不可用：%s"
 
 msgid "Fidelity (Best Quality)"
 msgstr "高保真（最佳画质）"
 
-msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM on RDNA4. v2.0 (Exp): extreme-speed experimental model on RDNA4 (lower visual quality than Ultra Performance). Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
-msgstr "高保真（最佳画质）：完整未裁剪参考内核，画质最高、开销最大。完整：快速管线基准（+0 MB 显存）。平衡（默认）：画质与速度的推荐平衡（+0 MB 显存）。超性能：RDNA4 高速低显存档。v2.0（实验）：RDNA4 极限提速实验模型（画质低于超性能）。勾选下方“更多预设”可显示高保真（最佳画质）、质量与性能档。"
+msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM. v2.0 (Not Recommended): experimental speed-focused model with noticeably lower visual quality than Ultra Performance. Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
+msgstr "高保真（最佳画质）：完整未裁剪参考内核，画质最高、开销最大。完整：快速管线基准（+0 MB 显存）。平衡（默认）：画质与速度的推荐平衡（+0 MB 显存）。超性能：高速低显存档。v2.0（仅实验）：实验性极限提速模型，画质明显低于超性能，不推荐日常使用。勾选下方“更多预设”可显示高保真（最佳画质）、质量与性能档。"
 
 msgid "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
 msgstr "在上方下拉菜单中显示额外预设（高保真（最佳画质）、质量、性能）。"

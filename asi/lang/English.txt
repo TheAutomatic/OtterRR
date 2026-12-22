@@ -105,14 +105,14 @@ msgstr "Performance"
 msgid "Ultra Performance"
 msgstr "Ultra Performance"
 
-msgid "v2.0 (Exp)"
-msgstr "v2.0 (Exp)"
+msgid "v2.0 (Not Recommended)"
+msgstr "v2.0 (Not Recommended)"
 
 msgid "Performance Preset"
 msgstr "Performance Preset"
 
-msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM on RDNA4. v2.0 (Exp): extreme-speed experimental model on RDNA4 (lower visual quality than Ultra Performance). Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
-msgstr "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM on RDNA4. v2.0 (Exp): extreme-speed experimental model on RDNA4 (lower visual quality than Ultra Performance). Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
+msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM. v2.0 (Not Recommended): experimental speed-focused model with noticeably lower visual quality than Ultra Performance. Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
+msgstr "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM. v2.0 (Not Recommended): experimental speed-focused model with noticeably lower visual quality than Ultra Performance. Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
 
 msgid "More Presets"
 msgstr "More Presets"
@@ -120,8 +120,8 @@ msgstr "More Presets"
 msgid "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
 msgstr "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
 
-msgid "v2.0 (Exp) preset unavailable: %s"
-msgstr "v2.0 (Exp) preset unavailable: %s"
+msgid "v2.0 (Not Recommended) preset unavailable: %s"
+msgstr "v2.0 (Not Recommended) preset unavailable: %s"
 
 msgid "Some performance presets unavailable: %s"
 msgstr "Some performance presets unavailable: %s"

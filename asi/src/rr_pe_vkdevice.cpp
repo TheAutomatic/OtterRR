@@ -37,14 +37,16 @@ VkResult create_with_runtime(PFN_vkCreateDevice create, VkInstance instance, uin
     VkDeviceCreateInfo patched{};
     void* setup = nullptr;
     bool prepared = false;
+    std::string prepare_err;
     if (has_api5 && info) {
         if (api5.PrepareVkDevice(physical, info, &patched, &setup) == ONR_RR_OK && setup) {
             prepared = true;
-            log("[OtterRR] Vulkan: PrepareVkDevice added runtime extensions/features/queue (%u extensions, %u queue families)",
+            log("[OtterRR] Vulkan: PrepareVkDevice prepared device create info (%u extensions, %u queue families)",
                 patched.enabledExtensionCount, patched.queueCreateInfoCount);
         } else {
             char err[256]{};
             if (api5.v4.v3.v2.v1.GetLastError) api5.v4.v3.v2.v1.GetLastError(err, sizeof err);
+            prepare_err = err;
             log("[OtterRR] Vulkan: PrepareVkDevice left device as game asked (%s)", err);
         }
     }
@@ -61,21 +63,33 @@ VkResult create_with_runtime(PFN_vkCreateDevice create, VkInstance instance, uin
     const bool patched_has_fp8 = prepared && has_ext_in_create_info(&patched, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
     VkResult r = create(physical, prepared ? &patched : info, allocator, out);
     uint32_t qfam = 0, qidx = 0;
+    bool shared_q = false;
     bool has_fp8_ext = prepared ? patched_has_fp8 : has_ext_in_create_info(info, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
     if (prepared) {
         if (r != VK_SUCCESS) {
             api5.FinishVkDevice(setup, nullptr, nullptr, nullptr);
             setup = nullptr;
             prepared = false;
+            prepare_err = "vkCreateDevice with runtime features failed (" + std::to_string(int(r)) + ")";
             has_fp8_ext = has_ext_in_create_info(info, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
             log("[OtterRR] Vulkan: vkCreateDevice with runtime features failed (%d); retrying as the game asked", int(r));
             r = create(physical, info, allocator, out);
         } else {
             const int32_t frc = api5.FinishVkDevice(setup, out ? *out : nullptr, &qfam, &qidx);
             setup = nullptr;
-            if (frc != ONR_RR_OK) prepared = false;
-            else log("[OtterRR] Vulkan: FinishVkDevice succeeded (device %p, queue family %u index %u)",
-                     out ? static_cast<void*>(*out) : nullptr, qfam, qidx);
+            if (frc != ONR_RR_OK) {
+                prepared = false;
+                prepare_err = "FinishVkDevice failed (" + std::to_string(int(frc)) + ")";
+            } else {
+                shared_q = (qfam == ONR_RR_VK_QUEUE_SHARED || qidx == ONR_RR_VK_QUEUE_SHARED);
+                if (shared_q) {
+                    log("[OtterRR] Vulkan: FinishVkDevice succeeded (device %p, shared queue mode - no spare queue left)",
+                        out ? static_cast<void*>(*out) : nullptr);
+                } else {
+                    log("[OtterRR] Vulkan: FinishVkDevice succeeded (device %p, queue family %u index %u)",
+                        out ? static_cast<void*>(*out) : nullptr, qfam, qidx);
+                }
+            }
         }
     }
 
@@ -89,6 +103,8 @@ VkResult create_with_runtime(PFN_vkCreateDevice create, VkInstance instance, uin
         di.queue_index = qidx;
         di.prepared = prepared;
         di.has_fp8_ext = has_fp8_ext;
+        di.shared_queue = prepared && shared_q;
+        di.prepare_error = prepared ? std::string() : prepare_err;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             g_devices.erase(std::remove_if(g_devices.begin(), g_devices.end(),

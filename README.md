@@ -31,7 +31,7 @@
   离线预编译 ACO 管线 + 原生 FP8 硬件加速 + 统一显存池。RX 9070 XT 在 4K 质量档下稳态耗时低至 **7.1–9.4 ms**，显存占用仅 **~680 MiB**（较官方 NGX **节省过半**）。
 
 - **🎯 单下拉 7 档：高保真到极限高帧**<br>
-  **高保真 `Fidelity`** 以超越原厂硬件精度还原模型效果，实现未裁剪参考核，适合画质党与问题诊断；**6 档加速预设**中 `Full` 档使用 NVIDIA 同款运算精度，默认 `Balanced` 均衡稳健，`v2.0` 极速档（当前仅限 RDNA 4）帧耗时较 RTX 5070 低约 **17.9%**。
+  **高保真 `Fidelity`** 以超越原厂硬件精度还原模型效果，实现未裁剪参考核，适合画质党与问题诊断；**6 档加速预设**中 `Full` 档使用 NVIDIA 同款运算精度，默认 `Balanced` 均衡稳健，`v2.0` 极速档帧耗时较 RTX 5070 低约 **17.9%**（但画质明显低于超性能，仅作实验参考）。
 
 - **🧩 原生 OptiScaler 插件 · 双平台通用**<br>
   适配 OptiScaler Nightly，标准 `.asi` 插件即装即用。游戏内面板实时看耗时、免重启秒切档位，`OtterRR.ini` 0.5 秒自动热重载，内置英中日韩四语（并支持自定义语言）；同一份压缩包通用支持 **Windows x64** 与 **Linux / SteamOS**（实测 Mesa RADV 26.2.8 及 26.3.0 可用）。
@@ -46,8 +46,8 @@
 ### 2.1 运行环境要求
 
 - **支持显卡**：
-  - **AMD Radeon RX 9000 系列（RDNA 4）**：主力完整支持，启用 RDNA 4 原生 FP8 硬件加速与离线 ACO 优化管线（`v2.0 (Exp)` 为 RDNA 4 专属高速模型，`Ultra Performance` 启用 RDNA 4 专属轻量路径）。
-  - **AMD Radeon RX 7000 系列 / 780M / 800M 等（RDNA 3 / 3.5）**：实验性支持，运行时自动切换至独立的 `shaders-gfx11/` 管线路径（菜单自动展开 `Quality` 并置灰 RDNA 4 专属档位，`Ultra Performance` 自动走兼容加速路径）。
+  - **AMD Radeon RX 9000 系列（RDNA 4）**：主力完整支持，启用 RDNA 4 原生 FP8 硬件加速与离线 ACO 优化管线，支持全部 7 个预设档位。
+  - **AMD Radeon RX 7000 系列 / 780M / 800M 等（RDNA 3 / 3.5）**：运行时自动切换至独立的 `shaders-gfx11/`（FP16 WMMA）管线路径，现已支持全部 7 个预设档位（含 4-Dec HeadFA、L1 Slim 与 `v2.0`；仅 `v2.0` 跳过 RDNA 4 FP8 专属 `k32steady` 路径）。
 - **支持操作系统**（同一份通用压缩包）：
   - **Windows x64**：需近期 AMD Adrenalin 驱动（支持 Vulkan 1.3 与 D3D12 直通 / 原生 Vulkan）。
   - **Linux / SteamOS（Wine / Proton）**：系统安装 **Mesa RADV >= 26.2.8**（实测 **26.2.8** 及 **26.3.0** 可用）即可直接运行，无需替换系统驱动或配置启动包装脚本。
@@ -75,7 +75,7 @@
 └── OtterRR/
     ├── patches/                    # v2.0 零原厂权重数据包（共 7 个：*.onrwdiff / ultra_perf.onrslim1 / v2.onrv2c1）
     ├── shaders/                    # RDNA 4 着色器（共 137 个 *.spv）
-    ├── shaders-gfx11/              # RDNA 3 / 3.5 着色器（共 109 个 *.spv）
+    ├── shaders-gfx11/              # RDNA 3 / 3.5 着色器（共 130 个 *.spv）
     ├── aco/                        # Windows RDNA 4 离线预编译 ACO 管线（gfx1201 / gfx1200；Linux 自动忽略）
     ├── lang/                       # 内置英中日韩四语文件（支持放入 <name>.txt 新增自定义语言）与中日韩字体（fonts/）
     └── tools/                      # 离线抓包一键自检工具（otterrr-cap-check.exe / .py）
@@ -109,7 +109,7 @@ LoadAsiPlugins=true
 
 ### 3.1 游戏内预设下拉菜单与 INI 配置说明
 
-进游戏后按 `Insert` 打开 OptiScaler 菜单 → **`PLUGINS -> OtterRR`**，在**预设下拉框**中选择即自动免重启生效（切换后端或深度类型时点击 `Re-init Upscaler`）：默认展示 `Full`、`Balanced`（默认）、`Ultra Performance`、`v2.0 (Exp)` 四个常用档位；勾选下方的 **`More Presets`（更多预设）** 可展开其余档位（RDNA 3 自动展开 `Quality`）。
+进游戏后按 `Insert` 打开 OptiScaler 菜单 → **`PLUGINS -> OtterRR`**，在**预设下拉框**中选择即自动免重启生效（切换后端或深度类型时点击 `Re-init Upscaler`）：默认展示 `Full`、`Balanced`（默认）、`Ultra Performance`、`v2.0（仅实验）`（英文：`v2.0 (Not Recommended)`）四个常用档位；勾选下方的 **`More Presets`（更多预设）** 可展开其余档位。
 
 也可直接编辑 [OtterRR.ini](asi/OtterRR.ini) 的 `[OtterRR]` 节（约 0.5 秒自动热重载；除高保真设 `Mode = fidelity` 外，其余 6 档在 INI 中均为 `Mode = standard` 搭配对应 `Preset`）：
 
@@ -118,10 +118,10 @@ LoadAsiPlugins=true
 | **高保真** (`Fidelity (Best Quality)`) | `Mode = fidelity` | 超越原厂硬件精度的最高画质，适合画质党与问题诊断 |
 | **完整** (`Full`) | `Preset = full` | NVIDIA 原版同款运算精度，适合原版画质体验与基准抓包 |
 | **质量** (`Quality`) | `Preset = quality` | 轻度加速，保留接近 `Full` 的高画质 |
-| **平衡** (`Balanced`，默认) | `Preset = balanced` | 默认推荐，兼顾高帧率、低显存与画面稳定性（需 RDNA 4） |
-| **性能** (`Performance`) | `Preset = performance` | 进一步提速，4K 质量档耗时与 RTX 5070 基本持平（需 RDNA 4） |
+| **平衡** (`Balanced`，默认) | `Preset = balanced` | 默认推荐，兼顾高帧率、低显存与画面稳定性 |
+| **性能** (`Performance`) | `Preset = performance` | 进一步提速，4K 质量档耗时与 RTX 5070 基本持平 |
 | **超性能** (`Ultra Performance`) | `Preset = ultra_performance` | 高速低显存档，4K 质量档稳态落在 8 ms 以内 |
-| **v2.0（实验）** (`v2.0 (Exp)`) | `Preset = v2.0` | RDNA 4 专属极限提速档，以小幅画质让步换取最高帧率 |
+| **v2.0（仅实验）** (`v2.0 (Not Recommended)`) | `Preset = v2.0` | 实验性极限提速档，画质明显低于超性能，不推荐日常使用 |
 
 ### 3.2 RX 9070 XT 性能、显存与画质速查（240 帧热稳态）
 
@@ -129,7 +129,7 @@ LoadAsiPlugins=true
 
 | 预设档位（按 4K Quality 耗时升序） | 1080p Quality | 1440p Quality | 4K Performance | **4K Quality** | 4KQ 第 1 轮显存净增 | 对 RTX 5090 参考 PSNR_01 *(静态 / 运动 / HDR)* |
 |---|---:|---:|---:|---:|---:|---:|
-| **v2.0** (RDNA 4 极限提速) | **1.880 ms** | **3.235 ms** | **4.544 ms** | **7.121 ms** | 684.5 MiB | 42.53 / 36.66 / 34.97 dB |
+| **v2.0** (极限提速 / 仅实验) | **1.880 ms** | **3.235 ms** | **4.544 ms** | **7.121 ms** | 684.5 MiB | 42.53 / 36.66 / 34.97 dB |
 | **Ultra Performance** | 2.077 ms | 3.575 ms | 4.970 ms | **7.847 ms** | 708.6 MiB | 46.83 / 40.00 / 37.94 dB |
 | **Performance** | 2.329 ms | 3.987 ms | 5.482 ms | **8.676 ms** | 708.4 MiB | 51.73 / 44.25 / 42.26 dB |
 | **Balanced** (默认推荐) | 2.431 ms | 4.088 ms | 5.658 ms | **8.978 ms** | 683.1 MiB | 52.29 / 46.06 / 43.54 dB |
@@ -142,12 +142,12 @@ LoadAsiPlugins=true
 <details>
 <summary>展开查看：OptiScaler 完整游戏链路开销、跨卡/跨方案对比参考与 DRS 动态分辨率显存稳定性</summary>
 
-- **OptiScaler 完整游戏链路观测差**：经 `OptiScaler (dxgi.dll)` 挂载运行（含状态保存/恢复与交换链集成），RX 9070 XT 在 4K Quality 下相对原生直调的观测差值为 **+0.004 ~ +0.087 ms**（`v2.0 (Exp)` 7.208 ms、`Ultra Performance` 7.873 ms、`Balanced` 8.993 ms、`Full` 9.416 ms、`Fidelity` 13.044 ms）；因宿主进程与交换链差异，第 1 轮进程显存净增相对原生直调约高 +100.3 MiB。同挂载路径下 **`Ultra Performance`（7.873 ms）较 WrongGPU v0.6.5 Fast（13.733 ms）耗时低 42.7%**。
+- **OptiScaler 完整游戏链路观测差**：经 `OptiScaler (dxgi.dll)` 挂载运行（含状态保存/恢复与交换链集成），RX 9070 XT 在 4K Quality 下相对原生直调的观测差值为 **+0.004 ~ +0.087 ms**（`v2.0` 7.208 ms、`Ultra Performance` 7.873 ms、`Balanced` 8.993 ms、`Full` 9.416 ms、`Fidelity` 13.044 ms）；因宿主进程与交换链差异，第 1 轮进程显存净增相对原生直调约高 +100.3 MiB。同挂载路径下 **`Ultra Performance`（7.873 ms）较 WrongGPU v0.6.5 Fast（13.733 ms）耗时低 42.7%**。
 - **跨显卡速度参照（4K Quality 统一 240 帧双中项 P50）**：
-  - NVIDIA 参照平台：RTX 5090 2.918 ms、RTX 5080 FE 5.155 ms、RTX 4080 5.805 ms、RTX 5070 Ti 6.161 / 6.352 ms（两张零售样卡独立测得）、RTX 5070 8.671 ms。RX 9070 XT 上 **`OtterRR v2.0 (Exp)`（7.121 ms）与 `Ultra Performance`（7.847 ms）分别较 RTX 5070 耗时低 17.9% 与 9.5%**，`Performance` 在 4K Performance（5.482 vs 5.658 ms）低 3.1%。
-  - RX 9070 XT 同类第三方方案：**`OtterRR Full`（9.355 ms）较 d4r（`windows.11.30` 默认 1.5×，11.855 ms）耗时低 21.1%**、第 1 轮进程显存净增低 156.4 MiB；`v2.0 (Exp)` 较 d4r 1.25× 耗时低 38.4% 且运动一致性接近（36.66 vs 36.78 dB）；WrongGPU v0.6.5（OptiScaler 插件）Fast / Accurate 为 13.733 / 15.057 ms（第 1 轮进程显存净增 1573.3–1575.3 MiB）。
-  - 合成解析场景 16-spp 目标参考（vs 官方 FSR-RR 1.2.1 + FSR 4.1.2）：在 24 组同轮配对中，OtterRR 相对 16-spp 参考的亮度 SNR 均高出 **+1.23 ~ +4.85 dB**；在 4K Quality 与 4K Native AA 下，`v2.0 (Exp)` 平均重建耗时为 6.962 ms 与 14.202 ms，较同轮 FSR-RR + FSR 4（7.323 与 15.450 ms）分别低 **4.9%** 与 **8.1%**。
-- **DRS 动态分辨率显存稳定性（4K Quality · 60 帧稳态 + 64 帧含 16 次动态 reset 切分辨率）**：`Full`（653.0 → 653.0 MB）、`Ultra Performance`（653.0 → 653.0 MB）、`v2.0 (Exp)`（654.0 → 654.0 MB）测试器特征显存读数均维持 **0 MB 增量**，避免切分辨率导致显存翻倍，并在容量内保留 1.5× 内部历史与曝光防止画面瞬闪。
+  - NVIDIA 参照平台：RTX 5090 2.918 ms、RTX 5080 FE 5.155 ms、RTX 4080 5.805 ms、RTX 5070 Ti 6.161 / 6.352 ms（两张零售样卡独立测得）、RTX 5070 8.671 ms。RX 9070 XT 上 **`OtterRR v2.0`（7.121 ms）与 `Ultra Performance`（7.847 ms）分别较 RTX 5070 耗时低 17.9% 与 9.5%**，`Performance` 在 4K Performance（5.482 vs 5.658 ms）低 3.1%。
+  - RX 9070 XT 同类第三方方案：**`OtterRR Full`（9.355 ms）较 d4r（`windows.11.30` 默认 1.5×，11.855 ms）耗时低 21.1%**、第 1 轮进程显存净增低 156.4 MiB；`v2.0` 较 d4r 1.25× 耗时低 38.4% 且运动一致性接近（36.66 vs 36.78 dB）；WrongGPU v0.6.5（OptiScaler 插件）Fast / Accurate 为 13.733 / 15.057 ms（第 1 轮进程显存净增 1573.3–1575.3 MiB）。
+  - 合成解析场景 16-spp 目标参考（vs 官方 FSR-RR 1.2.1 + FSR 4.1.2）：在 24 组同轮配对中，OtterRR 相对 16-spp 参考的亮度 SNR 均高出 **+1.23 ~ +4.85 dB**；在 4K Quality 与 4K Native AA 下，`v2.0` 平均重建耗时为 6.962 ms 与 14.202 ms，较同轮 FSR-RR + FSR 4（7.323 与 15.450 ms）分别低 **4.9%** 与 **8.1%**。
+- **DRS 动态分辨率显存稳定性（4K Quality · 60 帧稳态 + 64 帧含 16 次动态 reset 切分辨率）**：`Full`（653.0 → 653.0 MB）、`Ultra Performance`（653.0 → 653.0 MB）、`v2.0`（654.0 → 654.0 MB）测试器特征显存读数均维持 **0 MB 增量**，避免切分辨率导致显存翻倍，并在容量内保留 1.5× 内部历史与曝光防止画面瞬闪。
 
 </details>
 
@@ -202,7 +202,7 @@ bash asi/build/build_asi.sh
 
 编译打包目录生成于 `build/asi/stage/`（分离调试符号位于 `build/asi/OtterRR.debug`，自检单测位于 `build/asi/test_asi_units.exe`）。当双目标（`gfx1201` / `gfx1200`）离线 ACO 记录就绪或指定 `OPENRR_PACKAGE_ZIP=1` 时，自动校验目录结构并在 `dist/` 下生成 `OtterRR-v<version>.zip`（当前为 `OtterRR-v2.0.1.zip`，也可运行 `python asi/build/package_release.py`）。离线 ACO 构建说明见 [`asi/build/mesa/README.md`](asi/build/mesa/README.md)，GitHub Actions 流程见 [`.github/workflows/package.yml`](.github/workflows/package.yml)。
 
-> **硬件验证与支持说明**：运行期实机闭环测试基于 AMD Radeon RX 9070 XT（`gfx1201`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验。已实测游戏包括《赛博朋克 2077》《传送门 RTX》《生化危机 9 (`re9.exe`)》《007 First Light》《影之刃零》《夺宝奇兵：古老之圈 (Vulkan)》等。
+> **硬件验证与支持说明**：运行期实机闭环测试基于 AMD Radeon RX 9070 XT（RDNA 4，`gfx1201`），RDNA 3（`gfx1103`，AMD Radeon 780M）已完成全 7 档 D3D12 及 Vulkan 抽查实机验证（无回退、`direct_guides=1 direct_output=1 sampler=1`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验。已实测游戏包括《赛博朋克 2077》《传送门 RTX》《生化危机 9 (`re9.exe`)》《007 First Light》《影之刃零》《夺宝奇兵：古老之圈 (Vulkan)》等。
 
 <details>
 <summary>展开查看：早期历史版本验证与测试证据归档（<code>v0.1.x – v1.0.x</code>）</summary>

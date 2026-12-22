@@ -614,6 +614,16 @@ bool query_amd_icd_by_id(const uint8_t* luid, const uint8_t* uuid,
 }
 #endif
 
+bool is_wine_runtime() {
+#ifdef _WIN32
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll && GetProcAddress(ntdll, "wine_get_version")) return true;
+    return GetModuleHandleW(L"winevulkan.dll") != nullptr;
+#else
+    return false;
+#endif
+}
+
 bool has_amd_marker_ext(const std::vector<VkExtensionProperties>& exts) {
     for (const auto& x : exts) {
         if (!std::strcmp(x.extensionName, "VK_AMD_shader_core_properties") ||
@@ -623,6 +633,56 @@ bool has_amd_marker_ext(const std::vector<VkExtensionProperties>& exts) {
         }
     }
     return false;
+}
+
+bool has_amd_wine_marker_ext(const std::vector<VkExtensionProperties>& exts) {
+    if (has_amd_marker_ext(exts)) return true;
+    for (const auto& x : exts) {
+        if (!std::strcmp(x.extensionName, "VK_AMD_shader_core_properties2") ||
+            !std::strcmp(x.extensionName, "VK_AMD_shader_ballot") ||
+            !std::strcmp(x.extensionName, "VK_AMD_device_coherent_memory") ||
+            !std::strcmp(x.extensionName, "VK_AMD_anti_lag")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool classify_spoofed_wine_radv(const WineRadvSpoofProbe& p, onr::arch::GpuArch* out_arch) {
+    if (!p.is_wine) return false;
+    switch (p.driver_id) {
+        case VK_DRIVER_ID_AMD_PROPRIETARY:
+        case VK_DRIVER_ID_AMD_OPEN_SOURCE:
+        case VK_DRIVER_ID_MESA_RADV:
+        case VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS:
+        case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:
+        case VK_DRIVER_ID_MESA_LLVMPIPE:
+        case VK_DRIVER_ID_MESA_TURNIP:
+        case VK_DRIVER_ID_MESA_V3DV:
+        case VK_DRIVER_ID_MESA_PANVK:
+        case VK_DRIVER_ID_MESA_VENUS:
+        case VK_DRIVER_ID_MESA_DOZEN:
+        case VK_DRIVER_ID_MESA_NVK:
+        case VK_DRIVER_ID_MESA_HONEYKRISP:
+        case VK_DRIVER_ID_MESA_KOSMICKRISP:
+        case VK_DRIVER_ID_MESA_GFXSTREAM:
+            return false;
+        default:
+            break;
+    }
+    const bool rdna_wave32_64 = (p.min_subgroup_size == 32u && p.max_subgroup_size == 64u);
+    const bool amd_hw = (p.vendor == 0x1002u) || p.has_amd_ext || rdna_wave32_64;
+    if (!amd_hw) return false;
+    if (out_arch) {
+        if (p.has_fp8_coopmat) {
+            *out_arch = onr::arch::GpuArch::Rdna4;
+        } else if (p.has_coopmat && rdna_wave32_64) {
+            *out_arch = onr::arch::GpuArch::Rdna3;
+        } else {
+            *out_arch = onr::arch::GpuArch::Unknown;
+        }
+    }
+    return true;
 }
 
 TrustedVkIdentity identify_vk_physical_device(VkPhysicalDevice pd, bool* out_luid_valid,
@@ -680,6 +740,10 @@ TrustedVkIdentity identify_vk_physical_device(VkPhysicalDevice pd, bool* out_lui
         fallback.driver_id = VK_DRIVER_ID_MESA_RADV;
         fallback.driver_info = "Mesa 26.3.0 (ONR_TEST_SIMULATE_RADV)";
     }
+    if (fallback.is_radv && fallback.vendor != 0x1002u) {
+        fallback.vendor = 0x1002u;
+        fallback.driver_info += " [Vulkan spoofing active]";
+    }
     if (fallback.vendor == 0x1002) {
         fallback.arch = onr::arch::arch_from_pci(fallback.vendor, fallback.device);
         if (fallback.is_radv && fallback.arch == onr::arch::GpuArch::Unknown) {
@@ -691,6 +755,61 @@ TrustedVkIdentity identify_vk_physical_device(VkPhysicalDevice pd, bool* out_lui
             } else if (icontains(tag, "gfx11") || icontains(tag, "rx 7")) {
                 fallback.arch = onr::arch::GpuArch::Rdna3;
             }
+        }
+    }
+    if (!fallback.is_radv && !radv_sim && !spoof_sim && is_wine_runtime()) {
+        VkPhysicalDeviceSubgroupSizeControlProperties sg_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+        if (p2.properties.apiVersion >= VK_API_VERSION_1_3) {
+            VkPhysicalDeviceProperties2 p2_sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg_props};
+            vkGetPhysicalDeviceProperties2(pd, &p2_sg);
+        }
+
+        uint32_t ne = 0;
+        std::vector<VkExtensionProperties> exts;
+        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, nullptr) == VK_SUCCESS && ne > 0) {
+            exts.resize(ne);
+            if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, exts.data()) != VK_SUCCESS) {
+                exts.clear();
+            }
+        }
+        bool has_cm_ext = false, has_f8_ext = false;
+        for (const auto& e : exts) {
+            if (!std::strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_cm_ext = true;
+            else if (!std::strcmp(e.extensionName, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) has_f8_ext = true;
+        }
+        bool has_cm = false, has_f8_cm = false;
+        if (has_cm_ext) {
+            VkPhysicalDeviceShaderFloat8FeaturesEXT f8_feat{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_feat{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+                has_f8_ext ? static_cast<void*>(&f8_feat) : nullptr};
+            VkPhysicalDeviceFeatures2 f2_probe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &cm_feat};
+            vkGetPhysicalDeviceFeatures2(pd, &f2_probe);
+            has_cm = cm_feat.cooperativeMatrix != VK_FALSE;
+            has_f8_cm = has_f8_ext && f8_feat.shaderFloat8 != VK_FALSE &&
+                        f8_feat.shaderFloat8CooperativeMatrix != VK_FALSE;
+        }
+
+        WineRadvSpoofProbe probe{};
+        probe.is_wine = true;
+        probe.vendor = fallback.vendor;
+        probe.driver_id = fallback.driver_id;
+        probe.has_amd_ext = has_amd_wine_marker_ext(exts);
+        probe.min_subgroup_size = sg_props.minSubgroupSize;
+        probe.max_subgroup_size = sg_props.maxSubgroupSize;
+        probe.has_coopmat = has_cm;
+        probe.has_fp8_coopmat = has_f8_cm;
+        onr::arch::GpuArch inferred_arch = onr::arch::GpuArch::Unknown;
+        if (classify_spoofed_wine_radv(probe, &inferred_arch)) {
+            fallback.vendor = 0x1002u;
+            fallback.is_radv = true;
+            fallback.driver_id = uint32_t(VK_DRIVER_ID_MESA_RADV);
+            if (fallback.arch == onr::arch::GpuArch::Unknown && inferred_arch != onr::arch::GpuArch::Unknown) {
+                fallback.arch = inferred_arch;
+            }
+            fallback.driver_info += " [Mesa RADV detected under Wine/Proton; Vulkan spoofing active]";
         }
     }
     return fallback;
@@ -1148,6 +1267,14 @@ bool Device::init(std::string& err, const DeviceOptions& opt) {
         info_.is_radv = tid.is_radv;
         info_.luid_fallback = luid_fallback;
         ts_period_ns_ = props.limits.timestampPeriod;
+        {
+            VkPhysicalDeviceSubgroupSizeControlProperties sg_props{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2_sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg_props};
+            vkGetPhysicalDeviceProperties2(phys_, &p2_sg);
+            sg_min_ = sg_props.minSubgroupSize;
+            sg_max_ = sg_props.maxSubgroupSize;
+        }
         vkGetPhysicalDeviceMemoryProperties(phys_, &memp_);
 
         // features we use
@@ -1247,7 +1374,8 @@ bool Device::init(std::string& err, const DeviceOptions& opt) {
         check(vkCreateDevice(phys_, &dci, nullptr, &dev_), "vkCreateDevice");
         vk_set_device_pipeline_binary(dev_, pbin_enabled);
         vk_set_device_compute_full_subgroups(dev_, compute_full_subgroups_);
-        if ((info_.arch == onr::arch::GpuArch::Rdna4 || info_.fp8_coopmat) && !onr::arch::aco_target_for_mach(info_.elf_mach)) {
+        if (!info_.is_radv && (info_.arch == onr::arch::GpuArch::Rdna4 || info_.fp8_coopmat) &&
+            !onr::arch::aco_target_for_mach(info_.elf_mach)) {
             const uint32_t live_mach = probe_live_device_elf_mach(dev_, has_shader_info, pbin_enabled);
             if (live_mach) {
                 info_.elf_mach = live_mach;
@@ -1362,6 +1490,14 @@ bool Device::adopt(const HostDevice& h, std::string& err) {
         info_.driver_id = tid.driver_id;
         info_.is_radv = tid.is_radv;
         ts_period_ns_ = props.limits.timestampPeriod;
+        {
+            VkPhysicalDeviceSubgroupSizeControlProperties sg_props{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2_sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg_props};
+            vkGetPhysicalDeviceProperties2(phys_, &p2_sg);
+            sg_min_ = sg_props.minSubgroupSize;
+            sg_max_ = sg_props.maxSubgroupSize;
+        }
         vkGetPhysicalDeviceMemoryProperties(phys_, &memp_);
         bool has_f8 = false;
         {
@@ -1384,7 +1520,8 @@ bool Device::adopt(const HostDevice& h, std::string& err) {
         info_.coopmat = cm.cooperativeMatrix;
         info_.fp8_coopmat = has_f8 && f8.shaderFloat8 && f8.shaderFloat8CooperativeMatrix;
         info_.fp64 = f2.features.shaderFloat64;
-        if ((info_.arch == onr::arch::GpuArch::Rdna4 || info_.fp8_coopmat) && !onr::arch::aco_target_for_mach(info_.elf_mach)) {
+        if (!info_.is_radv && (info_.arch == onr::arch::GpuArch::Rdna4 || info_.fp8_coopmat) &&
+            !onr::arch::aco_target_for_mach(info_.elf_mach)) {
             const bool dev_pbin = vk_device_has_pipeline_binary(dev_);
             const uint32_t live_mach = probe_live_device_elf_mach(dev_, false, dev_pbin);
             if (live_mach) {
@@ -1833,10 +1970,15 @@ Kernel Device::load(const std::string& path, uint32_t subgroup) {
             spv_ptr = hardened_spv.data();
             spv_bytes_len = hardened_spv.size() * sizeof(uint32_t);
         }
+        if (info_.fp8_coopmat) {
+            const uint32_t radv_wave = radv_aco_set_wave(stem);
+            if (sg_min_ && sg_min_ <= radv_wave && radv_wave <= sg_max_) subgroup = radv_wave;
+        }
         k.aco = true;
         log_compiler("compiler=ACO backend=vulkan-radv precision=" +
                      std::string(is_radv_native_precision_stem(stem) ? "native" : "global") +
-                     " nocontract_added=" + std::to_string(added_nc));
+                     " nocontract_added=" + std::to_string(added_nc) +
+                     (subgroup ? " wave=" + std::to_string(subgroup) : ""));
     } else {
         log_compiler("compiler=LLPC backend=vulkan");
     }
@@ -2237,6 +2379,32 @@ Image Device::create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) {
         return {};
     }
     return im;
+}
+
+VkImageView Device::recording_view(VkImage img, VkFormat fmt, VkImageAspectFlags aspect, uint32_t mip, uint32_t layer, VkImageUsageFlags usage) {
+    if (!current_serial_ || !img) return VK_NULL_HANDLE;
+    VkImageViewUsageCreateInfo ui{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    ui.usage = usage;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &ui};
+    vi.image = img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = fmt;
+    vi.subresourceRange = {aspect, mip, 1, layer, 1};
+    VkImageView view = VK_NULL_HANDLE;
+    if (vkCreateImageView(dev_, &vi, nullptr, &view) != VK_SUCCESS || !view) return VK_NULL_HANDLE;
+    struct ViewGuard {
+        VkDevice dev;
+        VkImageView view;
+        ~ViewGuard() { if (view) vkDestroyImageView(dev, view, nullptr); }
+    } guard{dev_, view};
+    // Queue directly onto grave_ scoped to current_serial_ instead of bury(): avoids an extra sweep() per frame
+    // and ties destruction solely to the recording that references this fresh view.
+    Grave g;
+    g.view = view;
+    g.wait_serials.push_back(current_serial_);
+    grave_.push_back(std::move(g));
+    guard.view = VK_NULL_HANDLE;
+    return view;
 }
 
 void Device::destroy(Image& i) {

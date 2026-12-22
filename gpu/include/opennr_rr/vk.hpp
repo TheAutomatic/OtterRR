@@ -211,6 +211,8 @@ public:
     static constexpr uint32_t kViewSlots = 64;
     void use_views(uint32_t slot = 0);
     void set_view(uint32_t index, VkImageView view, VkImageLayout layout);
+    // Creates a transient 2D view scoped to the active recording; destroyed once current_serial_ retires.
+    VkImageView recording_view(VkImage img, VkFormat fmt, VkImageAspectFlags aspect, uint32_t mip, uint32_t layer, VkImageUsageFlags usage);
     void sweep_retired();
     bool pool_retired_cached(VkQueryPool q) const;
     bool pool_retired(VkQueryPool q);
@@ -352,6 +354,7 @@ private:
     bool hosted_ = false;
     bool host_query_reset_ = false;
     bool compute_full_subgroups_ = false;
+    uint32_t sg_min_ = 0, sg_max_ = 0;
     bool own_fence_pending_ = false;
     bool lost_ = false;
     mutable std::mutex ext_fences_m_;
@@ -435,6 +438,21 @@ struct TrustedVkIdentity {
 
 TrustedVkIdentity identify_vk_physical_device(VkPhysicalDevice pd, bool* out_luid_valid = nullptr,
                                                 uint8_t out_luid[VK_LUID_SIZE] = nullptr);
+
+struct WineRadvSpoofProbe {
+    bool is_wine = false;
+    uint32_t vendor = 0;
+    uint32_t driver_id = 0;
+    bool has_amd_ext = false;
+    uint32_t min_subgroup_size = 0;
+    uint32_t max_subgroup_size = 0;
+    bool has_coopmat = false;
+    bool has_fp8_coopmat = false;
+};
+
+// Pure classifier shared by identify_vk_physical_device() and unit tests to recover Mesa RADV
+// identity under Wine/Proton when OptiScaler's Vulkan spoofing masks vendorID/driverID/driverInfo.
+bool classify_spoofed_wine_radv(const WineRadvSpoofProbe& p, onr::arch::GpuArch* out_arch = nullptr);
 
 // Query physical device properties and driver properties, bypassing loader-level GPU spoofing
 // (e.g. OptiScaler [Spoofing] Vulkan=true rewriting vendorID/name/driverID to NVIDIA) by asking

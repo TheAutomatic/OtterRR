@@ -63,6 +63,7 @@ struct OnrTestFrameDiag {
     int dm_view = 0;
     int network = 0;
     uint64_t out16_bytes = 0;
+    int reset = 0;
 };
 #endif
 
@@ -527,7 +528,7 @@ struct Ctx {
     float gpu_base_ms = 0;
     float gpu_clean_ms = 0;
     std::map<Job*, std::unique_ptr<Job>> jobs;
-    std::string last_logged_error;
+    std::unordered_set<std::string> logged_guide_errors;
     uint32_t logged_edit = ONR_RR_EDIT_OFF;
     int logged_tl = -1;                // the transparency layer's presence last logged
     int logged_opt = -1;               // the disocclusion mask's and the SSS guide's presence last logged
@@ -560,6 +561,8 @@ struct Ctx {
     // Vulkan host backend (ABI 5): dev is the game's device, the frames recorded into its command buffers
     bool vk_host = false;
     bool small_view = false;           // Vulkan host: a secondary view's feature, the colour scaled without the network
+    bool tiny_logged = false;          // render <= 16px on an axis: scaled colour bypass logged state
+    bool pending_reset = false;        // history reset deferred across bypassed / non-network frames
     bool vk_direct_in_req = false;
     bool vk_direct_out_req = false;
     bool vk_direct_in_ok = false;
@@ -1758,6 +1761,10 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
             g_log("small levels: %s", flow ? "row flags (ONR_RR_FLOW=1)" : "barriers");
             c->logged_flow = int(flow);
         }
+        if (c->pending_reset) {
+            j.f.flags |= ONR_RR_FRAME_RESET;
+            c->pending_reset = false;
+        }
         EngineFrame ef = engine_frame(c, j);
         if (tl_view) ef.transparency = 0, ef.transparency_view = G_TL + 1, ef.transparency_origin = j.in[G_TL].x | j.in[G_TL].y << 16;
         auto view = [&](int s) { return 1ull << 63 | uint64_t(j.in[s].x | j.in[s].y << 16) << 8 | uint64_t(s); };
@@ -1774,7 +1781,7 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
 #ifdef OPENRR_TEST_HOOKS
             c->last_frame_diag = {ran_ingest ? 1 : 0, direct ? 1 : 0, (r.out_fmt != 0) ? 1 : 0, 0,
                                   tl_view ? 1 : 0, sss_view ? 1 : 0, dm_view ? 1 : 0, 1,
-                                  c->out16.addr ? c->out16.size : 0};
+                                  c->out16.addr ? c->out16.size : 0, ef.reset ? 1 : 0};
 #endif
             return;
         }
@@ -1812,9 +1819,11 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
 #ifdef OPENRR_TEST_HOOKS
         c->last_frame_diag = {ran_ingest ? 1 : 0, direct ? 1 : 0, (r.out_fmt != 0) ? 1 : 0, direct_buf_out ? 1 : 0,
                               tl_view ? 1 : 0, sss_view ? 1 : 0, dm_view ? 1 : 0, 1,
-                              c->out16.addr ? c->out16.size : 0};
+                              c->out16.addr ? c->out16.size : 0, ef.reset ? 1 : 0};
 #endif
     } else {
+        if ((f.flags & ONR_RR_FRAME_RESET) || (c->engine_ready && (render.x <= 16 || render.y <= 16)))
+            c->pending_reset = true;
         c->last_direct_in = false;
         c->last_direct_out = (r.out_fmt != 0);
         c->last_direct_out_downsample = false;
@@ -1823,7 +1832,7 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
         d.dispatch(r.k[r.pack], &pk, sizeof pk, div_up(c->out_size.x, 16), div_up(c->out_size.y, 16));
 #ifdef OPENRR_TEST_HOOKS
         c->last_frame_diag = {ran_ingest ? 1 : 0, 0, (r.out_fmt != 0) ? 1 : 0, 0, 0, 0, 0, 0,
-                              c->out16.addr ? c->out16.size : 0};
+                              c->out16.addr ? c->out16.size : 0, 0};
 #endif
     }
 }
@@ -2053,7 +2062,13 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
     } else if (c->state != ONR_RR_STATE_FAILED && !c->building && !c->built && !c->small_view) {
         start_build(c);
     }
-    const bool network = c->engine_ready && c->state == ONR_RR_STATE_READY && c->engine.kernels() != nullptr;
+    const bool tiny = render.x <= 16 || render.y <= 16;
+    if (tiny != c->tiny_logged) {
+        c->tiny_logged = tiny;
+        g_log(tiny ? "render %dx%d: 16 pixels or fewer on an axis, showing scaled colour until it grows"
+                   : "render %dx%d: resuming network", render.x, render.y);
+    }
+    const bool network = c->engine_ready && c->state == ONR_RR_STATE_READY && c->engine.kernels() != nullptr && !tiny;
     if (network && c->lite_want && !c->lite_started.exchange(true)) c->lite_builder = std::thread(build_lite, c);
     if (network && c->lx_want && c->lx_failed) {
         c->engine.set_lite(nullptr);
@@ -2266,7 +2281,12 @@ void teardown_ctx_resources(Ctx* c) {
     }
 }
 
-void free_ctx(Ctx* c) {
+bool free_ctx(Ctx* c) {
+    if (c->d3d && FAILED(c->d3d->GetDeviceRemovedReason())) {
+        c->engine.stop_capture_writer(true);
+        g_log("context %p left as it is: the D3D12 device was removed", static_cast<void*>(c));
+        return false;
+    }
     InternalVkScope vk_scope;
     teardown_ctx_resources(c);
     c->dx.reset();
@@ -2291,6 +2311,7 @@ void free_ctx(Ctx* c) {
         }
     if (c->d3d) c->d3d->Release();
     delete c;
+    return true;
 }
 
 bool ctx_retired(Ctx* c) {
@@ -2465,6 +2486,10 @@ void pick_kernels(Ctx* c) {
     c->shader_dir += L"-gfx11";
     c->gfx11_shaders = true;
     g_log("RDNA3 GPU (experimental): kernels from %s", utf8(c->shader_dir).c_str());
+    if (c->dev.info().is_radv && !c->dev.info().fp8_coopmat &&
+        c->dev.info().driver_info.find("Vulkan spoofing active") != std::string::npos) {
+        g_log("note: Vulkan spoofing is active under Wine/Proton without FP8 cooperative matrix; on an RDNA4 GPU, disable [Spoofing] VulkanExtensionSpoofing in OptiScaler.ini");
+    }
 }
 
 void resolve_compiler(Ctx* c, bool vulkan_backend) {
@@ -2483,9 +2508,13 @@ void resolve_compiler(Ctx* c, bool vulkan_backend) {
     const char* be = vulkan_backend ? (c->vk_host ? "vulkan-host" : "vulkan-bridge") : "d3d12";
     const bool is_rdna4 = aco_target != nullptr || info.arch == onr::arch::GpuArch::Rdna4 || info.fp8_coopmat;
     if (is_rdna4) {
-        if (!aco_target)
-            throw std::runtime_error(format_pipeline_error(c, be, "resolve_compiler", "<none>",
-                                                           "RDNA4 device has unresolved offline ACO target"));
+        if (!aco_target) {
+            std::string msg = "RDNA4 device has unresolved offline ACO target";
+            if (info.vendor != 0x1002 || info.driver_info == "999.99") {
+                msg += " (if running under Linux/Proton with OptiScaler, disable [Spoofing] Vulkan and VulkanExtensionSpoofing in OptiScaler.ini)";
+            }
+            throw std::runtime_error(format_pipeline_error(c, be, "resolve_compiler", "<none>", msg));
+        }
         c->aco = true;
         c->aco_strict = true;
     } else {
@@ -2609,6 +2638,10 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
         std::lock_guard l(g_vk_setup_m);
         g_log("Vulkan device setup at the game's vkCreateDevice: %s", g_vk_setup.empty() ? "not seen (the device may lack what the kernels need)" : g_vk_setup.c_str());
     }
+    if (v.queue_family == ONR_RR_VK_QUEUE_SHARED || v.queue_index == ONR_RR_VK_QUEUE_SHARED) {
+        throw std::runtime_error(
+            "Vulkan host device: no spare queue was reserved at vkCreateDevice; host must supply an existing compute queue with queue_lock/queue_unlock");
+    }
     HostDevice h{static_cast<VkInstance>(v.instance), static_cast<VkPhysicalDevice>(v.physical_device), static_cast<VkDevice>(v.device),
                  v.queue_family, v.queue_index};
     if (v.size >= offsetof(OnrRrVkDevice, queue_unlock) + sizeof(v.queue_unlock) && v.queue_lock && v.queue_unlock) {
@@ -2622,8 +2655,9 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
     c->vk_host = true;
     c->lite_has_fp8 = c->dev.info().fp8_coopmat;
     c->dev.set_stamps(g_stamps);
-    g_log("Vulkan host device: %s, driver %s; the runtime's queue: family %u, index %u", c->dev.info().name.c_str(),
-          c->dev.info().driver_info.c_str(), v.queue_family, v.queue_index);
+    g_log("Vulkan host device: %s, driver %s; the runtime's queue: family %u, index %u%s", c->dev.info().name.c_str(),
+          c->dev.info().driver_info.c_str(), v.queue_family, v.queue_index,
+          h.queue_lock ? " (shared queue, locked)" : "");
     if (std::string why = gpu_reason(c->dev, c->shader_dir); !why.empty()) throw std::runtime_error(why);
     pick_kernels(c);
     resolve_compiler(c, true);
@@ -2992,8 +3026,25 @@ int32_t check_output_rect(const Ctx& c, const OnrRrTexture& output, uint64_t wid
                     " exceeds output texture " + std::to_string(width) + "x" + std::to_string(height));
 }
 
+// colour, depth, motion vectors, albedos and normals read as zeros would degrade or break the frame: refuse instead.
+const char* required_guide(int i) {
+    return i == G_COLOR ? "colour" : i == G_DEPTH ? "depth" : i == G_MV ? "motion vectors" :
+           i == G_ALBEDO ? "diffuse albedo" : i == G_SPEC ? "specular albedo" : i == G_NORMALS ? "normals" : nullptr;
+}
+
+bool log_guide_error_once(Ctx* c, const std::string& tag) {
+    return c->logged_guide_errors.size() < 64 && c->logged_guide_errors.insert(tag).second;
+}
+
+int32_t refuse_guide(Ctx* c, const char* name, const char* kind, uint32_t format) {
+    if (log_guide_error_once(c, std::string("refuse:") + name + ":" + kind + ":" + std::to_string(format))) {
+        g_log("%s has %s %u, which is not read; the frame is refused", name, kind, format);
+    }
+    return fail(ONR_RR_UNSUPPORTED, std::string(name) + " has " + kind + " " + std::to_string(format) + ", which is not read");
+}
+
 // a frame's job: the guides laid out as placed footprints of one buffer from offset 0 (in_bytes in all) and the
-// output's rows (out_bytes); ONR_RR_UNSUPPORTED for an output format that is not written
+// output's rows (out_bytes); ONR_RR_UNSUPPORTED for an output format that is not written or a required guide not read
 int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp, UINT64& off, UINT64& obytes) {
     j = std::make_unique<Job>();
     j->seq = ++c->seq;
@@ -3026,8 +3077,14 @@ int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLA
             auto* im = static_cast<const OnrRrVkImage*>(tex[i]->resource);
             const Tf tf = tf_of_vk(VkFormat(im->format));
             if (tf == TF_NONE || !im->image || !im->width || !im->height) {
-                if (c->last_logged_error.find("vk" + std::to_string(im->format)) == std::string::npos) {
-                    c->last_logged_error += " vk" + std::to_string(im->format);
+                if (const char* name = required_guide(i)) {
+                    if (tf == TF_NONE) return refuse_guide(c, name, "VkFormat", im->format);
+                    if (log_guide_error_once(c, std::string("refuse:") + name + ":null_or_zero")) {
+                        g_log("%s has null Vulkan image or zero extent (%ux%u); the frame is refused", name, im->width, im->height);
+                    }
+                    return fail(ONR_RR_UNSUPPORTED, std::string(name) + " has null Vulkan image or zero extent");
+                }
+                if (log_guide_error_once(c, "vk:" + std::to_string(i) + ":" + std::to_string(im->format))) {
                     g_log("guide %d has VkFormat %u (%ux%u), which is not read; it is left out", i, im->format, im->width, im->height);
                 }
                 continue;
@@ -3053,8 +3110,8 @@ int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLA
         D3D12_RESOURCE_DESC rd = r->GetDesc();
         Tf tf = tf_of(rd.Format);
         if (tf == TF_NONE) {
-            if (c->last_logged_error.find(std::to_string(int(rd.Format))) == std::string::npos) {
-                c->last_logged_error += " " + std::to_string(int(rd.Format));
+            if (const char* name = required_guide(i)) return refuse_guide(c, name, "DXGI format", uint32_t(rd.Format));
+            if (log_guide_error_once(c, "dxgi:" + std::to_string(i) + ":" + std::to_string(int(rd.Format)))) {
                 g_log("guide %d has DXGI format %d, which is not read; it is left out", i, int(rd.Format));
             }
             continue;
@@ -3650,7 +3707,7 @@ std::string d3d_check_direct(Ctx* c, D3dDevice& dx) {
         why = e.what();
     }
     for (auto& b : out) dx.destroy(b);
-    for (auto* r : own) r->Release();   // the own queue is idle
+    for (auto* r : own) dx.destroy_raw(r);
     return why;
 }
 
@@ -3802,8 +3859,8 @@ std::string d3d_probe_e5(Ctx* c, D3dDevice& dx) {
         out = std::string("R9G9B9E5 probe: ") + e.what();
     }
     dx.destroy(src), dx.destroy(dst);
-    if (tex) tex->Release();
-    if (rb) rb->Release();
+    if (tex) dx.destroy_raw(tex);
+    if (rb) dx.destroy_raw(rb);
     return out;
 }
 
@@ -3871,10 +3928,15 @@ void d3d_setup(Ctx* c) {
           dx->cache_hits(), dx->cache_misses(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     if (const char* e = getenv("ONR_RR_DIRECT"); e && !strcmp(e, "0")) direct = "turned off (ONR_RR_DIRECT=0)";   // measurements
     std::string why = !direct.empty() ? direct : !dx->views() ? std::string("the D3D12 descriptor size is not 32 bytes") : d3d_check_direct(c, *dx);
+    if (dx->stuck()) throw std::runtime_error(format_pipeline_error(c, "d3d12", "direct", "d3d_ingest", why.empty() ? "own D3D12 queue timed out" : why));
     c->direct_ok = why.empty();
     if (c->direct_ok) g_log("D3D12 backend: the guides are read from the game's textures and the output written in place (check passed)");
     else g_log("D3D12 backend: guides copied, output copied (%s)", why.c_str());
-    if (getenv("ONR_RR_E5_PROBE")) g_log("D3D12 backend: %s", d3d_probe_e5(c, *dx).c_str());   // measurements
+    if (getenv("ONR_RR_E5_PROBE")) {
+        const std::string e5 = d3d_probe_e5(c, *dx);
+        g_log("D3D12 backend: %s", e5.c_str());   // measurements
+        if (dx->stuck()) throw std::runtime_error(format_pipeline_error(c, "d3d12", "probe", "d3d_pack", e5));
+    }
     why.clear();
     if (const char* e = getenv("ONR_RR_NO_SAMPLER")) why = "turned off (ONR_RR_NO_SAMPLER)";   // measurements
     else if (dx->init_sampler(why)) {
@@ -3885,6 +3947,7 @@ void d3d_setup(Ctx* c) {
             if (c->aco) throw;
             why = e.what();
         }
+        if (dx->stuck()) throw std::runtime_error(format_pipeline_error(c, "d3d12", "sampler", "selftest_tex", why.empty() ? "own D3D12 queue timed out" : why));
     }
     if (!why.empty()) dx->sampler_off();
     c->sampler_ok = dx->sampler_ready();
@@ -4178,7 +4241,7 @@ int32_t record_d3d12_frame(void* ctx, const OnrRrFrame* f, void* list, uint32_t 
                     auto& m=c->trace.meta;const auto ef=engine_frame(c,*j);
                     m<<"frame engine="<<EngineRuntimeTraceAccess::phase(c->engine)<<" phase8="<<(EngineRuntimeTraceAccess::phase(c->engine)%8)
                      <<" runtime="<<c->frames<<" seq="<<j->seq<<" fresh="<<EngineRuntimeTraceAccess::fresh(c->engine)
-                     <<" reset="<<ef.reset<<" lite="<<c->engine.lite_active()<<" render="<<render.x<<","<<render.y
+                     <<" reset="<<(ef.reset || c->pending_reset)<<" lite="<<c->engine.lite_active()<<" render="<<render.x<<","<<render.y
                      <<" jitter="<<ef.jitter[0]<<","<<ef.jitter[1]<<" motion-scale="<<ef.mv_scale[0]<<","<<ef.mv_scale[1]
                      <<" depth-sign="<<ef.depth_sign<<"\nview-to-clip=";
                     m.precision(9);for(auto v:ef.view_to_clip)m<<v<<',';m<<"\nworld-to-view=";for(auto v:ef.world_to_view)m<<v<<',';m<<'\n';
@@ -4604,7 +4667,7 @@ uint32_t vk_plan_direct(Ctx* c, Job& j, bool allow_direct_in, std::string& fallb
         auto& im = *static_cast<const OnrRrVkImage*>(tex[i]->resource);
         const VkImageLayout lay = vk_layout(c, i, tex[i]->state);
         const VkFormat fmt = VkFormat(im.format);
-        const bool view_ok = im.view != 0;
+        const bool view_ok = im.view != 0 || im.image != 0;
         const bool usage_ok = (im.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
         const bool lay_ok = vk_sampled_layout(lay, fmt);
         bool fmt_ok = vk_direct_format(fmt);
@@ -4616,32 +4679,72 @@ uint32_t vk_plan_direct(Ctx* c, Job& j, bool allow_direct_in, std::string& fallb
                              uint64_t(tex[i]->y) + j.f.render_height <= im.height;
         ok[i] = view_ok && usage_ok && lay_ok && fmt_ok && rect_ok;
         if (!ok[i] && i < 8 && fallback_reason.empty()) {
-            if (!view_ok) fallback_reason = "guide " + std::to_string(i) + ": null VkImageView";
+            if (!view_ok) fallback_reason = "guide " + std::to_string(i) + ": null VkImage/VkImageView";
             else if (!usage_ok) fallback_reason = "guide " + std::to_string(i) + ": missing SAMPLED_BIT";
             else if (!lay_ok) fallback_reason = "guide " + std::to_string(i) + ": incompatible layout " + std::to_string(unsigned(lay));
             else if (!fmt_ok) fallback_reason = "guide " + std::to_string(i) + ": format " + std::to_string(im.format) + " needs copy";
             else fallback_reason = "guide " + std::to_string(i) + ": subrect exceeds image or 16-bit origin";
         }
     }
-    for (int i = 0; i < G_COUNT; ++i) {
-        if (!j.in[i].present || !tex[i]->resource) continue;
-        const VkSubresKey ki = vk_subres_of(*static_cast<const OnrRrVkImage*>(tex[i]->resource));
-        for (int k = 0; k < G_COUNT; ++k) {
-            if (!j.in[k].present || !tex[k]->resource || ok[k]) continue;
-            if (ki == vk_subres_of(*static_cast<const OnrRrVkImage*>(tex[k]->resource))) {
-                if (ok[i] && i < 8 && fallback_reason.empty())
-                    fallback_reason = "guide " + std::to_string(i) + ": aliases copied subresource (slot " + std::to_string(k) + ")";
-                ok[i] = false;
+    auto demote_aliased = [&]() {
+        for (int i = 0; i < G_COUNT; ++i) {
+            if (!j.in[i].present || !tex[i]->resource) continue;
+            const VkSubresKey ki = vk_subres_of(*static_cast<const OnrRrVkImage*>(tex[i]->resource));
+            for (int k = 0; k < G_COUNT; ++k) {
+                if (!j.in[k].present || !tex[k]->resource || ok[k]) continue;
+                if (ki == vk_subres_of(*static_cast<const OnrRrVkImage*>(tex[k]->resource))) {
+                    if (ok[i] && i < 8 && fallback_reason.empty())
+                        fallback_reason = "guide " + std::to_string(i) + ": aliases copied subresource (slot " + std::to_string(k) + ")";
+                    ok[i] = false;
+                }
             }
         }
+    };
+    demote_aliased();
+    VkImageView views[16] = {};
+    bool synth_view[16] = {};
+    bool any_view_failed = false;
+    for (int i = 0; i < 16; ++i) {
+        if (!ok[i]) continue;
+        const auto& im = *static_cast<const OnrRrVkImage*>(tex[i]->resource);
+        if (im.view != 0) {
+            views[i] = reinterpret_cast<VkImageView>(im.view);
+            continue;
+        }
+        VkImageView reused = VK_NULL_HANDLE;
+        for (int k = 0; k < i; ++k) {
+            if (!ok[k] || !synth_view[k]) continue;
+            const auto& prev = *static_cast<const OnrRrVkImage*>(tex[k]->resource);
+            if (prev.image == im.image && prev.format == im.format && prev.mip == im.mip && prev.layer == im.layer) {
+                reused = views[k];
+                break;
+            }
+        }
+        if (reused) {
+            views[i] = reused;
+            synth_view[i] = true;
+            continue;
+        }
+        const VkFormat fmt = VkFormat(im.format);
+        const VkImageAspectFlags aspect = vk_depth(fmt) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        views[i] = c->dev.recording_view(reinterpret_cast<VkImage>(im.image), fmt, aspect, im.mip, im.layer,
+                                         VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (!views[i]) {
+            ok[i] = false;
+            any_view_failed = true;
+            if (i < 8 && fallback_reason.empty())
+                fallback_reason = "guide " + std::to_string(i) + ": recording_view failed";
+        } else {
+            synth_view[i] = true;
+        }
     }
+    if (any_view_failed) demote_aliased();
     uint32_t mask = 0;
     for (int i = 0; i < 16; ++i) {
         if (!ok[i]) continue;
-        auto& im = *static_cast<const OnrRrVkImage*>(tex[i]->resource);
         j.in[i].direct = true;
         mask |= (1u << uint32_t(i));
-        c->dev.set_view(uint32_t(i), reinterpret_cast<VkImageView>(im.view), vk_layout(c, i, tex[i]->state));
+        c->dev.set_view(uint32_t(i), views[i], vk_layout(c, i, tex[i]->state));
     }
     return mask;
 }
@@ -4666,7 +4769,6 @@ bool vk_direct_output(Ctx* c, const Job& j, Rec& r, bool allow_direct_out, std::
         fallback_reason = "output format lacks formatless storage write (" + std::to_string(im.format) + ")";
         return false;
     }
-    if (!im.view) { fallback_reason = "output null VkImageView"; return false; }
     if (!(im.usage & VK_IMAGE_USAGE_STORAGE_BIT)) { fallback_reason = "output missing STORAGE_BIT"; return false; }
     if (lay != VK_IMAGE_LAYOUT_GENERAL) { fallback_reason = "output layout != GENERAL (" + std::to_string(unsigned(lay)) + ")"; return false; }
     if (j.f.output.x > 65535 || j.f.output.y > 65535) { fallback_reason = "output subrect origin > 65535"; return false; }
@@ -4681,7 +4783,13 @@ bool vk_direct_output(Ctx* c, const Job& j, Rec& r, bool allow_direct_out, std::
             return false;
         }
     }
-    c->dev.set_view(16, reinterpret_cast<VkImageView>(im.view), VK_IMAGE_LAYOUT_GENERAL);
+    VkImageView view = reinterpret_cast<VkImageView>(im.view);
+    if (!view && im.image) {
+        view = c->dev.recording_view(reinterpret_cast<VkImage>(im.image), VkFormat(im.format),
+                                     VK_IMAGE_ASPECT_COLOR_BIT, im.mip, im.layer, VK_IMAGE_USAGE_STORAGE_BIT);
+    }
+    if (!view) { fallback_reason = "output null VkImageView"; return false; }
+    c->dev.set_view(16, view, VK_IMAGE_LAYOUT_GENERAL);
     r.out_fmt = uint32_t(j.out_tf) | 256u, r.out_pitch = j.f.output.x | j.f.output.y << 16;
     return true;
 }
@@ -4937,10 +5045,12 @@ int32_t FinishVkDevice(void* setup, void* device, uint32_t* family, uint32_t* in
     const int r = onr_host::finish(setup, static_cast<VkDevice>(device), &f, &i, &added);
     if (family) *family = f;
     if (index) *index = i;
+    const bool shared_q = (f == ONR_RR_VK_QUEUE_SHARED || i == ONR_RR_VK_QUEUE_SHARED);
     std::lock_guard l(g_vk_setup_m);
     g_vk_setup = r ? std::string("the device was not created with it") :
-                     "added " + (added.empty() ? std::string("nothing (the game had it all)") : added) + "; the runtime's queue: family " + std::to_string(f) +
-                         ", index " + std::to_string(i);
+                     "added " + (added.empty() ? std::string("nothing (the game had it all)") : added) +
+                         (shared_q ? "; no spare queue left (shared queue requires host queue_lock/queue_unlock)"
+                                   : ("; the runtime's queue: family " + std::to_string(f) + ", index " + std::to_string(i)));
     return r ? fail(ONR_RR_FAILED, "the device was not created") : ONR_RR_OK;
 }
 

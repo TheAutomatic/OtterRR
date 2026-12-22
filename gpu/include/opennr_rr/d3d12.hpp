@@ -7,6 +7,7 @@
 #include "opennr_rr/vk.hpp"
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -114,6 +115,7 @@ public:
     // a list of its own on a queue of its own (create-time work and tests): begin_own(), recording, submit_own()
     void begin_own();
     void submit_own();
+    bool stuck() const { return stuck_.load(std::memory_order_acquire); }
     // texture <-> buffer copies on the bound list; states are the texture's (left as given)
     void copy_texture_to_buffer(ID3D12Resource* tex, uint32_t state, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y,
                                 uint32_t w, uint32_t h);
@@ -166,6 +168,7 @@ public:
     bool format_supports_typed_uav_store(uint32_t dxgi_fmt) const;
 #ifdef OPENRR_TEST_HOOKS
     uint64_t format_query_count_for_test() const;
+    const std::string& driver_key_for_test() const { return driver_key_; }
 #endif
     Image create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) override;
     void destroy(Image& i) override;
@@ -185,7 +188,7 @@ private:
     std::vector<uint8_t> elf_of(const std::string& spv_path, uint32_t subgroup);
     void bind_kernel(const Kernel& k, const void* push, uint32_t push_size);
     void staged(const Buffer& b, uint64_t off, uint64_t size, const void* data, uint32_t fill_value, bool is_fill);
-    void wait_own();
+    bool wait_own();
 
     ID3D12Device* dev_ = nullptr;
     void* ext_ = nullptr;   // IAmdExtD3DDevice5
@@ -200,6 +203,8 @@ private:
     ID3D12GraphicsCommandList* own_ = nullptr;
     ID3D12Fence* fence_ = nullptr;
     uint64_t fv_ = 0;
+    std::atomic<bool> stuck_{false};   // an own-queue list did not finish in 10 s: keep its allocator and in-flight buffers alive
+    std::atomic<bool> signal_failed_{false}; // q_->Signal() failed after ExecuteCommandLists: fv_ cannot prove completion
     struct SlotState {
         uint64_t serial = 0;
         bool own = false;

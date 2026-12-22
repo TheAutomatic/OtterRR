@@ -326,6 +326,9 @@ void query_list_allocator(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator*
     out_alloc = nullptr;
     out_alloc_epoch = 0;
     if (!cl) return;
+    // Hosts that never call OnrRrNotifyD3d12* have nothing to look up; avoid per-frame ReShade unwrap QI
+    // which breaks OptiScaler's split proxy when ReShade 6.7+ sits underneath.
+    if (!g_d3d_tracked.load(std::memory_order_relaxed)) return;
     auto lookup_locked = [&](ID3D12GraphicsCommandList* key) -> bool {
         auto it = g_list_to_alloc.find(key);
         if (it == g_list_to_alloc.end() || !it->second) return false;
@@ -440,8 +443,82 @@ void d3d12_test_set_host_tracked(bool tracked) {
 }
 #endif
 
+namespace {
+// MinGW-w64 does not ship <d3dkmthk.h>; mirror the exact Windows 10.0.26100.0 SDK x64 layout.
+struct OnrD3dkmtOpenAdapterFromLuid {
+    LUID AdapterLuid;
+    UINT hAdapter;
+};
+struct OnrD3dkmtDeviceIds {
+    UINT VendorID;
+    UINT DeviceID;
+    UINT SubVendorID;
+    UINT SubSystemID;
+    UINT RevisionID;
+    UINT BusType;
+};
+struct OnrD3dkmtQueryDeviceIds {
+    UINT PhysicalAdapterIndex;
+    OnrD3dkmtDeviceIds DeviceIds;
+};
+struct OnrD3dkmtQueryAdapterInfo {
+    UINT hAdapter;
+    UINT Type;
+    void* pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+};
+struct OnrD3dkmtCloseAdapter {
+    UINT hAdapter;
+};
+static_assert(sizeof(OnrD3dkmtOpenAdapterFromLuid) == 12);
+static_assert(sizeof(OnrD3dkmtQueryDeviceIds) == 28);
+static_assert(sizeof(OnrD3dkmtQueryAdapterInfo) == 24);
+static_assert(sizeof(OnrD3dkmtCloseAdapter) == 4);
+constexpr UINT kKmtQaiPhysicalAdapterDeviceIds = 31u;
+
+bool query_physical_pci_ids(LUID luid, char (&out)[40]) {
+    out[0] = '\0';
+    using OpenFn = LONG(WINAPI*)(OnrD3dkmtOpenAdapterFromLuid*);
+    using QueryFn = LONG(WINAPI*)(OnrD3dkmtQueryAdapterInfo*);
+    using CloseFn = LONG(WINAPI*)(const OnrD3dkmtCloseAdapter*);
+    static const auto fns = [] {
+        struct Fns {
+            OpenFn open = nullptr;
+            QueryFn query = nullptr;
+            CloseFn close = nullptr;
+        } r{};
+        HMODULE gdi = GetModuleHandleA("gdi32.dll");
+        if (!gdi) gdi = LoadLibraryA("gdi32.dll");
+        if (gdi) {
+            r.open = reinterpret_cast<OpenFn>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid"));
+            r.query = reinterpret_cast<QueryFn>(GetProcAddress(gdi, "D3DKMTQueryAdapterInfo"));
+            r.close = reinterpret_cast<CloseFn>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
+        }
+        return r;
+    }();
+    if (!fns.open || !fns.query || !fns.close) return false;
+    OnrD3dkmtOpenAdapterFromLuid open{};
+    open.AdapterLuid = luid;
+    if (fns.open(&open) != 0 || open.hAdapter == 0) return false;
+    bool ok = false;
+    OnrD3dkmtQueryDeviceIds di{};
+    OnrD3dkmtQueryAdapterInfo q{open.hAdapter, kKmtQaiPhysicalAdapterDeviceIds, &di, sizeof(di)};
+    if (fns.query(&q) == 0 && di.DeviceIds.VendorID != 0) {
+        std::snprintf(out, sizeof(out), "pci %04x:%04x:%02x",
+                      di.DeviceIds.VendorID, di.DeviceIds.DeviceID, di.DeviceIds.RevisionID);
+        ok = true;
+    }
+    const OnrD3dkmtCloseAdapter close{open.hAdapter};
+    fns.close(&close);
+    return ok;
+}
+}  // namespace
+
 D3dDevice::~D3dDevice() {
-    if (q_ && fence_) wait_own();
+    const bool own_busy = q_ && fence_ &&
+        (signal_failed_.load(std::memory_order_acquire) ||
+         (stuck_.load(std::memory_order_acquire) ? fence_->GetCompletedValue() < fv_ : !wait_own()));
+    if (own_busy) return;
     reap(true);
     {
         std::lock_guard<std::mutex> lock(fmt_cache_m_);
@@ -472,6 +549,8 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
         }
         aco_enabled_ = true;
         aco_strict_ = true;
+        stuck_.store(false, std::memory_order_relaxed);
+        signal_failed_.store(false, std::memory_order_relaxed);
         dev_ = unwrap_d3d12_device(dev, /*allow_heap_fallback=*/true);
         if (!dev_) throw std::runtime_error("D3dDevice::init: null ID3D12Device");
         {
@@ -503,7 +582,10 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
             }
             fac->Release();
         }
-        driver_key_ = compiler_->info().name + "|" + std::to_string(compiler_->info().driver_version) + "|" + compiler_->info().driver_info + "|" +
+        char ids[40]{};
+        query_physical_pci_ids(dev_->GetAdapterLuid(), ids);
+        driver_key_ = (ids[0] ? std::string(ids) : compiler_->info().name) + "|" +
+                      std::to_string(compiler_->info().driver_version) + "|" + compiler_->info().driver_info + "|" +
                       std::to_string(umd_ver.QuadPart) + "|patch 2";
         if (!cache_dir.empty()) cache_ = cache_dir + L"\\elf-" + std::filesystem::path(hex(fnv(driver_key_.data(), driver_key_.size()))).wstring();
 
@@ -552,19 +634,24 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
     }
 }
 
-void D3dDevice::wait_own() {
-    if (fence_->GetCompletedValue() >= fv_) return;
+bool D3dDevice::wait_own() {
+    if (fence_->GetCompletedValue() >= fv_) return true;
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!ev) return fence_->GetCompletedValue() >= fv_;
     fence_->SetEventOnCompletion(fv_, ev);
     WaitForSingleObject(ev, 10000);
     CloseHandle(ev);
+    return fence_->GetCompletedValue() >= fv_;
 }
 
 void D3dDevice::begin_own() {
-    own_m_.lock();
+    std::unique_lock<std::mutex> lock(own_m_);
+    if (stuck_.load(std::memory_order_acquire))
+        throw std::runtime_error("our own D3D12 queue did not finish its last list");
     check(ca_->Reset(), "CommandAllocator::Reset");
     check(own_->Reset(ca_, nullptr), "CommandList::Reset");
     bind(own_, kOwnSlot);
+    lock.release();
 }
 
 void D3dDevice::submit_own() {
@@ -576,11 +663,18 @@ void D3dDevice::submit_own() {
         q_->ExecuteCommandLists(1, &l);
         hr = q_->Signal(fence_, ++fv_);
         slots_[s].own_fv = fv_;
-        if (SUCCEEDED(hr)) wait_own();
+        if (FAILED(hr)) {
+            signal_failed_.store(true, std::memory_order_release);
+            stuck_.store(true, std::memory_order_release);
+        } else {
+            stuck_.store(!wait_own(), std::memory_order_release);
+        }
     }
     own_m_.unlock();
     check(hr, "own list");
     check(dev_->GetDeviceRemovedReason(), "the D3D12 device was removed");
+    if (stuck_.load(std::memory_order_acquire))
+        throw std::runtime_error("our own D3D12 queue did not finish a list in 10 s");
 }
 
 bool D3dDevice::slot_retired(SlotState& s, uint32_t) {
@@ -652,7 +746,8 @@ void D3dDevice::reap(bool all) {
     for (auto& g : grave_) {
         std::erase_if(g.wait_serials, [&](uint64_t s) { return serial_retired(s); });
         if (!g.wait_serials.empty()) {
-            grave_[keep++] = std::move(g);
+            if (&grave_[keep] != &g) grave_[keep] = std::move(g);
+            ++keep;
             continue;
         }
         if (g.obj) g.obj->Release();
@@ -986,17 +1081,20 @@ void D3dDevice::upload(const Buffer& b, const void* src, VkDeviceSize size, VkDe
     up->Map(0, nullptr, &p);
     memcpy(p, src, size_t(size));
     up->Unmap(0, nullptr);
-    begin_own();
-    auto* r = static_cast<ID3D12Resource*>(b.res);
-    D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    own_->ResourceBarrier(1, &t);
-    own_->CopyBufferRegion(r, off, up, 0, size);
-    std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
-    own_->ResourceBarrier(1, &t);
+    bool submitted = false;
     try {
+        begin_own();
+        auto* r = static_cast<ID3D12Resource*>(b.res);
+        D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        own_->ResourceBarrier(1, &t);
+        own_->CopyBufferRegion(r, off, up, 0, size);
+        std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
+        own_->ResourceBarrier(1, &t);
+        submitted = true;
         submit_own();
     } catch (...) {
-        up->Release();
+        if (!submitted || !stuck_.load(std::memory_order_acquire)) up->Release();
+        else destroy_raw(up);
         throw;
     }
     up->Release();
@@ -1004,17 +1102,20 @@ void D3dDevice::upload(const Buffer& b, const void* src, VkDeviceSize size, VkDe
 
 void D3dDevice::download(const Buffer& b, void* dst, VkDeviceSize size, VkDeviceSize off) {
     ID3D12Resource* rb = buffer(dev_, size, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
-    begin_own();
-    auto* r = static_cast<ID3D12Resource*>(b.res);
-    D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    own_->ResourceBarrier(1, &t);
-    own_->CopyBufferRegion(rb, 0, r, off, size);
-    std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
-    own_->ResourceBarrier(1, &t);
+    bool submitted = false;
     try {
+        begin_own();
+        auto* r = static_cast<ID3D12Resource*>(b.res);
+        D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        own_->ResourceBarrier(1, &t);
+        own_->CopyBufferRegion(rb, 0, r, off, size);
+        std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
+        own_->ResourceBarrier(1, &t);
+        submitted = true;
         submit_own();
     } catch (...) {
-        rb->Release();
+        if (!submitted || !stuck_.load(std::memory_order_acquire)) rb->Release();
+        else destroy_raw(rb);
         throw;
     }
     void* p = nullptr;
@@ -1283,6 +1384,11 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
             if (stem == "clear_range" && !clear_range_.pso) { pso->AddRef(); clear_range_ = k; }
             return k;
         } catch (const std::exception& e) {
+            if (const HRESULT removed = dev_->GetDeviceRemovedReason(); FAILED(removed)) {
+                char hr_buf[16];
+                std::snprintf(hr_buf, sizeof(hr_buf), "0x%08x", unsigned(removed));
+                throw std::runtime_error(stem + ": the D3D12 device was removed (" + hr_buf + ") while the kernel loaded (" + e.what() + ")");
+            }
             throw std::runtime_error(stem + ": required ACO: " + e.what());
         }
     } else log_compiler("compiler=LLPC");

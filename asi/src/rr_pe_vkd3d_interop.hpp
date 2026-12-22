@@ -158,7 +158,8 @@ inline bool probe_and_open(ID3D12Device* dev, InteropSession& out, std::string& 
     }
 
     openrr::pe::vkdevice::DeviceInfo prepared{};
-    const bool has_prepared = openrr::pe::vkdevice::get_device_info(vk_dev, &prepared) && prepared.prepared;
+    const bool has_device_rec = openrr::pe::vkdevice::get_device_info(vk_dev, &prepared);
+    const bool has_prepared = has_device_rec && prepared.prepared;
 
     // Verify required extensions on vkd3d-proton's VkDevice (added via winevulkan vkCreateDevice hook).
     // vkd3d-proton's GetDeviceExtensions() returns the extension list captured before vkCreateDevice,
@@ -183,7 +184,11 @@ inline bool probe_and_open(ID3D12Device* dev, InteropSession& out, std::string& 
 
         if (!has_cm || !has_wl) {
             interop->Release();
-            why = "vkd3d-proton VkDevice lacks VK_KHR_cooperative_matrix/workgroup_memory_explicit_layout; load OptiScaler early (e.g. dxgi.dll) so OpenRR prepares the Vulkan device at vkCreateDevice";
+            if (has_device_rec && !prepared.prepare_error.empty()) {
+                why = "vkd3d-proton VkDevice was not prepared at vkCreateDevice: " + prepared.prepare_error;
+            } else {
+                why = "vkd3d-proton VkDevice lacks VK_KHR_cooperative_matrix/workgroup_memory_explicit_layout; load OptiScaler early (e.g. dxgi.dll) so OtterRR prepares the Vulkan device at vkCreateDevice";
+            }
             return false;
         }
 
@@ -203,7 +208,11 @@ inline bool probe_and_open(ID3D12Device* dev, InteropSession& out, std::string& 
             }
             if (phys_has_f8) {
                 interop->Release();
-                why = "vkd3d-proton VkDevice lacks VK_EXT_shader_float8; load OptiScaler early (e.g. dxgi.dll with WINEDLLOVERRIDES=\"dxgi=n,b\") so OpenRR prepares the Vulkan device at vkCreateDevice";
+                if (has_device_rec && !prepared.prepare_error.empty()) {
+                    why = "vkd3d-proton VkDevice was not prepared at vkCreateDevice: " + prepared.prepare_error;
+                } else {
+                    why = "vkd3d-proton VkDevice lacks VK_EXT_shader_float8; load OptiScaler early (e.g. dxgi.dll with WINEDLLOVERRIDES=\"dxgi=n,b\") so OtterRR prepares the Vulkan device at vkCreateDevice";
+                }
                 return false;
             }
         }
@@ -217,40 +226,69 @@ inline bool probe_and_open(ID3D12Device* dev, InteropSession& out, std::string& 
     }
 
     uint32_t api_ver = has_prepared ? prepared.api_version : VK_API_VERSION_1_3;
-    uint32_t qfam = has_prepared ? prepared.queue_family : 0;
-    uint32_t qidx = has_prepared ? prepared.queue_index : UINT32_MAX;
+    const bool need_shared_queue =
+        !has_prepared || prepared.shared_queue ||
+        prepared.queue_family == ONR_RR_VK_QUEUE_SHARED ||
+        prepared.queue_index == ONR_RR_VK_QUEUE_SHARED;
+    uint32_t qfam = need_shared_queue ? 0 : prepared.queue_family;
+    uint32_t qidx = need_shared_queue ? UINT32_MAX : prepared.queue_index;
     VkQueue vk_q = VK_NULL_HANDLE;
     ID3D12CommandQueue* own_q = nullptr;
 
-    if (!has_prepared) {
-        D3D12_COMMAND_QUEUE_DESC qd{};
-        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&own_q))) || !own_q ||
-            FAILED(interop->GetVulkanQueueInfo(own_q, &vk_q, &qfam)) || !vk_q) {
-            if (own_q) own_q->Release();
-            interop1->Release();
-            interop->Release();
-            why = "vkd3d-proton GetVulkanQueueInfo failed";
-            return false;
-        }
+    if (need_shared_queue) {
         uint32_t nf = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(phys, &nf, nullptr);
         std::vector<VkQueueFamilyProperties> qfp(nf);
-        vkGetPhysicalDeviceQueueFamilyProperties(phys, &nf, qfp.data());
-        const uint32_t qc = qfam < nf ? qfp[qfam].queueCount : 0u;
-        for (uint32_t i = 0; i < qc; ++i) {
-            VkQueue cand = VK_NULL_HANDLE;
-            vkGetDeviceQueue(vk_dev, qfam, i, &cand);
-            if (cand == vk_q) {
-                qidx = i;
-                break;
+        if (nf) vkGetPhysicalDeviceQueueFamilyProperties(phys, &nf, qfp.data());
+
+        bool got_qinfo = false;
+        auto try_acquire_queue = [&](D3D12_COMMAND_LIST_TYPE qtype) -> bool {
+            D3D12_COMMAND_QUEUE_DESC qd{};
+            qd.Type = qtype;
+            ID3D12CommandQueue* cand_q = nullptr;
+            VkQueue cand_vk_q = VK_NULL_HANDLE;
+            uint32_t cand_qfam = 0;
+            if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&cand_q))) || !cand_q) {
+                if (cand_q) cand_q->Release();
+                return false;
             }
-        }
-        if (qidx == UINT32_MAX) {
-            own_q->Release();
+            if (FAILED(interop->GetVulkanQueueInfo(cand_q, &cand_vk_q, &cand_qfam)) || !cand_vk_q) {
+                cand_q->Release();
+                return false;
+            }
+            got_qinfo = true;
+            if (cand_qfam >= nf || (qfp[cand_qfam].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0) {
+                cand_q->Release();
+                return false;
+            }
+            uint32_t cand_qidx = UINT32_MAX;
+            const uint32_t qc = qfp[cand_qfam].queueCount;
+            for (uint32_t i = 0; i < qc; ++i) {
+                VkQueue q = VK_NULL_HANDLE;
+                vkGetDeviceQueue(vk_dev, cand_qfam, i, &q);
+                if (q == cand_vk_q) {
+                    cand_qidx = i;
+                    break;
+                }
+            }
+            if (cand_qidx == UINT32_MAX) {
+                cand_q->Release();
+                return false;
+            }
+            own_q = cand_q;
+            vk_q = cand_vk_q;
+            qfam = cand_qfam;
+            qidx = cand_qidx;
+            return true;
+        };
+
+        // Prefer a COMPUTE queue so one-shot runtime uploads never contend with the main Direct queue.
+        if (!try_acquire_queue(D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
+            !try_acquire_queue(D3D12_COMMAND_LIST_TYPE_DIRECT)) {
             interop1->Release();
             interop->Release();
-            why = "vkd3d-proton queue has no matching Vulkan family/index";
+            why = got_qinfo ? "vkd3d-proton queue has no matching compute Vulkan family/index"
+                            : "vkd3d-proton GetVulkanQueueInfo failed";
             return false;
         }
     }
@@ -272,8 +310,8 @@ inline bool probe_and_open(ID3D12Device* dev, InteropSession& out, std::string& 
     out.queue_index = qidx;
     out.supports_d24s8 = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
 
-    log("[OtterRR] vkd3d-proton direct Vulkan interop active (prepared=%d, fp8_ext=%d, interop1=%d, qfam=%u, qidx=%u)",
-        int(has_prepared), int(has_f8), int(interop1 != nullptr), qfam, qidx);
+    log("[OtterRR] vkd3d-proton direct Vulkan interop active (prepared=%d, shared_q=%d, fp8_ext=%d, interop1=%d, qfam=%u, qidx=%u)",
+        int(has_prepared), int(own_q != nullptr), int(has_f8), int(interop1 != nullptr), qfam, qidx);
     return true;
 }
 
@@ -369,6 +407,7 @@ inline bool fill_vk_image(InteropSession& s, const OnrRrTexture& src, OnrRrVkIma
     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
     s.interop->GetVulkanImageLayout(res, D3D12_RESOURCE_STATES(src.state), &layout);
     const D3D12_RESOURCE_DESC desc = res->GetDesc();
+    if (desc.SampleDesc.Count != 1) return false;
     VkFormat vk_fmt = dxgi_to_vk_format(desc.Format, desc.Flags, s.supports_d24s8);
     if (vk_fmt == VK_FORMAT_UNDEFINED) vk_fmt = created_fmt;
     if (vk_fmt == VK_FORMAT_UNDEFINED) return false;
@@ -376,6 +415,13 @@ inline bool fill_vk_image(InteropSession& s, const OnrRrTexture& src, OnrRrVkIma
     uint32_t usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    // Only allow direct synthetic 2D single-sample VkImageView when format matches the created VkImage format
+    // (vkd3d-proton creates R32/R16 typeless resources as UINT with MUTABLE_FORMAT allowing float views).
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        created_fmt == VK_FORMAT_UNDEFINED ||
+        (vk_fmt != created_fmt && desc.Format != DXGI_FORMAT_R32_TYPELESS && desc.Format != DXGI_FORMAT_R16_TYPELESS)) {
+        usage &= ~uint32_t(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+    }
 
     out_img = {};
     out_img.image = vk_handle;

@@ -1625,7 +1625,19 @@ bool vk_rr_capable(VkPhysicalDevice phys = VK_NULL_HANDLE, VkDevice dev = VK_NUL
         if (!di.prepared) {
             static std::atomic<bool> logged_unprepared{false};
             if (!logged_unprepared.exchange(true, std::memory_order_relaxed)) {
-                log("[OtterRR] Vulkan capability check: game's VkDevice was not prepared at vkCreateDevice; Ray Reconstruction not offered");
+                if (!di.prepare_error.empty()) {
+                    log("[OtterRR] Vulkan capability check: game's VkDevice was not prepared at vkCreateDevice (%s); Ray Reconstruction not offered",
+                        di.prepare_error.c_str());
+                } else {
+                    log("[OtterRR] Vulkan capability check: game's VkDevice was not prepared at vkCreateDevice; Ray Reconstruction not offered");
+                }
+            }
+            return false;
+        }
+        if (di.shared_queue) {
+            static std::atomic<bool> logged_shared_q{false};
+            if (!logged_shared_q.exchange(true, std::memory_order_relaxed)) {
+                log("[OtterRR] Vulkan capability check: game's VkDevice has no spare queue left for dedicated runtime submits; Ray Reconstruction not offered");
             }
             return false;
         }
@@ -3281,8 +3293,17 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
     ensure_deferred_init();
 
     openrr::pe::vkdevice::DeviceInfo di{};
-    if (!openrr::pe::vkdevice::get_device_info(dev, &di) || !di.prepared) {
-        log("[OtterRR] Vulkan CreateFeature: device %p was not prepared with runtime extensions/queue", static_cast<void*>(dev));
+    if (!openrr::pe::vkdevice::get_device_info(dev, &di) || !di.prepared || di.shared_queue) {
+        if (di.shared_queue) {
+            log("[OtterRR] Vulkan CreateFeature: device %p has no spare queue left for dedicated runtime submits",
+                static_cast<void*>(dev));
+        } else if (!di.prepare_error.empty()) {
+            log("[OtterRR] Vulkan CreateFeature: device %p was not prepared at vkCreateDevice (%s)",
+                static_cast<void*>(dev), di.prepare_error.c_str());
+        } else {
+            log("[OtterRR] Vulkan CreateFeature: device %p was not prepared with runtime extensions/queue",
+                static_cast<void*>(dev));
+        }
         return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     }
     if (!di.instance) {

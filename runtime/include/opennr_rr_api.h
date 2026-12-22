@@ -90,8 +90,8 @@ enum OnrRrPreset {
     ONR_RR_PRESET_QUALITY = 1,           // Quality: quality.onrwdiff + Mode 5 L4+L5 (falls back to 0-step L4+L5 if patch absent)
     ONR_RR_PRESET_BALANCED = 2,          // Balanced (Default): balanced.onrwdiff + 4-Dec HeadFA + Mode 5 L4+L5 (fail-closed to Full)
     ONR_RR_PRESET_PERFORMANCE = 3,       // Performance: performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (fail-closed to Full)
-    ONR_RR_PRESET_ULTRA_PERFORMANCE = 4, // Ultra Performance: RDNA4 ultra_perf.onrslim1 + performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (RDNA3 fallback: ultra_perf_compat.onrwdiff / 0-step Mode 5 L2)
-    ONR_RR_PRESET_V2_EXPERIMENTAL = 5,   // v2.0 (Experimental): RDNA4 bundled v2.onrv2c1 + v2.onrwdiff + Mode 5 L4+L5 (RDNA3 fallback: Balanced/Full)
+    ONR_RR_PRESET_ULTRA_PERFORMANCE = 4, // Ultra Performance: ultra_perf.onrslim1 + performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (compat fallback: ultra_perf_compat.onrwdiff if L1 Slim unavailable)
+    ONR_RR_PRESET_V2_EXPERIMENTAL = 5,   // v2.0 (Not Recommended): bundled v2.onrv2c1 + v2.onrwdiff + Mode 5 L4+L5 on RDNA4 & RDNA3 shaders-gfx11 (fallback to Balanced/Full if unavailable)
 };
 
 enum OnrRrState {
@@ -181,6 +181,10 @@ typedef struct OnrRrVkDevice {
 } OnrRrVkDevice;
 
 #define ONR_RR_VK_DEVICE_SIZE_V1 ((uint32_t)offsetof(OnrRrVkDevice, queue_user))
+// Returned by FinishVkDevice for queue_family/queue_index when every compute-capable queue family was already
+// fully requested by the host: the device was still prepared with required extensions/features, and Create()
+// requires the host to pass a concrete shared queue with queue_lock/queue_unlock callbacks.
+#define ONR_RR_VK_QUEUE_SHARED UINT32_MAX
 
 // A texture of a Vulkan frame: OnrRrTexture.resource points to one (read during the call only), OnrRrTexture.state is
 // its VkImageLayout, left as it is. The NGX Vulkan resource's image view info, one mip level of one layer. With a view
@@ -352,7 +356,8 @@ typedef struct OnrRrApi5 {
     // device with out. ONR_RR_UNSUPPORTED (GetLastError says why): out is the game's own, the Vulkan host backend is
     // not offered. Structures of the game's chain may be changed in place until FinishVkDevice puts them back.
     int32_t (*PrepareVkDevice)(void* physical_device, const void* create_info, void* out, void** setup);
-    // After the create (device: the VkDevice, null when it failed). The runtime's queue; ONR_RR_OK when setup was
+    // After the create (device: the VkDevice, null when it failed). The runtime's queue (or ONR_RR_VK_QUEUE_SHARED
+    // when no spare queue remained and the host must share a locked compute queue); ONR_RR_OK when setup was
     // prepared and the device created.
     int32_t (*FinishVkDevice)(void* setup, void* device, uint32_t* queue_family, uint32_t* queue_index);
     // The whole frame into command_buffer (a VkCommandBuffer of the device, recording, outside a render pass): the

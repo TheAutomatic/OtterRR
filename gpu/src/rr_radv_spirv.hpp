@@ -41,6 +41,17 @@ inline bool is_radv_native_precision_stem(const std::string& stem) {
     return kNativeOnly.count(stem) != 0;
 }
 
+// Match the wave width configured for offline ACO records in asi/build/build_asi.sh (--wave64-shaders).
+inline uint32_t radv_aco_set_wave(const std::string& stem) {
+    static const std::unordered_set<std::string> kWave64 = {
+        "post_f_lt", "post_f_lx", "post_dlt_f_lt", "post_dlt_f_lx",
+        "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx", "d3d_enc0_attr_f_w_lt", "d3d_enc0_attr_f_w_lx",
+        "d3d_enc0_attr_f_k32steady_lt",
+        "d3d_downsample_lt", "d3d_downsample_tl_lt", "d3d_ae", "pooled_history2_lt", "downsample_lt",
+    };
+    return kWave64.count(stem) ? 64u : 32u;
+}
+
 // Read OpExecutionMode LocalSize.x for the single GLCompute entry point (default "main").
 // Returns 0 on invalid SPIR-V, LocalSizeId, or BuiltIn WorkgroupSize override.
 inline uint32_t spirv_local_size_x(const uint8_t* bytes, size_t size, const char* entry_name = "main") {
