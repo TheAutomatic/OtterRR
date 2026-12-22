@@ -322,6 +322,26 @@ if echo "$nv_imports" | grep -Eiq '(vulkan-1|winevulkan|amdvlk64)\.dll'; then
     echo "FATAL: ngx_raw_capture.asi must NOT import Vulkan DLLs (got: $nv_imports)" >&2
     exit 1
 fi
+sign_pe=${OPENRR_SIGN:-auto}
+case "$sign_pe" in
+    1)
+        python3 asi/build/sign_pe.py "$stage" "$nv_stage"
+        ;;
+    auto)
+        if command -v openssl >/dev/null 2>&1 && command -v osslsigncode >/dev/null 2>&1; then
+            python3 asi/build/sign_pe.py "$stage" "$nv_stage"
+        else
+            echo "Skipping self-signing (openssl or osslsigncode not found; set OPENRR_SIGN=1 to require it)"
+        fi
+        ;;
+    0)
+        echo "Skipping self-signing (OPENRR_SIGN=0)"
+        ;;
+    *)
+        echo "FATAL: invalid OPENRR_SIGN='$sign_pe' (expected auto, 1, or 0)" >&2
+        exit 1
+        ;;
+esac
 pkg_zip=${OPENRR_PACKAGE_ZIP:-auto}
 if [[ "$pkg_zip" == "1" || ( "$pkg_zip" == "auto" && -f "$stage/OtterRR/aco/gfx1201/openrr-d3d12-v1/manifest.json" && -f "$stage/OtterRR/aco/gfx1200/openrr-d3d12-v1/manifest.json" ) ]]; then
     pkg_args=(--stage "$stage" --out-dir "${OPENRR_DIST_DIR:-dist}" --jobs "$jobs")

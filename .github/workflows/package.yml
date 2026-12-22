@@ -51,7 +51,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates git xz-utils python3 g++ ninja-build \
             g++-mingw-w64-x86-64-win32 gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 \
-            glslang-tools spirv-tools libvulkan-dev libexpat1
+            glslang-tools spirv-tools libvulkan-dev libexpat1 openssl osslsigncode
 
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -107,6 +107,7 @@ jobs:
         env:
           OPENRR_CLEAN_STAGE: '1'
           OPENRR_BUILD_ACO: '1'
+          OPENRR_SIGN: '1'
           OPENRR_PACKAGE_ZIP: '1'
           OPENRR_PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
@@ -138,11 +139,17 @@ jobs:
           with zipfile.ZipFile(main_zips[0]) as zf:
               bad = [n for n in zf.namelist() if "ngx_raw_capture" in n.lower()]
               assert not bad, f"Main zip unexpectedly contains NV raw capture files: {bad}"
+              import sys
+              sys.path.insert(0, "asi/build")
+              import sign_pe
+              for pe_name in ("OptiScaler/plugins/OtterRR.asi", "OtterRR/tools/otterrr-cap-check.exe"):
+                  assert sign_pe.has_authenticode_signature(zf.read(pe_name)), f"Missing Authenticode signature: {pe_name}"
           with zipfile.ZipFile(nv_zips[0]) as zf:
               names = tuple(sorted(zf.namelist()))
               expected_names = ("LICENSE.txt", "README.txt", "ngx_raw_capture.asi", "ngx_raw_capture.ini")
               assert names == expected_names, f"NV zip entries mismatch: {names} != {expected_names}"
-          print(f"Verified {main_zips[0].name} and {nv_zips[0].name} isolation & SHA-256.")
+              assert sign_pe.has_authenticode_signature(zf.read("ngx_raw_capture.asi")), "Missing Authenticode signature: ngx_raw_capture.asi"
+          print(f"Verified {main_zips[0].name} and {nv_zips[0].name} isolation, signatures & SHA-256.")
           PY
 
       - name: Upload release package artifact
