@@ -304,6 +304,7 @@ typedef struct NVSDK_NGX_Resource_VK
 #define NVSDK_NGX_Parameter_SizeInBytes "SizeInBytes"
 #define NVSDK_NGX_Parameter_DLSSMode "DLSSMode"
 #define NVSDK_NGX_Parameter_Reset "Reset"
+#define NVSDK_NGX_Parameter_Sharpness "Sharpness"
 #define NVSDK_NGX_Parameter_Color "Color"
 #define NVSDK_NGX_Parameter_Output "Output"
 #define NVSDK_NGX_Parameter_Depth "Depth"

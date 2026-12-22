@@ -155,37 +155,51 @@ const char kDefaultIni[] =
     "\n"
     "; ============================================================================\n"
     "; [Debug] Offline Diagnostic Frame Capture (DISABLED by default; zero overhead)\n"
-    "; 离线诊断抓帧（默认彻底关闭，不占显存/内存/性能，也不轮询任何键盘快捷键）\n"
+    "; When commented out, no VRAM/RAM/CPU overhead is incurred and no hotkey is polled.\n"
     ";\n"
-    "; Usage & Recommended Capture Habits (for users or AI assistants):\n"
-    "; 使用方式与推荐录制习惯（方便用户或对方的 AI 直接按规范配置）：\n"
-    ";   1. Enable / 开启：取消下方 [Debug] 与各行前面的分号 `;` 并保存（支持约 0.5 秒自动热重载，亦可在菜单点 Re-init Upscaler 或重启生效）；录完请重新注释或删除。\n"
-    ";   2. Resolution / 分辨率：强烈建议将游戏设为 1080p 输出 + DLSS Quality（720p 渲染），\n"
-    ";      除非明确要求复现 4K 问题，否则不要选 4K（4K 单段体积大 4 倍）。\n"
-    ";      Set game to 1080p output + DLSS Quality (720p render); avoid 4K unless specifically requested.\n"
-    ";   3. Hotkey / 热键：默认 Ctrl + Shift + F9（仅开启下方开关时生效），可用 CaptureHotkey 自定义单键或组合键\n"
-    ";      （如 Pause、ScrollLock、F11、Numpad0、Alt+F10、Ctrl+Alt+F12 或 0x7A，最多 4 键；若游戏冲突请改单键）：\n"
-    ";      - 低音短嘀 (880 Hz)：开始录制 -> 请立刻匀速转视角/移动，不要原地静止！\n"
-    ";      - 高音短嘀 (1320 Hz)：本段已落盘完成；可切到下个场景再按热键录 clip_0001...\n"
-    ";      - 连续两声低沉嘀 (440 Hz)：目标磁盘剩余空间不足 5 GB，已自动安全拒绝。\n"
-    ";   4. Frames / 帧数：报 bug/花屏/鬼影推荐 CaptureFrames = 16；训练采集推荐 36（硬上限 60）。\n"
-    ";      Use 16 for bug reports, 36 for training clips (hard cap: 60).\n"
-    ";   5. Location / 保存位置：请勿写进游戏安装目录！推荐填非系统大空间盘（如 D:\\openrr-captures）；\n"
-    ";      若留空或填 auto，自动保存在 %LOCALAPPDATA%\\OpenRR\\captures\\<游戏进程名>\\。\n"
-    ";      Never point into the game install folder; empty/auto saves to %LOCALAPPDATA%\\OpenRR\\captures\\<ExeName>\\.\n"
-    ";   6. Mode & Preset / 模式与档位：采集训练语料时务必在 [OtterRR] 设为 Mode = standard（不要用 fidelity/legacy）且 Preset = full\n"
-    ";      （保存 OtterRR.ini 后约 0.5 秒自动热重载生效，亦可手动点击 Re-init Upscaler）；\n"
-    ";      若是报 bug / 复现花屏，则保持出问题的档位录制即可（.onrcap 文件头会自动记录当前模式与档位）。\n"
-    ";      For training captures, ALWAYS set Mode = standard (NOT fidelity/legacy) and Preset = full in [OtterRR]\n"
-    ";      (external OtterRR.ini edits auto-reload within ~0.5 s, or click Re-init Upscaler);\n"
-    ";      for bug reports, keep the mode/preset where the artifact occurs (.onrcap headers record active mode & preset).\n"
+    "; Usage:\n"
+    ";   1. Enable: remove the leading ';' on [Debug] and the keys below, then save.\n"
+    ";      OtterRR.ini edits auto-reload within ~0.5 s (or click Re-init Upscaler).\n"
+    ";      Re-comment or remove the section after capturing.\n"
+    ";   2. CaptureFormat:\n"
+    ";      raw_ngx = Raw NGX-DLSSD inputs and parameters in original DXGI formats\n"
+    ";                (~1/4 size of onrcap; recommended for cross-implementation\n"
+    ";                comparison and game integration diagnostics; D3D12 Direct only).\n"
+    ";      onrcap  = OtterRR internal pipeline snapshot (used for internal\n"
+    ";                regression testing and pipeline diagnostics). Omitted key\n"
+    ";                keeps legacy default 'onrcap'.\n"
+    ";   3. Resolution: 1080p output + DLSS Quality (720p render) is recommended\n"
+    ";      unless reproducing a higher-resolution issue.\n"
+    ";   4. Hotkey: default F9 (active only while CaptureEnabled = true).\n"
+    ";      Customize with a single key or chord (up to 4 keys), e.g.:\n"
+    ";      F9, Pause, ScrollLock, F11, Numpad0, Alt+F10, Ctrl+Shift+F9, or 0x7A.\n"
+    ";      - Low beep (880 Hz): recording started (move camera steadily if testing motion).\n"
+    ";      - High beep (1320 Hz): clip finished and saved.\n"
+    ";      - Double low beep (440 Hz): rejected (e.g. insufficient free space or unsupported path).\n"
+    ";   5. Frames: 16 is recommended for diagnostics (hard cap: 60).\n"
+    ";   6. CaptureRef:\n"
+    ";      auto = onrcap -> 1 (keeps initial history + first/last reference),\n"
+    ";             raw_ngx -> 0 (inputs only, smallest footprint).\n"
+    ";      0    = inputs only.\n"
+    ";      1    = also save first and last live output frames for replay self-checks.\n"
+    ";   7. CaptureForceReset (raw_ngx only, default false):\n"
+    ";      Never enabled implicitly by CaptureRef; when true, applies Reset=1 on\n"
+    ";      clip frame 0 locally for cold-start replay checks.\n"
+    ";   8. Location: avoid pointing inside the game install directory; prefer a\n"
+    ";      large data drive (e.g. D:\\openrr-captures). Empty or 'auto' saves to\n"
+    ";      %LOCALAPPDATA%\\OpenRR\\captures\\<ExeName>\\.\n"
+    ";   9. Keep the Mode and Preset where the issue occurs when diagnosing artifacts.\n"
+    ";      (Internal snapshots also record active mode/preset; raw_ngx records\n"
+    ";      effective OtterRR settings separately from raw NGX parameters.)\n"
     "; ============================================================================\n"
     ";[Debug]\n"
     ";CaptureEnabled = true\n"
+    ";CaptureFormat = raw_ngx\n"
     ";CaptureDir = D:\\openrr-captures\n"
     ";CaptureFrames = 16\n"
-    ";CaptureRef = 1\n"
-    ";CaptureHotkey = Ctrl+Shift+F9\n";
+    ";CaptureRef = auto\n"
+    ";CaptureForceReset = false\n"
+    ";CaptureHotkey = F9\n";
 
 void apply_main_key(Config& c, const std::string& key, const std::string& val,
                     bool& legacy_fast_mode_seen, bool& preset_explicit) {
@@ -311,14 +325,24 @@ LoadStatus load_file_checked(const std::string& path, Config& out, bool strict_s
             } else if (pass == 0 && section == "debug") {
                 if (key == "captureenabled") {
                     if (auto b = parse_bool(val)) c.capture_enabled = *b;
+                } else if (key == "captureformat") {
+                    const std::string lval = lower(val);
+                    if (lval == "onrcap" || lval == "raw_ngx") c.capture_format = lval;
                 } else if (key == "capturedir") {
                     c.capture_dir = val;
                 } else if (key == "captureframes") {
                     const int parsed = static_cast<int>(std::lround(clamp_float(val, 1.0f, 60.0f, 16.0f)));
                     c.capture_frames = std::clamp(parsed, 1, 60);
                 } else if (key == "captureref") {
-                    const int parsed = static_cast<int>(std::lround(clamp_float(val, 0.0f, 2.0f, 1.0f)));
-                    c.capture_ref = std::clamp(parsed, 0, 2);
+                    const std::string lval = lower(val);
+                    if (lval == "auto" || lval.empty()) {
+                        c.capture_ref = -1;
+                    } else {
+                        const int parsed = static_cast<int>(std::lround(clamp_float(val, 0.0f, 2.0f, -1.0f)));
+                        c.capture_ref = (parsed < 0) ? -1 : std::clamp(parsed, 0, 2);
+                    }
+                } else if (key == "captureforcereset") {
+                    if (auto b = parse_bool(val)) c.capture_force_reset = *b;
                 } else if (key == "capturehotkey") {
                     c.capture_hotkey = val;
                 }
@@ -362,16 +386,26 @@ std::string describe_effective_diff(const Config& a, const Config& b) {
         a.use_reflection_motion_vectors != b.use_reflection_motion_vectors ||
         a.use_layer_opacity_and_motion != b.use_layer_opacity_and_motion;
     if (guides_changed) add("Guides=updated");
-    if (a.capture_enabled != b.capture_enabled || a.capture_dir != b.capture_dir ||
-        a.capture_frames != b.capture_frames || a.capture_ref != b.capture_ref ||
+    if (a.capture_enabled != b.capture_enabled || a.capture_format != b.capture_format ||
+        a.capture_dir != b.capture_dir || a.capture_frames != b.capture_frames ||
+        effective_capture_ref(a) != effective_capture_ref(b) ||
+        a.capture_force_reset != b.capture_force_reset ||
         a.capture_hotkey != b.capture_hotkey) {
         add(std::string("Capture=") + (b.capture_enabled ? "on" : "off") +
-            "[" + b.capture_hotkey + "," + std::to_string(b.capture_frames) + "f]");
+            "[" + b.capture_format + "," + b.capture_hotkey + "," +
+            std::to_string(b.capture_frames) + "f,ref=" +
+            std::to_string(effective_capture_ref(b)) +
+            (b.capture_force_reset ? ",forceReset" : "") + "]");
     }
     return out;
 }
 
 } // namespace
+
+int effective_capture_ref(const Config& c) {
+    if (c.capture_ref >= 0) return std::clamp(c.capture_ref, 0, 2);
+    return (lower(trim(c.capture_format)) == "raw_ngx") ? 0 : 1;
+}
 
 int network_mode_level(const std::string& value) {
     const auto mode = lower(trim(value));

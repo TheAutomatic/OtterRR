@@ -585,6 +585,7 @@ struct Ctx {
     VkImageLayout logged_layout[G_COUNT + 1] = {};
     int logged_flow = -1;
     int logged_paths = -1;
+    uint32_t resets_interval = 0;
 #ifdef OPENRR_TEST_HOOKS
     bool last_ran_ingest = false;
     OnrTestFrameDiag last_frame_diag{};
@@ -1766,6 +1767,7 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
             c->pending_reset = false;
         }
         EngineFrame ef = engine_frame(c, j);
+        if (ef.reset) ++c->resets_interval;
         if (tl_view) ef.transparency = 0, ef.transparency_view = G_TL + 1, ef.transparency_origin = j.in[G_TL].x | j.in[G_TL].y << 16;
         auto view = [&](int s) { return 1ull << 63 | uint64_t(j.in[s].x | j.in[s].y << 16) << 8 | uint64_t(s); };
         if (sss_view) ef.sss = view(G_SSS);
@@ -1803,14 +1805,17 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
             else if (!c->engine.direct_guides_ok()) c->last_fallback_in = "d3d_enc0_attr_f/d3d_ae unavailable";
             else c->last_fallback_in = "ingest kernel is copy path";
         }
-        const bool actual_sampler=EngineRuntimeTraceAccess::sampled(c->engine);
-        const bool actual_flow=EngineRuntimeTraceAccess::flow(c->engine);
-        const int paths=int(direct) | int(img)<<1 | int(actual_sampler)<<2 | int(actual_flow)<<3;
-        if((c->use_d3d || c->vk_host) && paths!=c->logged_paths) {
-            g_log("runtime paths (%s): direct_guides=%u direct_output=%u sampler=%u flow=%u",
+        const bool actual_sampler = EngineRuntimeTraceAccess::sampled(c->engine);
+        const bool actual_flow = EngineRuntimeTraceAccess::flow(c->engine);
+        const bool actual_hist_opt = EngineRuntimeTraceAccess::hist_opt(c->engine);
+        const int paths = int(direct) | (int(img) << 1) | (int(actual_sampler) << 2) | (int(actual_flow) << 3) |
+                          (int(tl_view) << 4) | (int(actual_hist_opt) << 5);
+        if ((c->use_d3d || c->vk_host) && paths != c->logged_paths) {
+            g_log("runtime paths (%s): direct_guides=%u direct_output=%u sampler=%u flow=%u tl_view=%u hist_opt=%u",
                   c->vk_host ? "vulkan-host" : "d3d12",
-                  unsigned(direct),unsigned(img),unsigned(actual_sampler),unsigned(actual_flow));
-            c->logged_paths=paths;
+                  unsigned(direct), unsigned(img), unsigned(actual_sampler), unsigned(actual_flow),
+                  unsigned(tl_view), unsigned(actual_hist_opt));
+            c->logged_paths = paths;
         }
         c->engine.set_output_image(false);
         d.stamp();
@@ -2174,12 +2179,13 @@ void log_frame(Ctx* c, I2 render) {
     float raw_p50 = 0, raw_p95 = 0;
     gpu_raw_percentiles(c->gpu_raw_hist, raw_p50, raw_p95);
     g_log("frame %llu: render %dx%d -> %dx%d, %s, %s, GPU raw %.2f ms (p50 %.2f, p95 %.2f of %zu), clean %.2f ms (average %.2f ms; mean since the last line: ingest %.3f, network %.2f, "
-          "pack %.3f)",
+          "pack %.3f), resets=%u",
           (unsigned long long)c->frames, render.x, render.y, c->out_size.x, c->out_size.y, c->engine.lite_active() ? "fast mode on" : "fast mode off",
           c->vk_host ? "Vulkan (the game's device)" : c->use_d3d ? "D3D12" : "Vulkan", c->gpu_raw_last, raw_p50, raw_p95, c->gpu_raw_hist.size(),
           c->gpu_last, avg, c->split[0] / std::max(c->split_n, 1u),
-          c->split[1] / std::max(c->split_n, 1u), c->split[2] / std::max(c->split_n, 1u));
-    c->split[0] = c->split[1] = c->split[2] = 0, c->split_n = 0;
+          c->split[1] / std::max(c->split_n, 1u), c->split[2] / std::max(c->split_n, 1u),
+          c->resets_interval);
+    c->split[0] = c->split[1] = c->split[2] = 0, c->split_n = 0, c->resets_interval = 0;
     if (c->gaps_n) {
         std::string g;
         char b[24];

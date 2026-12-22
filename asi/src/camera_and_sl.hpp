@@ -88,6 +88,25 @@ struct Constants : BaseStructure {
 
 } // namespace sl
 
+enum class SlHookState : uint8_t {
+    NotTried = 0,
+    NoModule,
+    NoExport,
+    Hooked,
+    HookFailed,
+};
+
+inline const char* sl_hook_state_name(SlHookState s) {
+    switch (s) {
+    case SlHookState::NotTried: return "not_tried";
+    case SlHookState::NoModule: return "no_module";
+    case SlHookState::NoExport: return "no_export";
+    case SlHookState::Hooked: return "hooked";
+    case SlHookState::HookFailed: return "hook_failed";
+    }
+    return "unknown";
+}
+
 class SlCameraTracker {
 public:
     static SlCameraTracker& Instance() {
@@ -97,7 +116,11 @@ public:
 
     void TryHookLoadedModule() {
         HMODULE mod = GetModuleHandleW(L"sl.interposer.dll");
-        if (!mod) return;
+        if (!mod) {
+            if (!hooked_.load(std::memory_order_acquire))
+                hookState_.store(SlHookState::NoModule, std::memory_order_release);
+            return;
+        }
         TryHookModule(mod);
     }
 
@@ -106,12 +129,24 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         if (hookedMod_ == mod) return;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                                reinterpret_cast<LPCWSTR>(mod), &mod)) return;
+                                reinterpret_cast<LPCWSTR>(mod), &mod)) {
+            if (!hooked_.load(std::memory_order_acquire))
+                hookState_.store(SlHookState::HookFailed, std::memory_order_release);
+            return;
+        }
         void* target = reinterpret_cast<void*>(GetProcAddress(mod, "slSetConstants"));
-        if (!target) return;
+        if (!target) {
+            if (!hooked_.load(std::memory_order_acquire))
+                hookState_.store(SlHookState::NoExport, std::memory_order_release);
+            return;
+        }
 
         const MH_STATUS init = MH_Initialize();
-        if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) return;
+        if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) {
+            if (!hooked_.load(std::memory_order_acquire))
+                hookState_.store(SlHookState::HookFailed, std::memory_order_release);
+            return;
+        }
 
         PFN_slSetConstants orig = nullptr;
         if (MH_CreateHook(target, reinterpret_cast<void*>(&HookedSlSetConstants),
@@ -119,8 +154,19 @@ public:
             MH_EnableHook(target) == MH_OK) {
             o_slSetConstants_ = orig;
             hookedMod_ = mod;
+            hookState_.store(SlHookState::Hooked, std::memory_order_release);
             hooked_.store(true, std::memory_order_release);
+        } else if (!hooked_.load(std::memory_order_acquire)) {
+            hookState_.store(SlHookState::HookFailed, std::memory_order_release);
         }
+    }
+
+    SlHookState hook_state() const {
+        return hookState_.load(std::memory_order_acquire);
+    }
+
+    bool has_snapshot() const {
+        return hasConstants_.load(std::memory_order_acquire);
     }
 
     bool GetSnapshot(sl::Constants& out) const {
@@ -153,6 +199,7 @@ private:
     HMODULE hookedMod_ = nullptr;
     PFN_slSetConstants o_slSetConstants_ = nullptr;
     std::atomic<bool> hooked_{false};
+    std::atomic<SlHookState> hookState_{SlHookState::NotTried};
 
     mutable std::mutex snapMu_;
     sl::Constants lastConstants_{};
@@ -462,7 +509,40 @@ inline bool ReadNgxMatrix(const NVSDK_NGX_Parameter& params, const char* key, fl
     return true;
 }
 
-inline void ResolveCameraMatrices(const NVSDK_NGX_Parameter& params, bool depthInverted, float (&w2v)[16], float (&v2c)[16]) {
+enum class MatrixSource : uint8_t {
+    Zero = 0,
+    Ngx,
+    Streamline,
+    StreamlineScalar,
+};
+
+inline const char* matrix_source_name(MatrixSource s) {
+    switch (s) {
+    case MatrixSource::Zero: return "zero";
+    case MatrixSource::Ngx: return "ngx";
+    case MatrixSource::Streamline: return "sl";
+    case MatrixSource::StreamlineScalar: return "sl_scalar";
+    }
+    return "unknown";
+}
+
+struct CameraResolveInfo {
+    MatrixSource w2v = MatrixSource::Zero;
+    MatrixSource v2c = MatrixSource::Zero;
+    SlHookState sl_hook = SlHookState::NotTried;
+    bool sl_has_snapshot = false;
+    bool ngx_w2v_present = false;
+    bool ngx_v2c_present = false;
+
+    int pack_key() const {
+        return int(w2v) | (int(v2c) << 2) | (int(sl_hook) << 4) | (int(sl_has_snapshot) << 7) |
+               (int(ngx_w2v_present) << 8) | (int(ngx_v2c_present) << 9);
+    }
+};
+
+inline void ResolveCameraMatrices(const NVSDK_NGX_Parameter& params, bool depthInverted,
+                                  float (&w2v)[16], float (&v2c)[16],
+                                  CameraResolveInfo* outInfo = nullptr) {
     const bool hasW2V = ReadNgxMatrix(params, NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, w2v);
     const bool hasV2C = ReadNgxMatrix(params, NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, v2c);
 
@@ -476,16 +556,37 @@ inline void ResolveCameraMatrices(const NVSDK_NGX_Parameter& params, bool depthI
 
     const bool validW2V = hasW2V && TryInvert(ngxView, inv);
     const bool validV2C = hasV2C && TryInvert(ngxProj, inv);
-    if (validW2V && validV2C)
+
+    CameraResolveInfo info{};
+    info.ngx_w2v_present = hasW2V;
+    info.ngx_v2c_present = hasV2C;
+    if (validW2V)
+        info.w2v = MatrixSource::Ngx;
+    if (validV2C)
+        info.v2c = MatrixSource::Ngx;
+
+    if (validW2V && validV2C) {
+        info.sl_hook = SlCameraTracker::Instance().hook_state();
+        info.sl_has_snapshot = SlCameraTracker::Instance().has_snapshot();
+        if (outInfo)
+            *outInfo = info;
         return;
+    }
 
     SlCameraTracker::Instance().TryHookLoadedModule();
     sl::Constants slSnap{};
-    if (!SlCameraTracker::Instance().GetSnapshot(slSnap))
+    const bool hasSnap = SlCameraTracker::Instance().GetSnapshot(slSnap);
+    info.sl_hook = SlCameraTracker::Instance().hook_state();
+    info.sl_has_snapshot = hasSnap;
+    if (!hasSnap) {
+        if (outInfo)
+            *outInfo = info;
         return;
+    }
 
     Mat4 resolvedProj{};
     bool hasProj = false;
+    MatrixSource slProjSrc = MatrixSource::Zero;
     if (validV2C) {
         resolvedProj = ngxProj;
         hasProj = true;
@@ -494,14 +595,17 @@ inline void ResolveCameraMatrices(const NVSDK_NGX_Parameter& params, bool depthI
         if (TryInvert(fullProj, inv)) {
             resolvedProj = fullProj;
             hasProj = true;
+            slProjSrc = MatrixSource::Streamline;
         } else if (TryScalarProjection(slSnap, depthInverted, resolvedProj)) {
             hasProj = true;
+            slProjSrc = MatrixSource::StreamlineScalar;
         }
     }
 
     if (!validV2C && hasProj) {
         const Mat4 rows = Transpose(resolvedProj);
         StoreFloat4x4(v2c, rows);
+        info.v2c = slProjSrc;
     }
 
     if (!validW2V && hasProj) {
@@ -510,8 +614,12 @@ inline void ResolveCameraMatrices(const NVSDK_NGX_Parameter& params, bool depthI
         if (TryHandedness(resolvedProj.m[3][2], isRightHanded) && TryBasisView(slSnap, isRightHanded, resolvedView)) {
             const Mat4 rows = Transpose(resolvedView);
             StoreFloat4x4(w2v, rows);
+            info.w2v = MatrixSource::Streamline;
         }
     }
+
+    if (outInfo)
+        *outInfo = info;
 }
 
 } // namespace camera

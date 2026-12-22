@@ -11,6 +11,7 @@
 #include "rr_d3d12_direct_state.hpp"
 #include "rr_pe_d3d12split.hpp"
 #include "rr_d3d12_record.hpp"
+#include "rr_raw_capture.hpp"
 #include "rr_data_paths.hpp"
 #include "rr_frame_reset.hpp"
 #include "rr_pe_log.hpp"
@@ -44,6 +45,7 @@
 #include <exception>
 #include <filesystem>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -211,6 +213,8 @@ void apply_cmd_sig_to_root(DirectRootArgs& r, const DirectCmdSigInfo* sig) {
 }
 
 openrr::pe::DirectStateTable g_direct_states;
+// Process-lifetime capturer avoids static-dtor thread join / forced GPU quarantine release during DLL unload.
+openrr::rawcap::RawNgxCapturer& g_raw_capturer = *new openrr::rawcap::RawNgxCapturer();
 thread_local void* t_direct_last_key = nullptr;
 thread_local DirectListState* t_direct_last_state = nullptr;
 
@@ -381,7 +385,10 @@ PFN_COM_Release real_cl_release = nullptr;
 HRESULT hk_ca_reset_impl(size_t slot, ID3D12CommandAllocator* alloc) {
     auto orig = reinterpret_cast<PFN_CA_Reset>(g_ca_reset_hooks.slots[slot].orig);
     const HRESULT hr = orig(alloc);
-    if (SUCCEEDED(hr) && alloc) OnrRrNotifyD3d12AllocatorReset(alloc);
+    if (SUCCEEDED(hr) && alloc) {
+        OnrRrNotifyD3d12AllocatorReset(alloc);
+        g_raw_capturer.note_allocator_reset(alloc);
+    }
     return hr;
 }
 
@@ -402,6 +409,7 @@ ULONG hk_ca_release_impl(size_t slot, void* alloc) {
     const ULONG left = orig(alloc);
     if (left == 0 && alloc) {
         OnrRrNotifyD3d12AllocatorReleased(alloc);
+        g_raw_capturer.note_allocator_released(static_cast<ID3D12CommandAllocator*>(alloc));
     }
     return left;
 }
@@ -422,6 +430,7 @@ ULONG STDMETHODCALLTYPE hk_cl_release(void* cl) {
     const ULONG left = real_cl_release(cl);
     if (left == 0 && cl) {
         OnrRrNotifyD3d12ListReleased(cl);
+        g_raw_capturer.note_list_released(static_cast<ID3D12GraphicsCommandList*>(cl));
         direct_forget_list(cl);
     }
     return left;
@@ -432,6 +441,7 @@ HRESULT STDMETHODCALLTYPE hk_cl_reset(ID3D12GraphicsCommandList* cl, ID3D12Comma
     if (SUCCEEDED(hr) && cl && !in_openrr_or_peer_record()) {
         OnrRrNotifyD3d12ListReset(cl, alloc);
         const auto resolved = openrr::pe::resolve_direct_state_cmd(cl);
+        g_raw_capturer.note_list_reset(resolved.state_cl, alloc);
         if (VkCommandBuffer vk_cb = openrr::pe::vkd3d::peek_vk_cmd(resolved.state_cl)) {
             OnrRrNotifyVkCommandBufferReset(vk_cb);
         }
@@ -521,16 +531,26 @@ LegacyBarrierFn real_cl_barrier = nullptr;
 EnhancedBarrierFn real_cl_barrier7 = nullptr;
 
 void STDMETHODCALLTYPE hk_cl_barrier(ID3D12GraphicsCommandList* cl, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
-    if (cl && barriers && !in_openrr_or_peer_record()) {
-        auto* state = direct_state_of(cl);
-        for (UINT i = 0; i < count; ++i) {
-            const auto& b = barriers[i];
-            if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
-                const auto& t = b.Transition;
-                state->note_barrier({t.pResource, false, UINT(t.StateBefore), UINT(t.StateAfter),
-                                     0, 0, UINT(b.Flags), {t.Subresource}});
-            } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
-                state->clear_barriers();
+    if (cl && barriers && !in_openrr_or_peer_record() && !openrr::pe::CaptureBarrierScope::active()) {
+        const bool diag = openrr::pe::d3d12_diagnostics_enabled();
+        const bool rawcap = g_raw_capturer.is_enabled();
+        if (diag || rawcap) {
+            const auto resolved = rawcap ? openrr::pe::resolve_direct_state_cmd(cl) : openrr::pe::DirectStateCmd{};
+            auto* state = diag ? direct_state_of(cl) : nullptr;
+            for (UINT i = 0; i < count; ++i) {
+                const auto& b = barriers[i];
+                if (rawcap) g_raw_capturer.note_legacy_barrier(resolved.state_cl, b);
+                if (state) {
+                    if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                        const auto& t = b.Transition;
+                        state->note_barrier({t.pResource, false, UINT(t.StateBefore), UINT(t.StateAfter),
+                                             0, 0, 0, 0, UINT(b.Flags), {t.Subresource},
+                                             (b.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) != 0u,
+                                             (b.Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) != 0u});
+                    } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+                        state->clear_barriers();
+                    }
+                }
             }
         }
     }
@@ -538,15 +558,26 @@ void STDMETHODCALLTYPE hk_cl_barrier(ID3D12GraphicsCommandList* cl, UINT count, 
 }
 
 void STDMETHODCALLTYPE hk_cl_barrier7(ID3D12GraphicsCommandList7* cl, UINT32 count, const D3D12_BARRIER_GROUP* groups) {
-    if (cl && groups && !in_openrr_or_peer_record()) {
-        auto* state = direct_state_of(static_cast<ID3D12GraphicsCommandList*>(cl));
-        for (UINT32 i = 0; i < count; ++i) {
-            const auto& group = groups[i];
-            if (group.Type != D3D12_BARRIER_TYPE_TEXTURE || !group.pTextureBarriers) continue;
-            for (UINT32 j = 0; j < group.NumBarriers; ++j) {
-                const auto& b = group.pTextureBarriers[j];
-                state->note_barrier({b.pResource, true, UINT(b.LayoutBefore), UINT(b.LayoutAfter),
-                                     UINT(b.AccessBefore), UINT(b.AccessAfter), UINT(b.Flags), b.Subresources});
+    if (cl && groups && !in_openrr_or_peer_record() && !openrr::pe::CaptureBarrierScope::active()) {
+        const bool diag = openrr::pe::d3d12_diagnostics_enabled();
+        const bool rawcap = g_raw_capturer.is_enabled();
+        if (diag || rawcap) {
+            auto* base_cl = static_cast<ID3D12GraphicsCommandList*>(cl);
+            const auto resolved = rawcap ? openrr::pe::resolve_direct_state_cmd(base_cl) : openrr::pe::DirectStateCmd{};
+            auto* state = diag ? direct_state_of(base_cl) : nullptr;
+            for (UINT32 i = 0; i < count; ++i) {
+                const auto& group = groups[i];
+                if (group.Type != D3D12_BARRIER_TYPE_TEXTURE || !group.pTextureBarriers) continue;
+                for (UINT32 j = 0; j < group.NumBarriers; ++j) {
+                    const auto& b = group.pTextureBarriers[j];
+                    if (rawcap) g_raw_capturer.note_enhanced_barrier(resolved.state_cl, b);
+                    if (state) {
+                        state->note_barrier({b.pResource, true, UINT(b.LayoutBefore), UINT(b.LayoutAfter),
+                                             UINT(b.AccessBefore), UINT(b.AccessAfter),
+                                             UINT(b.SyncBefore), UINT(b.SyncAfter),
+                                             UINT(b.Flags), b.Subresources, false, false});
+                    }
+                }
             }
         }
     }
@@ -654,6 +685,7 @@ HRESULT STDMETHODCALLTYPE hk_dev_create_cl(ID3D12Device* dev, UINT mask, D3D12_C
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&list))) && list) {
             OnrRrNotifyD3d12ListReset(list, alloc);
             const auto resolved = openrr::pe::resolve_direct_state_cmd(list);
+            g_raw_capturer.note_list_reset(resolved.state_cl, alloc);
             DirectListState* state = direct_state_of(resolved.state_cl);
             state->reset(pso);
             state->clear_barriers();
@@ -671,6 +703,7 @@ HRESULT STDMETHODCALLTYPE hk_dev4_create_cl1(void* dev4, UINT mask, D3D12_COMMAN
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&list))) && list) {
             OnrRrNotifyD3d12ListReset(list, nullptr);
             const auto resolved = openrr::pe::resolve_direct_state_cmd(list);
+            g_raw_capturer.note_list_reset(resolved.state_cl, nullptr);
             DirectListState* state = direct_state_of(resolved.state_cl);
             state->reset(nullptr);
             state->clear_barriers();
@@ -939,20 +972,19 @@ bool ensure_direct_state_hooks(ID3D12Device* dev, ID3D12GraphicsCommandList* cl 
 
     create_optional("Release", 2, resolve_list_fn(vt, 2), reinterpret_cast<void*>(&hk_cl_release), reinterpret_cast<void**>(&real_cl_release));
 
-    bool diag_enabled = false;
+    bool diag_enabled = openrr::pe::d3d12_diagnostics_enabled();
     bool legacy_created = false;
     bool enhanced_created = false;
-    if (openrr::pe::d3d12_diagnostics_enabled()) {
-        diag_enabled = true;
-        legacy_created = create_optional("ResourceBarrier", 26, resolve_list_fn(vt, 26), reinterpret_cast<void*>(&hk_cl_barrier),
-                                         reinterpret_cast<void**>(&real_cl_barrier));
-        ID3D12GraphicsCommandList7* cl7 = nullptr;
-        if (SUCCEEDED(target_cl->QueryInterface(IID_PPV_ARGS(&cl7))) && cl7) {
-            void** vt7 = *reinterpret_cast<void***>(cl7);
-            enhanced_created = create_optional("Barrier", 80, resolve_list_fn(vt7, 80), reinterpret_cast<void*>(&hk_cl_barrier7),
-                                               reinterpret_cast<void**>(&real_cl_barrier7));
-            cl7->Release();
-        }
+    // Install lightweight barrier observers unconditionally (fast-path is 2 relaxed atomic loads when unused)
+    // so enabling CaptureFormat=raw_ngx via hot-reload works without re-hooking live command lists.
+    legacy_created = create_optional("ResourceBarrier", 26, resolve_list_fn(vt, 26), reinterpret_cast<void*>(&hk_cl_barrier),
+                                     reinterpret_cast<void**>(&real_cl_barrier));
+    ID3D12GraphicsCommandList7* cl7 = nullptr;
+    if (SUCCEEDED(target_cl->QueryInterface(IID_PPV_ARGS(&cl7))) && cl7) {
+        void** vt7 = *reinterpret_cast<void***>(cl7);
+        enhanced_created = create_optional("Barrier", 80, resolve_list_fn(vt7, 80), reinterpret_cast<void*>(&hk_cl_barrier7),
+                                           reinterpret_cast<void**>(&real_cl_barrier7));
+        cl7->Release();
     }
 
     IUnknown* cl4 = nullptr;
@@ -1837,16 +1869,26 @@ struct RrContext {
     int mode_applied = -1;
     int preset_applied = -1;
     bool capture_enabled_applied = false;
+    std::string capture_format_applied = "onrcap";
     std::string capture_dir_applied;
     int capture_frames_applied = 16;
     int capture_ref_applied = 1;
-    std::string capture_hotkey_applied;
+    bool capture_force_reset_applied = false;
+    std::string capture_hotkey_applied = "F9";
     uint64_t reinit_requested_reload_seq = 0;
     uint64_t frame_count = 0;
     uint32_t unknown_streak = 0;
     openrr::pe::HistoryResetTracker history_reset{};
     bool guides_logged = false;
     int logged_hw_depth = -1;
+    int logged_camera_state = -1;
+    uint32_t vk_sharpness_log_count = 0;
+    int logged_vk_sharpness_q = std::numeric_limits<int>::min();
+    uint64_t reset_game_total = 0;
+    uint64_t reset_stale_total = 0;
+    uint32_t reset_game_interval = 0;
+    uint32_t reset_stale_interval = 0;
+    uint32_t reset_window_frames = 0;
     uint32_t ngx_log_count = 0;
     uint64_t ngx_log_sig = ~0ull;
     bool ready_logged = false;
@@ -1861,28 +1903,61 @@ std::unordered_map<unsigned int, std::unique_ptr<RrContext>> g_vk_rr;
 std::atomic<int> g_ngx_hw_depth{-1};
 std::atomic<int> g_ngx_roughness_packed{-1};
 
+bool is_any_capture_busy(const RrContext& ctx) {
+    return (ctx.runtime_ctx && OnrRrIsCaptureBusy(ctx.runtime_ctx) != 0) || g_raw_capturer.is_busy();
+}
+
 void apply_capture_config(const openrr::pe::Config& cfg) {
-    onr::CaptureConfig cap_cfg{};
-    cap_cfg.enabled = cfg.capture_enabled;
-    cap_cfg.dir = cfg.capture_dir;
-    cap_cfg.frames = cfg.capture_frames;
-    cap_cfg.ref_mode = cfg.capture_ref;
-    cap_cfg.hotkey = cfg.capture_hotkey;
-    onr::set_capture_log_cb([](const char* msg) {
+    auto log_cb = [](const char* msg) {
         if (!msg || !*msg) return;
         std::string s(msg);
         while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
         if (!s.empty()) log("%s", s.c_str());
-    });
+    };
+    onr::set_capture_log_cb(log_cb);
+    g_raw_capturer.set_log_cb(log_cb);
+
+    const bool env_onrcap = (GetEnvironmentVariableW(L"ONR_RR_CAPTURE_DIR", nullptr, 0) > 0);
+    const int eff_ref = openrr::pe::effective_capture_ref(cfg);
+    const bool use_raw = cfg.capture_enabled && cfg.capture_format == "raw_ngx" && !env_onrcap;
+    if (env_onrcap && cfg.capture_enabled && cfg.capture_format == "raw_ngx") {
+        log("[OtterRR] [Debug] ONR_RR_CAPTURE_DIR is set: forcing onrcap and keeping raw_ngx disabled to avoid concurrent capture");
+    }
+
+    onr::CaptureConfig cap_cfg{};
+    cap_cfg.enabled = cfg.capture_enabled && !use_raw;
+    cap_cfg.dir = cfg.capture_dir;
+    cap_cfg.frames = cfg.capture_frames;
+    cap_cfg.ref_mode = use_raw ? 0 : eff_ref;
+    cap_cfg.hotkey = cfg.capture_hotkey;
     onr::set_capture_config(cap_cfg);
-    if (cap_cfg.enabled) {
+
+    openrr::rawcap::RawCaptureConfig raw_cfg{};
+    raw_cfg.enabled = use_raw;
+    raw_cfg.dir = cfg.capture_dir;
+    raw_cfg.frames = cfg.capture_frames;
+    raw_cfg.ref_mode = eff_ref;
+    raw_cfg.force_reset_f0 = cfg.capture_force_reset;
+    raw_cfg.hotkey = cfg.capture_hotkey;
+    g_raw_capturer.configure(raw_cfg);
+
+    if (use_raw) {
+        const std::string resolved = openrr::rawcap::resolve_capture_dir(raw_cfg.dir);
+        const auto hk = openrr::rawcap::parse_hotkey(raw_cfg.hotkey);
+        if (hk.used_fallback) {
+            log("[OtterRR] [Debug] invalid CaptureHotkey '%s', falling back to %s",
+                raw_cfg.hotkey.c_str(), hk.canonical.c_str());
+        }
+        log("[OtterRR] [Debug] raw_ngx capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d, forceReset=%d)",
+            hk.canonical.c_str(), resolved.c_str(), raw_cfg.frames, raw_cfg.ref_mode, int(raw_cfg.force_reset_f0));
+    } else if (cap_cfg.enabled) {
         const std::string resolved = onr::resolve_capture_dir(cap_cfg.dir);
         const auto hk = onr::parse_capture_hotkey(cap_cfg.hotkey);
         if (hk.used_fallback) {
             log("[OtterRR] [Debug] invalid CaptureHotkey '%s', falling back to %s",
                 cap_cfg.hotkey.c_str(), hk.canonical.c_str());
         }
-        log("[OtterRR] [Debug] diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
+        log("[OtterRR] [Debug] onrcap diagnostic capture armed (hotkey=%s, dir=%s, frames=%d, ref=%d)",
             hk.canonical.c_str(), resolved.c_str(), cap_cfg.frames, cap_cfg.ref_mode);
     }
 }
@@ -1896,9 +1971,11 @@ void record_applied_config(RrContext& ctx, const openrr::pe::Config& cfg, uint32
     ctx.mode_applied = cfg.mode;
     ctx.preset_applied = int(created_preset);
     ctx.capture_enabled_applied = cfg.capture_enabled;
+    ctx.capture_format_applied = cfg.capture_format;
     ctx.capture_dir_applied = cfg.capture_dir;
     ctx.capture_frames_applied = cfg.capture_frames;
-    ctx.capture_ref_applied = cfg.capture_ref;
+    ctx.capture_ref_applied = openrr::pe::effective_capture_ref(cfg);
+    ctx.capture_force_reset_applied = cfg.capture_force_reset;
     ctx.capture_hotkey_applied = cfg.capture_hotkey;
     ctx.reinit_requested_reload_seq = openrr::pe::config_external_reload_seq();
 }
@@ -1925,21 +2002,26 @@ void sync_runtime_config(RrContext& ctx, bool& out_request_reinit) {
     if (desired_preset != ctx.preset_applied) {
         need_reinit = true;
     }
+    const int eff_ref = openrr::pe::effective_capture_ref(cfg);
     const bool cap_changed =
         cfg.capture_enabled != ctx.capture_enabled_applied ||
+        cfg.capture_format != ctx.capture_format_applied ||
         cfg.capture_dir != ctx.capture_dir_applied ||
         cfg.capture_frames != ctx.capture_frames_applied ||
-        cfg.capture_ref != ctx.capture_ref_applied ||
+        eff_ref != ctx.capture_ref_applied ||
+        cfg.capture_force_reset != ctx.capture_force_reset_applied ||
         cfg.capture_hotkey != ctx.capture_hotkey_applied;
-    const bool cap_busy = (cap_changed || need_reinit) && (OnrRrIsCaptureBusy(ctx.runtime_ctx) != 0);
+    const bool cap_busy = (cap_changed || need_reinit) && is_any_capture_busy(ctx);
     if (cap_changed) {
         need_reinit = true;
         if (!cap_busy) {
             apply_capture_config(cfg);
             ctx.capture_enabled_applied = cfg.capture_enabled;
+            ctx.capture_format_applied = cfg.capture_format;
             ctx.capture_dir_applied = cfg.capture_dir;
             ctx.capture_frames_applied = cfg.capture_frames;
-            ctx.capture_ref_applied = cfg.capture_ref;
+            ctx.capture_ref_applied = eff_ref;
+            ctx.capture_force_reset_applied = cfg.capture_force_reset;
             ctx.capture_hotkey_applied = cfg.capture_hotkey;
         }
     }
@@ -1965,6 +2047,67 @@ void apply_create_params(RrContext& ctx, const RrCreateParams& create) {
     ctx.ngx_hw_depth = hw_depth != 0;
     if (create.roughness_packed >= 0) g_ngx_roughness_packed.store(create.roughness_packed);
     ctx.roughness_packed = create.roughness_packed >= 0 ? create.roughness_packed : g_ngx_roughness_packed.load();
+}
+
+bool read_ngx_sharpness(const NVSDK_NGX_Parameter& params, float& out_val) {
+    float v = 0.0f;
+    if (params.Get(NVSDK_NGX_Parameter_Sharpness, &v) == NVSDK_NGX_Result_Success && std::isfinite(v)) {
+        out_val = v;
+        return true;
+    }
+    out_val = 0.0f;
+    return false;
+}
+
+void log_camera_resolve_if_changed(RrContext& ctx, const openrr::camera::CameraResolveInfo& cam, const char* api_tag) {
+    const int key = cam.pack_key();
+    if (key == ctx.logged_camera_state) return;
+    ctx.logged_camera_state = key;
+    log("[OtterRR] %s camera matrices: w2v=%s v2c=%s (ngx_present=%d/%d, sl_hook=%s, sl_snap=%d)",
+        api_tag,
+        openrr::camera::matrix_source_name(cam.w2v),
+        openrr::camera::matrix_source_name(cam.v2c),
+        int(cam.ngx_w2v_present),
+        int(cam.ngx_v2c_present),
+        openrr::sl_hook_state_name(cam.sl_hook),
+        int(cam.sl_has_snapshot));
+}
+
+bool record_frame_reset(RrContext& ctx, bool game_reset, uint64_t now_tick, bool cap_busy) {
+    const bool stale_reset = ctx.history_reset.eval_stale_history(now_tick, cap_busy);
+    if (game_reset) {
+        ++ctx.reset_game_total;
+        ++ctx.reset_game_interval;
+    }
+    if (stale_reset) {
+        ++ctx.reset_stale_total;
+        ++ctx.reset_stale_interval;
+    }
+    ++ctx.reset_window_frames;
+    if (ctx.reset_window_frames >= 600) {
+        if (ctx.reset_game_interval > 0 || ctx.reset_stale_interval > 0) {
+            log("[OtterRR] history resets (last %u frames): game=%u stale=%u (total: game=%llu stale=%llu)",
+                ctx.reset_window_frames,
+                ctx.reset_game_interval,
+                ctx.reset_stale_interval,
+                static_cast<unsigned long long>(ctx.reset_game_total),
+                static_cast<unsigned long long>(ctx.reset_stale_total));
+        }
+        ctx.reset_game_interval = 0;
+        ctx.reset_stale_interval = 0;
+        ctx.reset_window_frames = 0;
+    }
+    return game_reset || stale_reset;
+}
+
+void log_reset_totals_on_release(const RrContext& ctx) {
+    if (ctx.reset_game_total > 0 || ctx.reset_stale_total > 0) {
+        log("[OtterRR] history resets total (handle=0x%X, frames=%llu): game=%llu stale=%llu",
+            ctx.handle_id,
+            static_cast<unsigned long long>(ctx.frame_count),
+            static_cast<unsigned long long>(ctx.reset_game_total),
+            static_cast<unsigned long long>(ctx.reset_stale_total));
+    }
 }
 
 void log_d3d12_ngx_inputs(RrContext& ctx, const NVSDK_NGX_Parameter& params, const OnrRrFrame& frame) {
@@ -2033,10 +2176,19 @@ void log_d3d12_ngx_inputs(RrContext& ctx, const NVSDK_NGX_Parameter& params, con
         detail += buf;
     }
 
+    float sharpness = 0.0f;
+    const bool has_sharpness = read_ngx_sharpness(params, sharpness);
+    const int sharp_q = has_sharpness ? int(std::lround(sharpness * 1000.0f)) : std::numeric_limits<int>::min();
+    mix(uint64_t(has_sharpness ? 1u : 0u));
+    mix(uint64_t(uint32_t(sharp_q)));
+
     if (sig == ctx.ngx_log_sig) return;
     ctx.ngx_log_sig = sig;
     ++ctx.ngx_log_count;
-    log("[OtterRR] NGX D3D12 inputs (#%u, count=%d, render=%ux%u, jitter=(%.4f,%.4f), mv_scale=(%.4f,%.4f), sub_col=(%u,%u), sub_out=(%u,%u), flags=0x%X): %s",
+    char sharp_buf[32];
+    if (has_sharpness) std::snprintf(sharp_buf, sizeof(sharp_buf), "%.3f", sharpness);
+    else std::snprintf(sharp_buf, sizeof(sharp_buf), "unset");
+    log("[OtterRR] NGX D3D12 inputs (#%u, count=%d, render=%ux%u, jitter=(%.4f,%.4f), mv_scale=(%.4f,%.4f), sub_col=(%u,%u), sub_out=(%u,%u), flags=0x%X, sharpness=%s): %s",
         ctx.ngx_log_count, present_count,
         frame.render_width, frame.render_height,
         frame.jitter_x, frame.jitter_y,
@@ -2044,6 +2196,7 @@ void log_d3d12_ngx_inputs(RrContext& ctx, const NVSDK_NGX_Parameter& params, con
         frame.color.x, frame.color.y,
         frame.output.x, frame.output.y,
         ctx.create_flags,
+        sharp_buf,
         detail.c_str());
     openrr::pe::flush_log();
 }
@@ -2068,7 +2221,9 @@ bool fill_d3d12_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFr
         frame.mv_scale_y = 1.0f;
 
     const bool depth_inverted = (ctx.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
-    openrr::camera::ResolveCameraMatrices(params, depth_inverted, frame.world_to_view, frame.view_to_clip);
+    openrr::camera::CameraResolveInfo cam_info{};
+    openrr::camera::ResolveCameraMatrices(params, depth_inverted, frame.world_to_view, frame.view_to_clip, &cam_info);
+    log_camera_resolve_if_changed(ctx, cam_info, "D3D12");
 
     const bool unreal = is_unreal_engine();
     const uint32_t read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -2222,8 +2377,8 @@ bool fill_d3d12_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFr
 
     uint32_t reset = 0;
     const bool game_reset = params.Get(NVSDK_NGX_Parameter_Reset, &reset) == NVSDK_NGX_Result_Success && reset != 0;
-    const bool cap_busy = ctx.runtime_ctx && OnrRrIsCaptureBusy(ctx.runtime_ctx) != 0;
-    if (ctx.history_reset.should_reset_frame(game_reset, GetTickCount64(), cap_busy))
+    const bool cap_busy = is_any_capture_busy(ctx);
+    if (record_frame_reset(ctx, game_reset, GetTickCount64(), cap_busy))
         frame.flags |= ONR_RR_FRAME_RESET;
     if (hw_depth) frame.flags |= ONR_RR_FRAME_HW_DEPTH;
     if (depth_inverted) frame.flags |= ONR_RR_FRAME_DEPTH_INVERTED;
@@ -2256,7 +2411,23 @@ bool fill_vk_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFrame
         frame.mv_scale_y = 1.0f;
 
     const bool depth_inverted = (ctx.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
-    openrr::camera::ResolveCameraMatrices(params, depth_inverted, frame.world_to_view, frame.view_to_clip);
+    openrr::camera::CameraResolveInfo cam_info{};
+    openrr::camera::ResolveCameraMatrices(params, depth_inverted, frame.world_to_view, frame.view_to_clip, &cam_info);
+    log_camera_resolve_if_changed(ctx, cam_info, "Vulkan");
+
+    if (ctx.vk_sharpness_log_count < 16) {
+        float sharpness = 0.0f;
+        const bool has_sharpness = read_ngx_sharpness(params, sharpness);
+        const int sharp_q = has_sharpness ? int(std::lround(sharpness * 1000.0f)) : std::numeric_limits<int>::min();
+        if (sharp_q != ctx.logged_vk_sharpness_q) {
+            ctx.logged_vk_sharpness_q = sharp_q;
+            ++ctx.vk_sharpness_log_count;
+            char sharp_buf[32];
+            if (has_sharpness) std::snprintf(sharp_buf, sizeof(sharp_buf), "%.3f", sharpness);
+            else std::snprintf(sharp_buf, sizeof(sharp_buf), "unset");
+            log("[OtterRR] NGX Vulkan sharpness=%s (flags=0x%X)", sharp_buf, ctx.create_flags);
+        }
+    }
 
     const uint32_t read_layout = (cfg.vk_input_layout == "general")
                                      ? VK_IMAGE_LAYOUT_GENERAL
@@ -2394,7 +2565,7 @@ bool fill_vk_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFrame
     uint32_t reset = 0;
     const bool game_reset_vk = params.Get(NVSDK_NGX_Parameter_Reset, &reset) == NVSDK_NGX_Result_Success && reset != 0;
     const bool cap_busy_vk = ctx.runtime_ctx && OnrRrIsCaptureBusy(ctx.runtime_ctx) != 0;
-    if (ctx.history_reset.should_reset_frame(game_reset_vk, GetTickCount64(), cap_busy_vk))
+    if (record_frame_reset(ctx, game_reset_vk, GetTickCount64(), cap_busy_vk))
         frame.flags |= ONR_RR_FRAME_RESET;
     if (hw_depth) frame.flags |= ONR_RR_FRAME_HW_DEPTH;
     if (depth_inverted) frame.flags |= ONR_RR_FRAME_DEPTH_INVERTED;
@@ -2753,6 +2924,11 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
 
     uint32_t running_be = ONR_RR_BACKEND_D3D12;
     if (g_api4.GetBackend) g_api4.GetBackend(ctx->runtime_ctx, &running_be);
+    if (!vkd3d_session && running_be == ONR_RR_BACKEND_D3D12) {
+        ensure_allocator_reset_hook(dev);
+        g_raw_capturer.on_create_feature(dev, *params, "OtterRR.asi " ONR_RR_RUNTIME_VERSION,
+                                         nullptr, nullptr, false, uint64_t(id));
+    }
     if (!vkd3d_session && running_be == ONR_RR_BACKEND_VULKAN) {
         if (!split_allowed_by_config()) {
             log("[OtterRR] D3D12 CreateFeature: Vulkan bridge selected but command-list split is disallowed by config/coexistence");
@@ -2799,6 +2975,9 @@ NVSDK_NGX_Result evaluate_vkd3d_interop_rr(ID3D12GraphicsCommandList* cmd, NVSDK
                                            std::unique_lock<std::mutex> lock, bool& out_request_reinit) {
     if (!cmd || !params || !ctx.runtime_ctx || !g_api5.RecordVk) {
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    }
+    if (g_raw_capturer.is_enabled()) {
+        g_raw_capturer.notify_unsupported_path("vkd3d-proton");
     }
     openrr::pe::watchdog::beat();
 
@@ -2904,12 +3083,6 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
     RrContext& ctx = *it->second;
     sync_runtime_config(ctx, reinit_trigger.requested);
 
-    OnrRrFrame frame{};
-    if (!fill_d3d12_frame(ctx, *params, frame)) {
-        return NVSDK_NGX_Result_Fail;
-    }
-    EvalEndNote eval_end_note{ctx.history_reset};
-
     uint32_t running_be = ONR_RR_BACKEND_D3D12;
     if (g_api4.GetBackend) g_api4.GetBackend(ctx.runtime_ctx, &running_be);
 
@@ -2922,6 +3095,60 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
     } else {
         direct_hooks_ok = ensure_direct_state_hooks(ctx.d3d12_device, cmd);
     }
+
+    // Raw NGX capture MUST run BEFORE fill_d3d12_frame() normalizes params/guides.
+    openrr::rawcap::ActiveFrameToken raw_tok{};
+    ID3D12GraphicsCommandList* raw_state_cl = nullptr;
+    if (g_raw_capturer.is_enabled()) {
+        if (running_be != ONR_RR_BACKEND_D3D12) {
+            g_raw_capturer.notify_unsupported_path("Vulkan bridge");
+        } else if (direct_hooks_ok && !split_ok) {
+            ensure_allocator_reset_hook(ctx.d3d12_device);
+            const auto pre_resolved = openrr::pe::resolve_direct_state_cmd(cmd);
+            raw_state_cl = pre_resolved.state_cl;
+            ID3D12Device* raw_dev = ctx.native_d3d12_device ? ctx.native_d3d12_device : ctx.d3d12_device;
+            const openrr::pe::Config eff_cfg = openrr::pe::current_config();
+            char eff_json[384];
+            std::snprintf(eff_json, sizeof eff_json,
+                          "{\"mode\":\"%s\",\"preset\":\"%s\",\"use_dm\":%s,\"inv_dm\":%s,\"clamp_dm\":%s,\"use_sss\":%s,\"use_resp\":%s,\"use_cbt\":%s,\"use_dof\":%s,\"use_smv\":%s,\"use_tl_op_mv\":%s}",
+                          eff_cfg.mode == 0 ? "fidelity" : "standard",
+                          openrr::pe::performance_preset_key(int(effective_preset_for_config(eff_cfg))),
+                          eff_cfg.use_disocclusion_mask ? "true" : "false",
+                          eff_cfg.invert_disocclusion_mask ? "true" : "false",
+                          eff_cfg.clamp_disocclusion_mask ? "true" : "false",
+                          eff_cfg.use_sss_guide ? "true" : "false",
+                          eff_cfg.use_responsivity_mask ? "true" : "false",
+                          eff_cfg.use_color_before_transparency ? "true" : "false",
+                          eff_cfg.use_depth_of_field_guide ? "true" : "false",
+                          eff_cfg.use_reflection_motion_vectors ? "true" : "false",
+                          eff_cfg.use_layer_opacity_and_motion ? "true" : "false");
+            g_raw_capturer.begin_evaluate(raw_state_cl, *params, raw_dev, ctx.frame_count, eff_json, raw_tok,
+                                          uint64_t(ctx.handle_id));
+        }
+    }
+    struct RawEvalGuard {
+        ID3D12GraphicsCommandList* cl = nullptr;
+        const NVSDK_NGX_Parameter* params = nullptr;
+        openrr::rawcap::ActiveFrameToken* tok = nullptr;
+        bool accepted = false;
+        const char* abort_why = "evaluate exited before Record succeeded";
+        ~RawEvalGuard() {
+            if (tok && tok->active && cl && params) {
+                g_raw_capturer.end_evaluate(cl, *params, *tok, accepted, accepted ? nullptr : abort_why);
+            }
+        }
+    } raw_guard{raw_state_cl, params, &raw_tok, false, "evaluate exited before Record succeeded"};
+
+    OnrRrFrame frame{};
+    if (!fill_d3d12_frame(ctx, *params, frame)) {
+        raw_guard.abort_why = "fill_d3d12_frame failed";
+        return NVSDK_NGX_Result_Fail;
+    }
+    if (raw_tok.force_reset_f0) {
+        // Explicit CaptureForceReset=true: mutate only local OtterRR frame flag, never host params.
+        frame.flags |= ONR_RR_FRAME_RESET;
+    }
+    EvalEndNote eval_end_note{ctx.history_reset};
 
     // When Vulkan interop bridge is running and this command list was already Reset before split hooks
     // were installed, skip at most 2 frames so the next Reset is tracked cleanly; otherwise fail cleanly.
@@ -3020,12 +3247,19 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
                 log("[OtterRR] D3D12 Direct: all 127 recording slots in flight; skipping this frame (output not written, count=%llu)",
                     static_cast<unsigned long long>(skip_n));
             }
+            raw_guard.abort_why = "D3D12 Record busy (frame skipped)";
             return NVSDK_NGX_Result_Success;
         }
         if (rc != ONR_RR_OK) {
             update_status_from_context(ctx);
             log("[OtterRR] D3D12 Record failed (rc=%d): %s", rc, runtime_last_error().c_str());
+            raw_guard.abort_why = "D3D12 Record failed";
             return NVSDK_NGX_Result_Fail;
+        }
+        if (ctx.ready_logged) {
+            raw_guard.accepted = true;
+        } else {
+            raw_guard.abort_why = "runtime not READY";
         }
     } else {
         // Vulkan interop bridge via command-list split (RecordInputs -> cut(Enqueue) -> RecordOutput)
@@ -3077,6 +3311,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
 }
 
 void destroy_d3d12_rr_context(RrContext& ctx) {
+    g_raw_capturer.flush_if_owner(uint64_t(ctx.handle_id), false);
     void* rt = nullptr;
     if (ctx.holder) {
         std::lock_guard<std::mutex> hlock(ctx.holder->mutex);
@@ -3113,6 +3348,7 @@ NVSDK_NGX_Result release_d3d12_rr(NVSDK_NGX_Handle* handle) {
     }
     if (!gone) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     log("[OtterRR] D3D12 Ray Reconstruction feature released (handle=0x%X)", gone->handle_id);
+    log_reset_totals_on_release(*gone);
     destroy_d3d12_rr_context(*gone);
     gone_vkd3d.reset();
     if (gone->allocated_handle == handle) delete gone->allocated_handle;
@@ -3155,6 +3391,7 @@ void destroy_all_d3d12_rr(ID3D12Device* filter_dev = nullptr) {
     }
     for (auto& ctx : list) {
         if (ctx) {
+            log_reset_totals_on_release(*ctx);
             destroy_d3d12_rr_context(*ctx);
             if (ctx->allocated_handle) delete ctx->allocated_handle;
         }
@@ -3452,6 +3689,9 @@ NVSDK_NGX_Result evaluate_vk_rr(VkCommandBuffer cmd, const NVSDK_NGX_Handle* han
         return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     }
     if (!cmd || !params || !g_api5.RecordVk) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    if (g_raw_capturer.is_enabled()) {
+        g_raw_capturer.notify_unsupported_path("native Vulkan");
+    }
 
     openrr::pe::watchdog::beat();
 
@@ -3511,6 +3751,7 @@ NVSDK_NGX_Result RR_NGX_MSABI provider_vk_release(NVSDK_NGX_Handle* handle) {
         }
         if (!gone) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
         log("[OtterRR] Vulkan Ray Reconstruction feature released (handle=0x%X)", gone->handle_id);
+        log_reset_totals_on_release(*gone);
         if (gone->runtime_ctx) {
             InternalVkScope vk_scope;
             g_api.Destroy(gone->runtime_ctx);
@@ -3544,6 +3785,7 @@ void destroy_all_vk_rr(VkDevice filter_dev = VK_NULL_HANDLE) {
     }
     for (auto& ctx : list) {
         if (!ctx) continue;
+        log_reset_totals_on_release(*ctx);
         if (ctx->vk_device) {
             openrr::pe::vulkan_entry_points();
             vkDeviceWaitIdle(ctx->vk_device);

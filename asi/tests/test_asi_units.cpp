@@ -21,6 +21,8 @@
 #include "rr_d3d12_record.hpp"
 #include "rr_data_paths.hpp"
 #include "rr_frame_reset.hpp"
+#include "rr_raw_capture.hpp"
+#include "camera_and_sl.hpp"
 #include "opennr_rr/d3d12.hpp"
 #include "opennr_rr/engine.hpp"
 #include "opennr_rr/gpu_arch.hpp"
@@ -47,6 +49,7 @@
 #include <thread>
 #include <vector>
 #include "aco_compare.hpp"
+#include "aco_runtime_trace.hpp"
 
 namespace onr {
 struct VkTestAccess {
@@ -9634,19 +9637,61 @@ static int test_debug_capture_config() {
     openrr::pe::restore_ini(dir);
     const std::string ini_path = dir + "\\OtterRR.ini";
     const openrr::pe::Config def_cfg = openrr::pe::load_config_file(ini_path);
-    if (def_cfg.capture_enabled || !def_cfg.capture_dir.empty() || def_cfg.capture_frames != 16 || def_cfg.capture_ref != 1) {
-        std::fprintf(stderr, "FAIL: default INI must have Debug capture disabled (en=%d frames=%d ref=%d)\n",
-                     int(def_cfg.capture_enabled), def_cfg.capture_frames, def_cfg.capture_ref);
+    if (def_cfg.capture_enabled || def_cfg.capture_format != "onrcap" || !def_cfg.capture_dir.empty() ||
+        def_cfg.capture_frames != 16 || def_cfg.capture_ref != -1 || openrr::pe::effective_capture_ref(def_cfg) != 1 ||
+        def_cfg.capture_force_reset || def_cfg.capture_hotkey != "F9") {
+        std::fprintf(stderr, "FAIL: default INI must have Debug capture disabled (en=%d fmt=%s frames=%d ref=%d eff=%d fr=%d hk=%s)\n",
+                     int(def_cfg.capture_enabled), def_cfg.capture_format.c_str(), def_cfg.capture_frames,
+                     def_cfg.capture_ref, openrr::pe::effective_capture_ref(def_cfg),
+                     int(def_cfg.capture_force_reset), def_cfg.capture_hotkey.c_str());
         std::filesystem::remove_all(dir, ec);
         return 1;
     }
     {
         std::ifstream f(ini_path, std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(f)), {});
-        if (text.find("Ctrl + Shift + F9") == std::string::npos || text.find(";[Debug]") == std::string::npos ||
+        std::string lower_text = text;
+        for (char& ch : lower_text) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        if (text.find("CaptureHotkey = F9") == std::string::npos ||
+            text.find("Ctrl+Shift+F9") == std::string::npos ||
+            text.find(";[Debug]") == std::string::npos ||
+            text.find(";CaptureFormat = raw_ngx") == std::string::npos ||
+            text.find(";CaptureRef = auto") == std::string::npos ||
+            text.find(";CaptureForceReset = false") == std::string::npos ||
             text.find("\nLanguage =\n") == std::string::npos ||
-            text.find("Mode = standard") == std::string::npos || text.find("Preset = full") == std::string::npos) {
-            std::fprintf(stderr, "FAIL: default INI missing commented [Debug] guide, training mode/preset hint, or uncommented Language =\n");
+            lower_text.find("training") != std::string::npos ||
+            text.find("\xE8\xAE\xAD\xE7\xBB\x83") != std::string::npos ||
+            text.find("\xE8\x92\xB8\xE9\xA6\x8F") != std::string::npos) {
+            std::fprintf(stderr, "FAIL: default INI [Debug] template mismatch (expected English-only diagnostic guide, raw_ngx example, F9 default, no training wording)\n");
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+    }
+    // 1c. CaptureRef = auto resolves deterministically regardless of INI key ordering
+    {
+        const std::string ord_ini = dir + "\\order.ini";
+        auto check_order = [&](const char* body, const char* exp_fmt, int exp_eff) -> bool {
+            std::ofstream f(ord_ini, std::ios::binary | std::ios::trunc);
+            f << "[Debug]\nCaptureEnabled = true\n" << body;
+            f.close();
+            const auto c = openrr::pe::load_config_file(ord_ini);
+            return c.capture_format == exp_fmt && c.capture_ref == -1 && openrr::pe::effective_capture_ref(c) == exp_eff;
+        };
+        if (!check_order("CaptureFormat = raw_ngx\nCaptureRef = auto\n", "raw_ngx", 0) ||
+            !check_order("CaptureRef = auto\nCaptureFormat = raw_ngx\n", "raw_ngx", 0) ||
+            !check_order("CaptureFormat = onrcap\nCaptureRef = auto\n", "onrcap", 1) ||
+            !check_order("CaptureRef = auto\nCaptureFormat = onrcap\n", "onrcap", 1) ||
+            !check_order("CaptureFormat = bogus_fmt\nCaptureRef = auto\n", "onrcap", 1)) {
+            std::fprintf(stderr, "FAIL: CaptureRef=auto / CaptureFormat resolution failed\n");
+            std::filesystem::remove_all(dir, ec);
+            return 1;
+        }
+        std::ofstream f(ord_ini, std::ios::binary | std::ios::trunc);
+        f << "[Debug]\nCaptureFormat = raw_ngx\nCaptureForceReset = true\n";
+        f.close();
+        const auto cfr = openrr::pe::load_config_file(ord_ini);
+        if (cfr.capture_format != "raw_ngx" || !cfr.capture_force_reset || openrr::pe::effective_capture_ref(cfr) != 0) {
+            std::fprintf(stderr, "FAIL: CaptureForceReset parse mismatch\n");
             std::filesystem::remove_all(dir, ec);
             return 1;
         }
@@ -9894,6 +9939,878 @@ static int test_capture_stale_history_suppression() {
     }
 
     std::printf("[PASS] Capture stale_history suppression, note_eval_end post-capture pause detection, idle >250ms reset, and game Reset=1 pass-through\n");
+    return 0;
+}
+
+// ============================================================================
+// Raw NGX-DLSSD Capture Pure + Live D3D12 Tests
+// ============================================================================
+
+namespace {
+
+struct RawTestNgxParams {
+    NVSDK_NGX_Parameter base{};
+    std::unordered_map<std::string, ID3D12Resource*> res;
+    std::unordered_map<std::string, void*> ptrs;
+    std::unordered_map<std::string, int> ints;
+    std::unordered_map<std::string, unsigned int> uints;
+    std::unordered_map<std::string, float> floats;
+
+    static void RR_NGX_MSABI s_set_vp(NVSDK_NGX_Parameter* p, const char* k, void* v) { reinterpret_cast<RawTestNgxParams*>(p)->ptrs[k] = v; }
+    static void RR_NGX_MSABI s_set_r12(NVSDK_NGX_Parameter* p, const char* k, ID3D12Resource* v) { reinterpret_cast<RawTestNgxParams*>(p)->res[k] = v; }
+    static void RR_NGX_MSABI s_set_r11(NVSDK_NGX_Parameter*, const char*, ID3D11Resource*) {}
+    static void RR_NGX_MSABI s_set_i(NVSDK_NGX_Parameter* p, const char* k, int v) { reinterpret_cast<RawTestNgxParams*>(p)->ints[k] = v; }
+    static void RR_NGX_MSABI s_set_u(NVSDK_NGX_Parameter* p, const char* k, unsigned int v) { reinterpret_cast<RawTestNgxParams*>(p)->uints[k] = v; }
+    static void RR_NGX_MSABI s_set_d(NVSDK_NGX_Parameter*, const char*, double) {}
+    static void RR_NGX_MSABI s_set_f(NVSDK_NGX_Parameter* p, const char* k, float v) { reinterpret_cast<RawTestNgxParams*>(p)->floats[k] = v; }
+    static void RR_NGX_MSABI s_set_ull(NVSDK_NGX_Parameter*, const char*, unsigned long long) {}
+
+    static NVSDK_NGX_Result RR_NGX_MSABI s_get_vp(const NVSDK_NGX_Parameter* p, const char* k, void** v) {
+        const auto* self = reinterpret_cast<const RawTestNgxParams*>(p);
+        if (auto it = self->ptrs.find(k); it != self->ptrs.end()) { *v = it->second; return NVSDK_NGX_Result_Success; }
+        if (auto it = self->res.find(k); it != self->res.end()) { *v = it->second; return NVSDK_NGX_Result_Success; }
+        return NVSDK_NGX_Result_FAIL_UnsupportedParameter;
+    }
+    static NVSDK_NGX_Result RR_NGX_MSABI s_get_r12(const NVSDK_NGX_Parameter* p, const char* k, ID3D12Resource** v) {
+        const auto* self = reinterpret_cast<const RawTestNgxParams*>(p);
+        if (auto it = self->res.find(k); it != self->res.end()) { *v = it->second; return NVSDK_NGX_Result_Success; }
+        return NVSDK_NGX_Result_FAIL_UnsupportedParameter;
+    }
+    static NVSDK_NGX_Result RR_NGX_MSABI s_get_r11(const NVSDK_NGX_Parameter*, const char*, ID3D11Resource**) { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+    static NVSDK_NGX_Result RR_NGX_MSABI s_get_i(const NVSDK_NGX_Parameter* p, const char* k, int* v) {
+        const auto* self = reinterpret_cast<const RawTestNgxParams*>(p);
+        if (auto it = self->ints.find(k); it != self->ints.end()) { *v = it->second; return NVSDK_NGX_Result_Success; }
+        return NVSDK_NGX_Result_FAIL_UnsupportedParameter;
+    }
+    static NVSDK_NGX_Result RR_NGX_MSABI s_get_u(const NVSDK_NGX_Parameter* p, const char* k, unsigned int* v) {
+        const auto* self = reinterpret_cast<const RawTestNgxParams*>(p);
+        if (auto it = self->uints.find(k); it != self->uints.end()) { *v = it->second; return NVSDK_NGX_Result_Success; }
+        return NVSDK_NGX_Result_FAIL_UnsupportedParameter;
+    }
+    static NVSDK_NGX_Result RR_NGX_MSABI s_get_d(const NVSDK_NGX_Parameter*, const char*, double*) { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+    static NVSDK_NGX_Result RR_NGX_MSABI s_get_f(const NVSDK_NGX_Parameter* p, const char* k, float* v) {
+        const auto* self = reinterpret_cast<const RawTestNgxParams*>(p);
+        if (auto it = self->floats.find(k); it != self->floats.end()) { *v = it->second; return NVSDK_NGX_Result_Success; }
+        return NVSDK_NGX_Result_FAIL_UnsupportedParameter;
+    }
+    static NVSDK_NGX_Result RR_NGX_MSABI s_get_ull(const NVSDK_NGX_Parameter*, const char*, unsigned long long*) { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+    static void RR_NGX_MSABI s_reset(NVSDK_NGX_Parameter* p) {
+        auto* self = reinterpret_cast<RawTestNgxParams*>(p);
+        self->res.clear(); self->ptrs.clear(); self->ints.clear(); self->uints.clear(); self->floats.clear();
+    }
+
+    RawTestNgxParams() {
+        static const NVSDK_NGX_ParameterVtbl kVtbl{
+            s_set_vp, s_set_r12, s_set_r11, s_set_i, s_set_u, s_set_d, s_set_f, s_set_ull,
+            s_get_vp, s_get_r12, s_get_r11, s_get_i, s_get_u, s_get_d, s_get_f, s_get_ull,
+            s_reset
+        };
+        base.vtbl = &kVtbl;
+    }
+};
+
+std::string read_text_file(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), {});
+}
+
+std::vector<uint8_t> read_bin_file(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), {});
+}
+
+}  // namespace
+
+static int test_diagnostic_logging_fields() {
+    using openrr::SlHookState;
+    using openrr::camera::CameraResolveInfo;
+    using openrr::camera::MatrixSource;
+    using openrr::camera::ResolveCameraMatrices;
+
+    // 1. CameraResolveInfo with empty, valid invertible NGX, singular NGX, and 4-arg backward-compat call
+    {
+        RawTestNgxParams empty{};
+        float w2v[16]{}, v2c[16]{};
+        CameraResolveInfo info{};
+        ResolveCameraMatrices(empty.base, /*depthInverted=*/true, w2v, v2c, &info);
+        if (info.w2v != MatrixSource::Zero || info.v2c != MatrixSource::Zero ||
+            info.ngx_w2v_present || info.ngx_v2c_present ||
+            info.sl_hook != SlHookState::NoModule || info.sl_has_snapshot) {
+            std::fprintf(stderr, "FAIL: empty ResolveCameraMatrices info mismatch (w2v=%s v2c=%s ngx=%d/%d sl=%s snap=%d)\n",
+                         openrr::camera::matrix_source_name(info.w2v),
+                         openrr::camera::matrix_source_name(info.v2c),
+                         int(info.ngx_w2v_present), int(info.ngx_v2c_present),
+                         openrr::sl_hook_state_name(info.sl_hook), int(info.sl_has_snapshot));
+            return 1;
+        }
+        const int empty_key = info.pack_key();
+
+        float id_w2v[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1,
+        };
+        float id_v2c[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1,
+        };
+        RawTestNgxParams valid{};
+        valid.base.Set(NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, static_cast<void*>(id_w2v));
+        valid.base.Set(NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, static_cast<void*>(id_v2c));
+        CameraResolveInfo valid_info{};
+        ResolveCameraMatrices(valid.base, /*depthInverted=*/true, w2v, v2c, &valid_info);
+        if (valid_info.w2v != MatrixSource::Ngx || valid_info.v2c != MatrixSource::Ngx ||
+            !valid_info.ngx_w2v_present || !valid_info.ngx_v2c_present ||
+            valid_info.pack_key() == empty_key) {
+            std::fprintf(stderr, "FAIL: valid NGX ResolveCameraMatrices info mismatch (w2v=%s v2c=%s ngx=%d/%d)\n",
+                         openrr::camera::matrix_source_name(valid_info.w2v),
+                         openrr::camera::matrix_source_name(valid_info.v2c),
+                         int(valid_info.ngx_w2v_present), int(valid_info.ngx_v2c_present));
+            return 1;
+        }
+
+        float singular_w2v[16]{};
+        singular_w2v[0] = 1.0f;
+        RawTestNgxParams singular{};
+        singular.base.Set(NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, static_cast<void*>(singular_w2v));
+        singular.base.Set(NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, static_cast<void*>(id_v2c));
+        CameraResolveInfo sing_info{};
+        ResolveCameraMatrices(singular.base, /*depthInverted=*/true, w2v, v2c, &sing_info);
+        if (sing_info.w2v != MatrixSource::Zero || !sing_info.ngx_w2v_present ||
+            sing_info.v2c != MatrixSource::Ngx || !sing_info.ngx_v2c_present) {
+            std::fprintf(stderr, "FAIL: singular NGX ResolveCameraMatrices info mismatch (w2v=%s v2c=%s ngx=%d/%d)\n",
+                         openrr::camera::matrix_source_name(sing_info.w2v),
+                         openrr::camera::matrix_source_name(sing_info.v2c),
+                         int(sing_info.ngx_w2v_present), int(sing_info.ngx_v2c_present));
+            return 1;
+        }
+
+        // Backward-compatible 4-arg call
+        ResolveCameraMatrices(valid.base, /*depthInverted=*/false, w2v, v2c);
+    }
+
+    // 2. NVSDK_NGX_Parameter_Sharpness macro & readback
+    {
+        if (std::strcmp(NVSDK_NGX_Parameter_Sharpness, "Sharpness") != 0) {
+            std::fprintf(stderr, "FAIL: NVSDK_NGX_Parameter_Sharpness mismatch: %s\n", NVSDK_NGX_Parameter_Sharpness);
+            return 1;
+        }
+        RawTestNgxParams p{};
+        p.base.Set(NVSDK_NGX_Parameter_Sharpness, 0.35f);
+        float out = 0.0f;
+        if (p.base.Get(NVSDK_NGX_Parameter_Sharpness, &out) != NVSDK_NGX_Result_Success ||
+            std::fabs(out - 0.35f) > 1e-6f) {
+            std::fprintf(stderr, "FAIL: Sharpness Get mismatch: %f\n", out);
+            return 1;
+        }
+    }
+
+    // 3. HistoryResetTracker split game vs stale counting matches should_reset_frame
+    {
+        openrr::pe::HistoryResetTracker split_tr{};
+        openrr::pe::HistoryResetTracker orig_tr{};
+        int game_cnt = 0;
+        int stale_cnt = 0;
+        struct Step { bool game; uint64_t tick; bool cap_busy; };
+        const Step steps[] = {
+            {false, 1000, false},  // first frame: no reset
+            {true,  1016, false},  // game only
+            {false, 1500, false},  // stale only (>250ms)
+            {true,  1900, false},  // simultaneous game + stale
+            {false, 2500, true},   // suppressed by cap_busy
+        };
+        for (const auto& s : steps) {
+            const bool stale = split_tr.eval_stale_history(s.tick, s.cap_busy);
+            if (s.game) ++game_cnt;
+            if (stale) ++stale_cnt;
+            const bool split_res = s.game || stale;
+            const bool orig_res = orig_tr.should_reset_frame(s.game, s.tick, s.cap_busy);
+            if (split_res != orig_res) {
+                std::fprintf(stderr, "FAIL: split reset decision mismatch at tick=%llu\n",
+                             static_cast<unsigned long long>(s.tick));
+                return 1;
+            }
+        }
+        if (game_cnt != 2 || stale_cnt != 2) {
+            std::fprintf(stderr, "FAIL: split reset counts mismatch (game=%d stale=%d, expected 2/2)\n",
+                         game_cnt, stale_cnt);
+            return 1;
+        }
+    }
+
+    // 4. EngineRuntimeTraceAccess::hist_opt default state
+    {
+        onr::Engine eng{};
+        if (onr::EngineRuntimeTraceAccess::hist_opt(eng)) {
+            std::fprintf(stderr, "FAIL: default Engine hist_opt must be false\n");
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] Diagnostic logging fields (camera source/sl hook, Sharpness, game/stale resets, hist_opt)\n");
+    return 0;
+}
+
+static int test_raw_ngx_capture_pure() {
+    using namespace openrr::rawcap;
+    const auto hk_def = parse_hotkey("");
+    if (hk_def.used_fallback || hk_def.canonical != "F9" || hk_def.vks != std::vector<uint8_t>{0x78}) {
+        std::fprintf(stderr, "FAIL: rawcap parse_hotkey default mismatch (%s)\n", hk_def.canonical.c_str());
+        return 1;
+    }
+    const auto hk_chord = parse_hotkey("Ctrl + Shift + F9");
+    if (hk_chord.used_fallback || hk_chord.canonical != "Ctrl+Shift+F9" ||
+        hk_chord.vks != std::vector<uint8_t>{0x11, 0x10, 0x78}) {
+        std::fprintf(stderr, "FAIL: rawcap parse_hotkey chord mismatch (%s)\n", hk_chord.canonical.c_str());
+        return 1;
+    }
+    const auto hk_bad = parse_hotkey("Ctrl+NoSuchKey");
+    if (!hk_bad.used_fallback || hk_bad.canonical != "F9") {
+        std::fprintf(stderr, "FAIL: rawcap parse_hotkey invalid fallback mismatch (%s)\n", hk_bad.canonical.c_str());
+        return 1;
+    }
+    if (!is_depth_stencil_format(DXGI_FORMAT_D24_UNORM_S8_UINT) ||
+        !is_depth_stencil_format(DXGI_FORMAT_R24G8_TYPELESS) ||
+        !is_depth_stencil_format(DXGI_FORMAT_D32_FLOAT) ||
+        !is_depth_stencil_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT) ||
+        is_depth_stencil_format(DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        dxgi_plane0_bpp(DXGI_FORMAT_R16G16B16A16_FLOAT) != 8u ||
+        dxgi_plane0_bpp(DXGI_FORMAT_R11G11B10_FLOAT) != 4u ||
+        dxgi_plane0_bpp(DXGI_FORMAT_D24_UNORM_S8_UINT) != 4u ||
+        dxgi_plane0_bpp(DXGI_FORMAT_D32_FLOAT_S8X24_UINT) != 4u ||
+        !is_block_compressed_format(DXGI_FORMAT_BC1_UNORM) ||
+        is_block_compressed_format(DXGI_FORMAT_R8G8B8A8_UNORM)) {
+        std::fprintf(stderr, "FAIL: rawcap DXGI format helper mismatch\n");
+        return 1;
+    }
+    if (sha256_hex("abc", 3) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ||
+        float_bits_hex(1.0f) != "0x3F800000") {
+        std::fprintf(stderr, "FAIL: rawcap sha256/float_bits_hex mismatch\n");
+        return 1;
+    }
+    auto* fake_a = reinterpret_cast<ID3D12Resource*>(uintptr_t(0x1000));
+    auto* fake_b = reinterpret_cast<ID3D12Resource*>(uintptr_t(0x2000));
+    const auto dedup = dedup_barrier_resources({{fake_a, false}, {fake_b, false}, {fake_a, true}, {nullptr, false}});
+    if (dedup.size() != 2 || dedup[0].resource != fake_a || !dedup[0].is_output || dedup[1].resource != fake_b || dedup[1].is_output) {
+        std::fprintf(stderr, "FAIL: rawcap dedup_barrier_resources mismatch\n");
+        return 1;
+    }
+    {
+        openrr::pe::CaptureBarrierTracker tr;
+        auto* cl = reinterpret_cast<ID3D12GraphicsCommandList*>(uintptr_t(0x3000));
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = fake_a;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        tr.note_legacy_barrier(cl, b);
+        const auto st = tr.lookup(cl, fake_a, 0);
+        if (!st.known || st.enhanced || st.legacy_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            std::fprintf(stderr, "FAIL: CaptureBarrierTracker legacy transition mismatch\n");
+            return 1;
+        }
+        D3D12_RESOURCE_BARRIER split{};
+        split.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        split.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+        split.Transition.pResource = fake_a;
+        split.Transition.Subresource = 0;
+        split.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        split.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        tr.note_legacy_barrier(cl, split);
+        const auto st_split = tr.lookup(cl, fake_a, 0);
+        if (!st_split.split_pending) {
+            std::fprintf(stderr, "FAIL: CaptureBarrierTracker split BEGIN_ONLY flag missed\n");
+            return 1;
+        }
+        D3D12_TEXTURE_BARRIER eb{};
+        eb.SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        eb.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+        eb.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        eb.AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+        eb.LayoutBefore = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+        eb.LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+        eb.pResource = fake_b;
+        eb.Subresources.NumMipLevels = 1;
+        eb.Subresources.NumArraySlices = 1;
+        eb.Subresources.NumPlanes = 1;
+        tr.note_enhanced_barrier(cl, eb);
+        const auto st_eb = tr.lookup(cl, fake_b, 0);
+        if (!st_eb.known || !st_eb.enhanced || st_eb.layout != D3D12_BARRIER_LAYOUT_COPY_SOURCE ||
+            st_eb.sync != D3D12_BARRIER_SYNC_COPY || st_eb.split_pending) {
+            std::fprintf(stderr, "FAIL: CaptureBarrierTracker enhanced barrier mismatch\n");
+            return 1;
+        }
+        // Enhanced SPLIT barrier must set split_pending == true
+        eb.SyncAfter = static_cast<D3D12_BARRIER_SYNC>(openrr::pe::kBarrierSyncSplitBit);
+        tr.note_enhanced_barrier(cl, eb);
+        if (!tr.lookup(cl, fake_b, 0).split_pending) {
+            std::fprintf(stderr, "FAIL: CaptureBarrierTracker Enhanced SYNC_SPLIT missed\n");
+            return 1;
+        }
+        // Non-zero array slice / plane Enhanced barrier must NOT pollute subresource 0 or whole_resource
+        auto* fake_c = reinterpret_cast<ID3D12Resource*>(uintptr_t(0x4000));
+        D3D12_TEXTURE_BARRIER eb_slice{};
+        eb_slice.pResource = fake_c;
+        eb_slice.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+        eb_slice.LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+        eb_slice.Subresources = D3D12_BARRIER_SUBRESOURCE_RANGE{0u, 1u, 1u, 1u, 0u, 1u};
+        tr.note_enhanced_barrier(cl, eb_slice);
+        if (tr.lookup(cl, fake_c, 0).known) {
+            std::fprintf(stderr, "FAIL: CaptureBarrierTracker leaked non-zero slice into subresource 0\n");
+            return 1;
+        }
+        tr.note_reset(cl);
+        if (tr.lookup(cl, fake_a, 0).known || tr.lookup(cl, fake_b, 0).known) {
+            std::fprintf(stderr, "FAIL: CaptureBarrierTracker note_reset did not clear list state\n");
+            return 1;
+        }
+    }
+    std::printf("[PASS] raw_ngx capture pure helpers and barrier tracker\n");
+    return 0;
+}
+
+static int test_raw_ngx_capture_d3d12_live() {
+    using namespace openrr::rawcap;
+    namespace fs = std::filesystem;
+
+    IDXGIFactory4* fac = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) || !fac) {
+        std::printf("[SKIP] raw_ngx live D3D12 test: no DXGI factory\n");
+        return 0;
+    }
+    IDXGIAdapter1* ad = nullptr;
+    ID3D12Device* dev = nullptr;
+    for (UINT i = 0; fac->EnumAdapters1(i, &ad) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 desc{};
+        ad->GetDesc1(&desc);
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) { ad->Release(); ad = nullptr; continue; }
+        if (SUCCEEDED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) break;
+        ad->Release();
+        ad = nullptr;
+    }
+    if (ad) ad->Release();
+    fac->Release();
+    if (!dev) {
+        std::printf("[SKIP] raw_ngx live D3D12 test: no hardware D3D12 adapter\n");
+        return 0;
+    }
+
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* cl = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    auto cleanup_d3d = [&] {
+        if (ev) CloseHandle(ev);
+        if (fence) fence->Release();
+        if (cl) cl->Release();
+        if (alloc) alloc->Release();
+        if (queue) queue->Release();
+        dev->Release();
+    };
+    if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+        FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&cl))) ||
+        FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || !ev) {
+        std::fprintf(stderr, "FAIL: raw_ngx live D3D12 setup failed\n");
+        cleanup_d3d();
+        return 1;
+    }
+    cl->Close();
+
+    auto make_tex = [&](DXGI_FORMAT fmt, UINT w, UINT h, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES init_state) -> ID3D12Resource* {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w;
+        rd.Height = h;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = fmt;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rd.Flags = flags;
+        ID3D12Resource* r = nullptr;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, init_state, nullptr, IID_PPV_ARGS(&r)))) {
+            return nullptr;
+        }
+        return r;
+    };
+
+    ID3D12Resource* t_color = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, 64, 48, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* t_albedo = make_tex(DXGI_FORMAT_R11G11B10_FLOAT, 64, 48, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* t_depth = make_tex(DXGI_FORMAT_D24_UNORM_S8_UINT, 64, 48, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_READ);
+    ID3D12Resource* t_mv = make_tex(DXGI_FORMAT_R16G16_FLOAT, 64, 48, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* t_exp = make_tex(DXGI_FORMAT_R32_FLOAT, 1, 1, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* t_shared_nr = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 48, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* t_fog = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, 64, 48, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* t_out = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, 96, 64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    auto release_tex = [&] {
+        for (ID3D12Resource* r : {t_color, t_albedo, t_depth, t_mv, t_exp, t_shared_nr, t_fog, t_out}) {
+            if (r) r->Release();
+        }
+    };
+    if (!t_color || !t_albedo || !t_depth || !t_mv || !t_exp || !t_shared_nr || !t_fog || !t_out) {
+        std::fprintf(stderr, "FAIL: raw_ngx live D3D12 texture allocation failed\n");
+        release_tex();
+        cleanup_d3d();
+        return 1;
+    }
+
+    char tmp_root[MAX_PATH]{};
+    GetTempPathA(MAX_PATH, tmp_root);
+    const fs::path cap_root = fs::path(tmp_root) / ("openrr_rawcap_live_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    fs::remove_all(cap_root, ec);
+    fs::create_directories(cap_root, ec);
+
+    UINT64 fence_val = 0;
+    auto submit_and_wait = [&] {
+        cl->Close();
+        ID3D12CommandList* lists[] = {cl};
+        queue->ExecuteCommandLists(1, lists);
+        ++fence_val;
+        queue->Signal(fence, fence_val);
+        fence->SetEventOnCompletion(fence_val, ev);
+        WaitForSingleObject(ev, 5000);
+    };
+
+    // Upload a distinctive byte pattern into t_color (64x48x8) and t_out (96x64x8)
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp_c{}, fp_o{};
+    UINT nrows_c = 0, nrows_o = 0;
+    UINT64 rowb_c = 0, rowb_o = 0, total_c = 0, total_o = 0;
+    const D3D12_RESOURCE_DESC desc_c = t_color->GetDesc();
+    const D3D12_RESOURCE_DESC desc_o = t_out->GetDesc();
+    dev->GetCopyableFootprints(&desc_c, 0, 1, 0, &fp_c, &nrows_c, &rowb_c, &total_c);
+    dev->GetCopyableFootprints(&desc_o, 0, 1, 0, &fp_o, &nrows_o, &rowb_o, &total_o);
+    D3D12_HEAP_PROPERTIES up_hp{}; up_hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC up_rd{};
+    up_rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    up_rd.Width = total_c + total_o + 1024;
+    up_rd.Height = 1; up_rd.DepthOrArraySize = 1; up_rd.MipLevels = 1;
+    up_rd.SampleDesc.Count = 1; up_rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* up_buf = nullptr;
+    if (FAILED(dev->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &up_rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&up_buf)))) {
+        std::fprintf(stderr, "FAIL: raw_ngx live upload buffer alloc failed\n");
+        release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+    }
+    uint8_t* up_ptr = nullptr;
+    up_buf->Map(0, nullptr, reinterpret_cast<void**>(&up_ptr));
+    for (UINT y = 0; y < 48; ++y) {
+        for (UINT x = 0; x < 64; ++x) {
+            uint16_t px[4] = {uint16_t(0x3800u + x), uint16_t(0x3C00u + y), 0x4000u, 0x3C00u};
+            std::memcpy(up_ptr + uint64_t(y) * fp_c.Footprint.RowPitch + x * 8, px, 8);
+        }
+    }
+    const uint64_t o_off = (total_c + 511ull) & ~511ull;
+    for (UINT y = 0; y < 64; ++y) {
+        for (UINT x = 0; x < 96; ++x) {
+            uint16_t px[4] = {uint16_t(0x4200u + x), uint16_t(0x4400u + y), 0x3C00u, 0x3C00u};
+            std::memcpy(up_ptr + o_off + uint64_t(y) * fp_o.Footprint.RowPitch + x * 8, px, 8);
+        }
+    }
+    up_buf->Unmap(0, nullptr);
+    alloc->Reset();
+    cl->Reset(alloc, nullptr);
+    {
+        D3D12_RESOURCE_BARRIER bs[2]{};
+        bs[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bs[0].Transition = {t_color, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        bs[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bs[1].Transition = {t_out, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        cl->ResourceBarrier(2, bs);
+        D3D12_TEXTURE_COPY_LOCATION dst_c{}, src_c{};
+        dst_c.pResource = t_color; dst_c.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src_c.pResource = up_buf; src_c.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src_c.PlacedFootprint = fp_c;
+        cl->CopyTextureRegion(&dst_c, 0, 0, 0, &src_c, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION dst_o{}, src_o{};
+        dst_o.pResource = t_out; dst_o.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src_o.pResource = up_buf; src_o.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src_o.PlacedFootprint = fp_o; src_o.PlacedFootprint.Offset = o_off;
+        cl->CopyTextureRegion(&dst_o, 0, 0, 0, &src_o, nullptr);
+        bs[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; bs[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        bs[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; bs[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        cl->ResourceBarrier(2, bs);
+    }
+    submit_and_wait();
+    up_buf->Release();
+
+    RawCaptureConfig cfg{};
+    cfg.enabled = true;
+    cfg.dir = openrr::u8::text(cap_root);
+    cfg.frames = 9;          // wraps 4-slot ring >2 full cycles
+    cfg.ref_mode = 1;        // saves live_ref_f0000.bin & live_ref_f0008.bin
+    cfg.force_reset_f0 = true;
+    cfg.min_free_bytes = 0;
+    cfg.poll_hotkey = false;
+    cfg.beep_enabled = false;
+
+    static std::mutex s_raw_log_m;
+    static std::vector<std::string> s_raw_logs;
+    {
+        std::lock_guard<std::mutex> lk(s_raw_log_m);
+        s_raw_logs.clear();
+    }
+    RawNgxCapturer cap;
+    cap.set_log_cb([](const char* msg) {
+        if (!msg) return;
+        std::lock_guard<std::mutex> lk(s_raw_log_m);
+        s_raw_logs.emplace_back(msg);
+    });
+    cap.configure(cfg);
+
+    RawTestNgxParams create_p;
+    create_p.base.Set(NVSDK_NGX_Parameter_Width, 64u);
+    create_p.base.Set(NVSDK_NGX_Parameter_Height, 48u);
+    create_p.base.Set(NVSDK_NGX_Parameter_OutWidth, 96u);
+    create_p.base.Set(NVSDK_NGX_Parameter_OutHeight, 64u);
+    create_p.base.Set("DLSS.Feature.Create.Flags", 13u);
+    cap.on_create_feature(dev, create_p.base, "unit_test", nullptr, nullptr, false);
+    if (!cap.request_clip("unit_test_9f")) {
+        std::fprintf(stderr, "FAIL: raw_ngx request_clip failed\n");
+        release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+    }
+
+    for (uint32_t f = 0; f < 9; ++f) {
+        alloc->Reset();
+        cap.note_allocator_reset(alloc);
+        cl->Reset(alloc, nullptr);
+        cap.note_list_reset(cl, alloc);
+
+        // Feed tracked barrier states so capture restores them cleanly
+        D3D12_RESOURCE_BARRIER ib{};
+        ib.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        ib.Transition = {t_color, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        cap.note_legacy_barrier(cl, ib);
+        ib.Transition = {t_depth, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_READ};
+        cap.note_legacy_barrier(cl, ib);
+        ib.Transition = {t_out, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        cap.note_legacy_barrier(cl, ib);
+
+        float w2v[16]{}; float v2c[16]{};
+        w2v[0] = 1.0f + float(f); v2c[5] = 2.0f + float(f);
+        RawTestNgxParams ep;
+        ep.base.Set("Color", t_color);
+        ep.base.Set(NVSDK_NGX_Parameter_DiffuseAlbedo, t_albedo);
+        ep.base.Set(NVSDK_NGX_Parameter_Depth, t_depth);
+        ep.base.Set(NVSDK_NGX_Parameter_MotionVectors, t_mv);
+        ep.base.Set("ExposureTexture", t_exp);
+        // Shared resource aliasing with distinct subrects
+        ep.base.Set(NVSDK_NGX_Parameter_GBuffer_Normals, t_shared_nr);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Input_Normals_Subrect_Base_X, 0u);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Input_Normals_Subrect_Base_Y, 0u);
+        ep.base.Set(NVSDK_NGX_Parameter_GBuffer_Roughness, t_shared_nr);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Input_Roughness_Subrect_Base_X, 8u);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Input_Roughness_Subrect_Base_Y, 4u);
+        // Optional guide toggles present -> missing mid-clip
+        if (f < 4) ep.base.Set(NVSDK_NGX_Parameter_DLSSD_ColorBeforeFog, t_fog);
+        ep.base.Set(NVSDK_NGX_Parameter_Output, t_out);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, 2u);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, 1u);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 3u);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, 2u);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, 4u);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, 2u);
+        // Odd render width + mid-clip DRS resize at frame 5
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, (f < 5) ? 37u : 31u);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, (f < 5) ? 29u : 23u);
+        ep.base.Set(NVSDK_NGX_Parameter_Reset, 0u);
+        ep.base.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.25f);
+        ep.base.Set("WorldToViewMatrix", static_cast<void*>(w2v));
+        ep.base.Set("ViewToClipMatrix", static_cast<void*>(v2c));
+
+        ActiveFrameToken tok{};
+        if (!cap.begin_evaluate(cl, ep.base, dev, f, "{\"preset\":\"balanced\"}", tok)) {
+            std::fprintf(stderr, "FAIL: raw_ngx begin_evaluate returned false on frame %u\n", f);
+            release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+        // Mutate caller matrices after begin_evaluate to verify deep copy
+        w2v[0] = -999.0f;
+        v2c[5] = -999.0f;
+        unsigned int host_reset = 99u;
+        ep.base.Get(NVSDK_NGX_Parameter_Reset, &host_reset);
+        if (host_reset != 0u || tok.force_reset_f0 != (f == 0)) {
+            std::fprintf(stderr, "FAIL: raw_ngx mutated host Reset (%u) or wrong force_reset_f0 (%d) on frame %u\n",
+                         host_reset, int(tok.force_reset_f0), f);
+            release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+        cap.end_evaluate(cl, ep.base, tok, true);
+        submit_and_wait();
+        cap.note_allocator_reset(alloc);
+    }
+
+    cap.flush_and_shutdown(false);
+    const fs::path clip_dir = openrr::u8::path(cap.last_clip_dir());
+    const std::string sess = read_text_file(clip_dir / "session.json");
+    if (sess.find("\"status\": \"complete\"") == std::string::npos ||
+        sess.find("\"frames_written\": 9") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: raw_ngx session.json incomplete (last_clip_dir='%s'):\n%s\n",
+                     cap.last_clip_dir().c_str(), sess.c_str());
+        std::lock_guard<std::mutex> lk(s_raw_log_m);
+        for (const auto& line : s_raw_logs) std::fprintf(stderr, "  LOG: %s\n", line.c_str());
+        release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+    }
+    const std::string f0_json = read_text_file(clip_dir / "frame_0000.json");
+    const std::string f4_json = read_text_file(clip_dir / "frame_0004.json");
+    const std::string f8_json = read_text_file(clip_dir / "frame_0008.json");
+    if (f0_json.find("-999") != std::string::npos ||
+        f0_json.find("\"forced_f0_reset\": true") == std::string::npos ||
+        !fs::is_regular_file(clip_dir / "live_ref_f0000.bin") ||
+        fs::exists(clip_dir / "live_ref_f0004.bin") ||
+        !fs::is_regular_file(clip_dir / "live_ref_f0008.bin")) {
+        std::fprintf(stderr, "FAIL: raw_ngx deep-copy / force_reset / live_ref policy mismatch\n");
+        release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+    }
+    // Check exact shared resource_id between normals & roughness, and exact color_before_fog present->missing
+    auto extract_role_field = [](const std::string& json, const char* role, const char* field) -> std::string {
+        const std::string needle = std::string("\"role\": \"") + role + "\"";
+        const size_t rp = json.find(needle);
+        if (rp == std::string::npos) return {};
+        const size_t end = json.find('}', rp);
+        const size_t fp = json.find(std::string("\"") + field + "\": ", rp);
+        if (fp == std::string::npos || fp > end) return {};
+        size_t vs = fp + std::strlen(field) + 4;
+        size_t ve = json.find_first_of(",}", vs);
+        return json.substr(vs, ve - vs);
+    };
+    const std::string n_rid = extract_role_field(f0_json, "normals", "resource_id");
+    const std::string r_rid = extract_role_field(f0_json, "roughness", "resource_id");
+    if (n_rid.empty() || n_rid != r_rid ||
+        extract_role_field(f0_json, "color_before_fog", "presence") != "\"present\"" ||
+        extract_role_field(f4_json, "color_before_fog", "presence") != "\"missing\"") {
+        std::fprintf(stderr, "FAIL: raw_ngx alias/optional check failed (n_rid='%s' r_rid='%s' f0_fog='%s' f4_fog='%s')\n",
+                     n_rid.c_str(), r_rid.c_str(),
+                     extract_role_field(f0_json, "color_before_fog", "presence").c_str(),
+                     extract_role_field(f4_json, "color_before_fog", "presence").c_str());
+        release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+    }
+    // Verify color subrect pixel round-trip at (2, 1) -> first pixel of f0000_color.bin
+    const auto cbin = read_bin_file(clip_dir / "f0000_color.bin");
+    const auto obin = read_bin_file(clip_dir / "live_ref_f0000.bin");
+    if (cbin.size() != size_t(37 * 29 * 8) || obin.size() != size_t(96 * 64 * 8) && obin.size() != size_t(92 * 62 * 8)) {
+        std::fprintf(stderr, "FAIL: raw_ngx binary sizes unexpected (color=%zu out=%zu)\n", cbin.size(), obin.size());
+        release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+    }
+    uint16_t c0[4]{};
+    std::memcpy(c0, cbin.data(), 8);
+    if (c0[0] != uint16_t(0x3800u + 2u) || c0[1] != uint16_t(0x3C00u + 1u)) {
+        std::fprintf(stderr, "FAIL: raw_ngx color subrect crop pixel mismatch (got 0x%x, 0x%x)\n", c0[0], c0[1]);
+        release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+    }
+    const std::string c_sha = sha256_hex(cbin.data(), cbin.size());
+    if (f0_json.find(c_sha) == std::string::npos || f8_json.find("\"width\": 31") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: raw_ngx sha256 or DRS resize check failed\n");
+        release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+    }
+
+    // Known-value D24S8 + D32S8 non-zero subrect depth verification via ClearDepthStencilView
+    {
+        ID3D12Resource* t_d32s8 = make_tex(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 64, 48,
+                                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        ID3D12DescriptorHeap* dsv_heap = nullptr;
+        D3D12_DESCRIPTOR_HEAP_DESC dhd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        if (!t_d32s8 || FAILED(dev->CreateDescriptorHeap(&dhd, IID_PPV_ARGS(&dsv_heap)))) {
+            std::fprintf(stderr, "FAIL: D32S8 / DSV heap alloc failed\n");
+            if (dsv_heap) dsv_heap->Release();
+            if (t_d32s8) t_d32s8->Release();
+            release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+        const UINT dsv_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        D3D12_CPU_DESCRIPTOR_HANDLE h0 = dsv_heap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_CPU_DESCRIPTOR_HANDLE h1{h0.ptr + dsv_inc};
+        dev->CreateDepthStencilView(t_depth, nullptr, h0);
+        dev->CreateDepthStencilView(t_d32s8, nullptr, h1);
+        alloc->Reset(); cl->Reset(alloc, nullptr);
+        D3D12_RESOURCE_BARRIER bd{};
+        bd.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bd.Transition = {t_depth, 0, D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE};
+        cl->ResourceBarrier(1, &bd);
+        cl->ClearDepthStencilView(h0, D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, nullptr);
+        cl->ClearDepthStencilView(h1, D3D12_CLEAR_FLAG_DEPTH, 0.625f, 0, 0, nullptr);
+        bd.Transition = {t_depth, 0, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_READ};
+        D3D12_RESOURCE_BARRIER bd2{};
+        bd2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bd2.Transition = {t_d32s8, 0, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_READ};
+        cl->ResourceBarrier(1, &bd);
+        cl->ResourceBarrier(1, &bd2);
+        submit_and_wait();
+
+        RawCaptureConfig dcfg = cfg;
+        dcfg.frames = 1; dcfg.ref_mode = 0; dcfg.force_reset_f0 = false;
+        RawNgxCapturer dcap;
+        dcap.configure(dcfg);
+        dcap.on_create_feature(dev, create_p.base, "unit_depth", nullptr, nullptr, false, 77u);
+        dcap.request_clip("unit_d32s8");
+        alloc->Reset(); dcap.note_allocator_reset(alloc);
+        cl->Reset(alloc, nullptr); dcap.note_list_reset(cl, alloc);
+        D3D12_RESOURCE_BARRIER bobs{};
+        bobs.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bobs.Transition = {t_d32s8, 0, D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_READ};
+        dcap.note_legacy_barrier(cl, bobs);
+        RawTestNgxParams dp;
+        dp.base.Set("Color", t_color);
+        dp.base.Set(NVSDK_NGX_Parameter_Depth, t_d32s8);
+        dp.base.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 5u);
+        dp.base.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, 3u);
+        dp.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 19u);
+        dp.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 11u);
+        ActiveFrameToken dtok{};
+        if (!dcap.begin_evaluate(cl, dp.base, dev, 0, nullptr, dtok, 77u)) {
+            std::fprintf(stderr, "FAIL: D32S8 begin_evaluate failed\n");
+            dsv_heap->Release(); t_d32s8->Release(); release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+        dcap.end_evaluate(cl, dp.base, dtok, true);
+        submit_and_wait();
+        dcap.note_allocator_reset(alloc);
+        dcap.flush_and_shutdown(false);
+        const fs::path ddir = openrr::u8::path(dcap.last_clip_dir());
+        const auto dbin = read_bin_file(ddir / "f0000_depth.bin");
+        const std::string df0 = read_text_file(ddir / "frame_0000.json");
+        float dval = 0.0f;
+        if (dbin.size() != size_t(19 * 11 * 4)) {
+            std::fprintf(stderr, "FAIL: D32S8 plane0 depth size=%zu != %d (bpp must be 4)\n", dbin.size(), 19 * 11 * 4);
+            dsv_heap->Release(); t_d32s8->Release(); release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+        std::memcpy(&dval, dbin.data(), 4);
+        if (std::fabs(dval - 0.625f) > 1e-6f || extract_role_field(df0, "depth", "bpp") != "4") {
+            std::fprintf(stderr, "FAIL: D32S8 depth value mismatch (got=%g bpp=%s)\n",
+                         dval, extract_role_field(df0, "depth", "bpp").c_str());
+            dsv_heap->Release(); t_d32s8->Release(); release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+        dsv_heap->Release();
+        t_d32s8->Release();
+    }
+
+    // Multi-frame GPU in-flight delayed-submit test (3 separate allocators/lists recorded BEFORE executing any!)
+    {
+        ID3D12CommandAllocator* al[3]{};
+        ID3D12GraphicsCommandList* cls[3]{};
+        for (int i = 0; i < 3; ++i) {
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al[i]))) ||
+                FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al[i], nullptr, IID_PPV_ARGS(&cls[i])))) {
+                std::fprintf(stderr, "FAIL: delayed-submit allocator/list alloc failed\n");
+                for (int j = 0; j <= i; ++j) { if (cls[j]) cls[j]->Release(); if (al[j]) al[j]->Release(); }
+                release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+            }
+            cls[i]->Close();
+        }
+        RawCaptureConfig mcfg = cfg;
+        mcfg.frames = 3; mcfg.ref_mode = 0; mcfg.force_reset_f0 = false;
+        RawNgxCapturer mcap;
+        mcap.configure(mcfg);
+        mcap.on_create_feature(dev, create_p.base, "unit_inflight", nullptr, nullptr, false, 88u);
+        mcap.request_clip("unit_inflight_3");
+        for (int i = 0; i < 3; ++i) {
+            al[i]->Reset(); mcap.note_allocator_reset(al[i]);
+            cls[i]->Reset(al[i], nullptr); mcap.note_list_reset(cls[i], al[i]);
+            RawTestNgxParams ep;
+            ep.base.Set("Color", t_color);
+            ep.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 32u);
+            ep.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 24u);
+            ActiveFrameToken tok{};
+            if (!mcap.begin_evaluate(cls[i], ep.base, dev, uint64_t(i), nullptr, tok, 88u)) {
+                std::fprintf(stderr, "FAIL: delayed-submit begin_evaluate failed on frame %d\n", i);
+                for (int j = 0; j < 3; ++j) { cls[j]->Release(); al[j]->Release(); }
+                release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+            }
+            mcap.end_evaluate(cls[i], ep.base, tok, true);
+            cls[i]->Close();
+        }
+        // Submit in staggered order: 1, 0, 2, retiring each allocator after fence completion
+        for (int idx : {1, 0, 2}) {
+            ID3D12CommandList* lst[] = {cls[idx]};
+            queue->ExecuteCommandLists(1, lst);
+            ++fence_val; queue->Signal(fence, fence_val);
+            fence->SetEventOnCompletion(fence_val, ev);
+            WaitForSingleObject(ev, 5000);
+            mcap.note_allocator_reset(al[idx]);
+        }
+        mcap.flush_and_shutdown(false);
+        const std::string msess = read_text_file(openrr::u8::path(mcap.last_clip_dir()) / "session.json");
+        for (int i = 0; i < 3; ++i) { cls[i]->Release(); al[i]->Release(); }
+        if (msess.find("\"status\": \"complete\"") == std::string::npos ||
+            msess.find("\"frames_written\": 3") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: delayed-submit multi-frame in-flight clip incomplete:\n%s\n", msess.c_str());
+            release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+    }
+
+    // Tail-frame self-timeout test: writer_loop must self-abort & quarantine without flush_and_shutdown()
+    {
+        RawCaptureConfig tcfg = cfg;
+        tcfg.frames = 1; tcfg.wait_timeout_ms = 60; tcfg.force_reset_f0 = false;
+        RawNgxCapturer tcap;
+        tcap.configure(tcfg);
+        tcap.on_create_feature(dev, create_p.base, "unit_timeout", nullptr, nullptr, false, 99u);
+        tcap.request_clip("unit_tail_timeout");
+        alloc->Reset(); tcap.note_allocator_reset(alloc);
+        cl->Reset(alloc, nullptr); tcap.note_list_reset(cl, alloc);
+        RawTestNgxParams ep;
+        ep.base.Set("Color", t_color);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 32u);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 24u);
+        ActiveFrameToken ttok{};
+        if (tcap.begin_evaluate(cl, ep.base, dev, 0, nullptr, ttok, 99u)) {
+            tcap.end_evaluate(cl, ep.base, ttok, true);
+        }
+        cl->Close();
+        // Wait for writer_loop to self-timeout without calling flush_and_shutdown().
+        for (int k = 0; k < 50 && tcap.is_busy(); ++k) Sleep(20);
+        if (tcap.is_busy() || tcap.quarantined_slot_count() == 0) {
+            std::fprintf(stderr, "FAIL: tail-frame self-timeout did not abort/quarantine (busy=%d q=%zu)\n",
+                         int(tcap.is_busy()), tcap.quarantined_slot_count());
+            release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+        tcap.flush_and_shutdown(true);
+    }
+
+    // Quarantine safety test: unsubmitted list must NOT hang or free in-flight readback buffer on shutdown(false)
+    {
+        RawCaptureConfig qcfg = cfg;
+        qcfg.frames = 2;
+        qcfg.wait_timeout_ms = 50;
+        qcfg.force_reset_f0 = false;
+        RawNgxCapturer qcap;
+        qcap.configure(qcfg);
+        qcap.on_create_feature(dev, create_p.base, "unit_q", nullptr, nullptr, false);
+        qcap.request_clip("unit_quarantine");
+        alloc->Reset();
+        qcap.note_allocator_reset(alloc);
+        cl->Reset(alloc, nullptr);
+        qcap.note_list_reset(cl, alloc);
+        RawTestNgxParams ep;
+        ep.base.Set("Color", t_color);
+        ep.base.Set(NVSDK_NGX_Parameter_Output, t_out);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 32u);
+        ep.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 24u);
+        ActiveFrameToken qtok{};
+        if (qcap.begin_evaluate(cl, ep.base, dev, 0, nullptr, qtok)) {
+            qcap.end_evaluate(cl, ep.base, qtok, true);
+        }
+        cl->Close();
+        // Intentionally do NOT execute CL or reset allocator.
+        qcap.flush_and_shutdown(false);
+        if (qcap.quarantined_slot_count() == 0) {
+            std::fprintf(stderr, "FAIL: raw_ngx did not quarantine unretired GPU slot on shutdown(false)\n");
+            release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+        qcap.flush_and_shutdown(true);
+        if (qcap.quarantined_slot_count() != 0) {
+            std::fprintf(stderr, "FAIL: raw_ngx failed to release quarantined slots on device-destroy shutdown(true)\n");
+            release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+    }
+
+    release_tex();
+    cleanup_d3d();
+    fs::remove_all(cap_root, ec);
+    std::printf("[PASS] raw_ngx live D3D12 9-frame ring-wrap, D24S8 odd-width crop, aliasing, DRS resize, SHA-256 & quarantine\n");
     return 0;
 }
 
@@ -13114,6 +14031,8 @@ int main() {
     if (test_wave_f_redteam_fixes() != 0) return 1;
     if (test_debug_capture_config() != 0) return 1;
     if (test_capture_stale_history_suppression() != 0) return 1;
+    if (test_raw_ngx_capture_pure() != 0) return 1;
+    if (test_raw_ngx_capture_d3d12_live() != 0) return 1;
     if (test_luid_fallback_and_sampler_status() != 0) return 1;
     {
         // Regression test: weights_source display suffix " (310.9.1.0)" must be stripped before DLL probing
@@ -13270,6 +14189,7 @@ int main() {
     if (test_six_lossless_optimizations() != 0) return 1;
     if (test_wine_radv_spoof_classifier() != 0) return 1;
     if (test_radv_aco_set_wave() != 0) return 1;
+    if (test_diagnostic_logging_fields() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;
 }

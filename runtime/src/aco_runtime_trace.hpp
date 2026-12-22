@@ -20,6 +20,7 @@ struct EngineRuntimeTraceAccess {
         const bool on = e.flow_on_ && e.fast_ && (e.pad_.y >> 2) / 8 + 1 <= 240;
         return on && e.has_flow_kernels();
     }
+    static bool hist_opt(const Engine& e) { return e.hist_opt_; }
     static void align_phase(Engine& e) {e.frame_=0;e.fresh_net_=e.fresh_post_=true;}
     static std::vector<Buffer> roots(const Engine& e) {
         auto v=e.sized_; v.insert(v.end(),e.fixed_.begin(),e.fixed_.end());

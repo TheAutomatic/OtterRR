@@ -120,6 +120,31 @@ jobs:
             xargs -0 -n 1 -P "${OPENRR_BUILD_JOBS:-4}" spirv-val --scalar-block-layout
           python3 -m unittest discover -s asi/tests -p "test_*.py" -v
 
+      - name: Verify release zip isolation and checksums
+        run: |
+          python3 - <<'PY'
+          import hashlib, pathlib, zipfile
+          dist = pathlib.Path("dist")
+          main_zips = sorted(p for p in dist.glob("*.zip") if not p.name.startswith("OtterRR-RawCapture-NV-Reference-"))
+          nv_zips = sorted(dist.glob("OtterRR-RawCapture-NV-Reference-v*.zip"))
+          assert len(main_zips) == 1, f"Expected 1 main zip, got {main_zips}"
+          assert len(nv_zips) == 1, f"Expected 1 NV raw capture zip, got {nv_zips}"
+          for zp in (*main_zips, *nv_zips):
+              sha_p = dist / f"{zp.name}.sha256"
+              assert sha_p.is_file(), f"Missing checksum file {sha_p}"
+              expected = sha_p.read_text(encoding="utf-8").split()[0]
+              actual = hashlib.sha256(zp.read_bytes()).hexdigest()
+              assert expected == actual, f"SHA-256 mismatch for {zp.name}: {expected} != {actual}"
+          with zipfile.ZipFile(main_zips[0]) as zf:
+              bad = [n for n in zf.namelist() if "ngx_raw_capture" in n.lower()]
+              assert not bad, f"Main zip unexpectedly contains NV raw capture files: {bad}"
+          with zipfile.ZipFile(nv_zips[0]) as zf:
+              names = tuple(sorted(zf.namelist()))
+              expected_names = ("LICENSE.txt", "README.txt", "ngx_raw_capture.asi", "ngx_raw_capture.ini")
+              assert names == expected_names, f"NV zip entries mismatch: {names} != {expected_names}"
+          print(f"Verified {main_zips[0].name} and {nv_zips[0].name} isolation & SHA-256.")
+          PY
+
       - name: Upload release package artifact
         uses: actions/upload-artifact@v7
         with:

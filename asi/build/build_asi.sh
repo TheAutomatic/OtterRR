@@ -6,11 +6,12 @@ cd -- "$(dirname -- "$0")/../.."
 
 out=$(realpath -m -- "${1:-build/asi}")
 stage="$out/stage"
+nv_stage="$out/nv-raw-capture-stage"
 if [[ "${OPENRR_CLEAN_STAGE:-0}" == "1" ]]; then
-    rm -rf -- "$stage"
+    rm -rf -- "$stage" "$nv_stage"
 fi
-rm -rf -- "$stage/plugins" "$stage/openrr-ngx-host.dll" "$stage/LICENSE" "$stage/NOTICE" "$stage/THIRD_PARTY.md" "$stage/openrr-amd" "$stage/openrr-amd.ini" "$stage/OptiScaler/plugins/openrr-amd.asi" "$stage/OptiScaler/plugins/"*.log "$stage/"*.log "$out"/bench-* "$out/occ_ab" "$out/occ_nopad" "$out/occ_pad16k" "$out/b2_base" "$out/b2_post_exp" "$out/b2_post_log" "$out/b2_attr_rcp" "$out/b2_attr_same" "$out/b2_c64_far3"
-mkdir -p -- "$out" "$stage/OptiScaler/plugins" "$stage/OtterRR/shaders" "$stage/OtterRR/shaders-gfx11"
+rm -rf -- "$stage/plugins" "$stage/openrr-ngx-host.dll" "$stage/LICENSE" "$stage/NOTICE" "$stage/THIRD_PARTY.md" "$stage/openrr-amd" "$stage/openrr-amd.ini" "$stage/OptiScaler/plugins/openrr-amd.asi" "$stage/OptiScaler/plugins/"*.log "$stage/"*.log "$out"/bench-* "$out/occ_ab" "$out/occ_nopad" "$out/occ_pad16k" "$out/b2_base" "$out/b2_post_exp" "$out/b2_post_log" "$out/b2_attr_rcp" "$out/b2_attr_same" "$out/b2_c64_far3" "$nv_stage"
+mkdir -p -- "$out" "$stage/OptiScaler/plugins" "$stage/OtterRR/shaders" "$stage/OtterRR/shaders-gfx11" "$nv_stage"
 
 jobs=${OPENRR_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}
 if ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
@@ -109,6 +110,9 @@ minhook="asi/third_party/minhook"
 vk_inc="asi/third_party/vulkan/include"
 
 prefix_map=(-ffile-prefix-map="$PWD"=otterrr -fdebug-prefix-map="$PWD"=otterrr)
+standalone_cxx=(-std=c++20 -O2 -fno-strict-aliasing -DNDEBUG "${prefix_map[@]}"
+                -DOPENRR_BUILD_STAMP="\"$stamp\""
+                -Iasi/src -I"$minhook/include")
 common_cxx=(-std=c++20 -mf16c -O2 -fno-strict-aliasing -DNDEBUG "${prefix_map[@]}"
             -DOPENRR_BUILD_STAMP="\"$stamp\""
             -DONR_LT_DEEP="\"2,4,2,4\""
@@ -121,6 +125,9 @@ echo "[2/4] Compiling ASI shell, OptiScaler plugin, MinHook & tools (jobs=$jobs)
 # Longest-job-first: heavy ASI/test/runtime translation units launch immediately so no core idles on a late tail.
 pool_run "$cxx" "${common_cxx[@]}" -DOPENRR_TEST_HOOKS=1 -c asi/tests/test_asi_units.cpp -o "$out/test_asi_units.o"
 pool_run "$cxx" "${common_cxx[@]}" -c asi/src/rr_asi_main.cpp -o "$out/rr_asi_main.o"
+pool_run "$cxx" "${standalone_cxx[@]}" -c asi/src/rr_raw_capture.cpp -o "$out/rr_raw_capture.o"
+pool_run "$cxx" "${standalone_cxx[@]}" -c asi/src/rr_nv_raw_capture_main.cpp -o "$out/rr_nv_raw_capture_main.o"
+pool_run "$cxx" "${standalone_cxx[@]}" -c runtime/bench/ngx_raw_replay.cpp -o "$out/ngx_raw_replay.o"
 pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/runtime.cpp -o "$out/rt_runtime.o"
 pool_run "$cxx" "${common_cxx[@]}" -DOPENRR_TEST_HOOKS=1 -c runtime/src/runtime.cpp -o "$out/rt_runtime_test.o"
 pool_run "$cxx" "${common_cxx[@]}" -c gpu/src/vk.cpp -o "$out/gpu_vk.o"
@@ -146,11 +153,13 @@ pool_run "$cxx" "${common_cxx[@]}" -c gpu/src/kernels.cpp -o "$out/gpu_kernels.o
 pool_run "$windres" -Iruntime/include -O coff asi/src/version.rc -o "$out/version_rc.o"
 pool_wait
 
-objs=("$out/rr_asi_main.o" "$out/rr_opti_plugin.o" "$out/rr_pe_control.o" "$out/rr_pe_config.o"
+objs=("$out/rr_asi_main.o" "$out/rr_raw_capture.o" "$out/rr_opti_plugin.o" "$out/rr_pe_control.o" "$out/rr_pe_config.o"
       "$out/rr_pe_vkdevice.o" "$out/rr_pe_d3d12split.o" "$out/rr_pe_log.o" "$out/rr_pe_crash.o"
       "$out/rt_runtime.o" "$out/rt_vk_host.o"
       "$out/gpu_vk.o" "$out/gpu_d3d12.o" "$out/gpu_kernels.o" "$out/gpu_weights.o" "$out/gpu_engine.o"
       "$out"/mh_*.o)
+
+nv_objs=("$out/rr_nv_raw_capture_main.o" "$out/rr_raw_capture.o" "$out/rr_pe_log.o" "$out"/mh_*.o)
 
 ldflags=(-ld3d12 -ldxgi -lole32 -lbcrypt -lversion -static -static-libgcc -static-libstdc++)
 
@@ -184,6 +193,12 @@ EXPORTS
     rr_vk_load
 EOF
 
+cat > "$out/nv_raw_capture.def" << 'EOF'
+LIBRARY "ngx_raw_capture.asi"
+EXPORTS
+    InitializeASI
+EOF
+
 echo "[3/4] Generating Vulkan lazy loader & linking OtterRR.asi..."
 count=$(bash asi/build/vulkan_lazy.sh "$out" "$cxx" -shared "${objs[@]}" "${ldflags[@]}" | grep -o '[0-9]*$')
 
@@ -195,7 +210,12 @@ link_and_strip_asi() {
     "$objcopy" --add-gnu-debuglink="$out/OtterRR.debug" "$stage/OptiScaler/plugins/OtterRR.asi"
 }
 
-test_objs=("$out/test_asi_units.o"
+link_and_strip_nv_asi() {
+    "$cxx" -shared -o "$nv_stage/ngx_raw_capture.asi" "$out/nv_raw_capture.def" "${nv_objs[@]}" "${ldflags[@]}"
+    "$strip" --strip-unneeded "$nv_stage/ngx_raw_capture.asi"
+}
+
+test_objs=("$out/test_asi_units.o" "$out/rr_raw_capture.o"
            "$out/rr_pe_config.o" "$out/rr_pe_d3d12split.o" "$out/rr_pe_vkdevice.o" "$out/rr_pe_log.o" "$out/rr_pe_crash.o"
            "$out/rt_runtime_test.o" "$out/rt_vk_host.o" "$out/gpu_vk_test.o" "$out/gpu_d3d12_test.o" "$out/gpu_kernels.o"
            "$out/gpu_weights.o" "$out/gpu_engine.o" "$out"/mh_*.o)
@@ -209,9 +229,12 @@ link_test_units() {
 echo "[4/4] Linking binaries, building runtime SPIR-V shaders & staging package..."
 mkdir -p -- "$stage/OtterRR/lang/fonts" "$stage/OtterRR/tools"
 pool_run link_and_strip_asi
+pool_run link_and_strip_nv_asi
 pool_run link_test_units
 pool_run "$cxx" -std=c++20 -O2 "$out/openrr_bench.o" \
     -ld3d12 -ldxgi -lole32 -lshell32 -static -static-libgcc -static-libstdc++ -o "$out/openrr_bench.exe"
+pool_run "$cxx" -std=c++20 -O2 "$out/ngx_raw_replay.o" \
+    -ld3d12 -ldxgi -lbcrypt -lpsapi -lole32 -static -static-libgcc -static-libstdc++ -o "$out/ngx_raw_replay.exe"
 pool_run "$cxx" -std=c++17 -Os -s -municode -DUNICODE -D_UNICODE -Wall -Wextra -fno-exceptions -fno-rtti "${prefix_map[@]}" \
     -ffunction-sections -fdata-sections -Wl,--gc-sections -static -static-libgcc -static-libstdc++ \
     asi/tools/openrr_cap_check.cpp -lole32 -lshell32 -luuid -o "$stage/OtterRR/tools/otterrr-cap-check.exe"
@@ -270,11 +293,33 @@ if [[ "${OPENRR_BUILD_ACO:-1}" == "1" ]]; then
             "${aco_common_args[@]}"
     done
 fi
+cp -- asi/ngx_raw_capture.ini "$nv_stage/ngx_raw_capture.ini"
+python3 - "$nv_stage" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path("asi/build").resolve()))
+import package_raw_capture
+nv_stage = Path(sys.argv[1])
+(nv_stage / "README.txt").write_text(package_raw_capture.build_readme_text(), encoding="utf-8")
+(nv_stage / "LICENSE.txt").write_text(package_raw_capture.build_combined_license(Path(".")), encoding="utf-8")
+PY
+
 echo "Built $stage/OptiScaler/plugins/OtterRR.asi ($(stat -c %s "$stage/OptiScaler/plugins/OtterRR.asi") bytes, $count Vulkan entry points resolved lazily)"
 export_count=$("$objdump" -p "$stage/OptiScaler/plugins/OtterRR.asi" | grep -Ec '[[:space:]](InitializeASI|OptiPluginInit)$')
 echo "Exports: $export_count  Imports: $("$objdump" -p "$stage/OptiScaler/plugins/OtterRR.asi" | grep 'DLL Name' | awk '{print $3}' | tr '\n' ' ')"
 if [[ "$export_count" -ne 2 ]]; then
     echo "FATAL: expected both InitializeASI and OptiPluginInit exports in OtterRR.asi (found $export_count)" >&2
+    exit 1
+fi
+nv_exports=$("$objdump" -p "$nv_stage/ngx_raw_capture.asi" | grep -Ec '[[:space:]]InitializeASI$')
+nv_imports=$("$objdump" -p "$nv_stage/ngx_raw_capture.asi" | grep 'DLL Name' | awk '{print $3}' | tr '\n' ' ')
+echo "Built $nv_stage/ngx_raw_capture.asi ($(stat -c %s "$nv_stage/ngx_raw_capture.asi") bytes)  Exports: $nv_exports  Imports: $nv_imports"
+if [[ "$nv_exports" -ne 1 ]]; then
+    echo "FATAL: expected InitializeASI export in ngx_raw_capture.asi (found $nv_exports)" >&2
+    exit 1
+fi
+if echo "$nv_imports" | grep -Eiq '(vulkan-1|winevulkan|amdvlk64)\.dll'; then
+    echo "FATAL: ngx_raw_capture.asi must NOT import Vulkan DLLs (got: $nv_imports)" >&2
     exit 1
 fi
 pkg_zip=${OPENRR_PACKAGE_ZIP:-auto}
@@ -284,4 +329,5 @@ if [[ "$pkg_zip" == "1" || ( "$pkg_zip" == "auto" && -f "$stage/OtterRR/aco/gfx1
         pkg_args+=(--name "$OPENRR_PACKAGE_NAME")
     fi
     python3 asi/build/package_release.py "${pkg_args[@]}"
+    python3 asi/build/package_raw_capture.py --stage "$nv_stage" --out-dir "${OPENRR_DIST_DIR:-dist}" --jobs "$jobs"
 fi

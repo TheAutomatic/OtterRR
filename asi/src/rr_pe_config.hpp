@@ -31,11 +31,15 @@ struct Config {
 
     // Hidden [Debug] offline diagnostic frame capture (disabled by default; zero overhead when off)
     bool capture_enabled = false;
-    std::string capture_dir;     // empty or "auto" -> %LOCALAPPDATA%\OpenRR\captures\<ExeName>
-    int capture_frames = 16;     // clamped to [1, 60] (16 for bug reports, 36 for training clips)
-    int capture_ref = 1;         // clamped to [0, 2] (0=inputs only, 1=first+last ref, 2=all ref)
-    std::string capture_hotkey = "Ctrl+Shift+F9"; // single key (e.g. Pause, F11, ScrollLock) or chord (e.g. Alt+F10)
+    std::string capture_format = "onrcap"; // "onrcap" (legacy default when omitted) or "raw_ngx"
+    std::string capture_dir;               // empty or "auto" -> %LOCALAPPDATA%\OpenRR\captures\<ExeName>
+    int capture_frames = 16;               // clamped to [1, 60]
+    int capture_ref = -1;                  // -1 = auto (onrcap -> 1, raw_ngx -> 0), or explicit [0, 2]
+    bool capture_force_reset = false;      // explicit opt-in only: force Reset=1 on f000 (CaptureRef never mutates host params)
+    std::string capture_hotkey = "F9";     // single key (e.g. F9, Pause, F11) or chord (e.g. Ctrl+Shift+F9)
 };
+
+int effective_capture_ref(const Config& c);
 
 int network_mode_level(const std::string& value);
 int performance_preset_level(const std::string& value);

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "opennr_rr/d3d12.hpp"
+#include "rr_d3d12_barrier_state.hpp"
 
 #include <d3d12.h>
 
@@ -138,15 +139,6 @@ struct DirectRootArgs {
             mask &= ~(1ull << index);
         }
     }
-};
-
-struct ObservedTextureBarrier {
-    ID3D12Resource* resource;
-    bool enhanced;
-    UINT before, after;
-    UINT access_before, access_after;
-    UINT flags;
-    D3D12_BARRIER_SUBRESOURCE_RANGE range;
 };
 
 struct DirectListState {
