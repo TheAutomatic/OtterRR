@@ -1,4 +1,5 @@
 <div align="center">
+  <img src="assets/branding/otterrr-logo.png" alt="OtterRR" width="128" />
   <h1>OtterRR</h1>
   <p><strong>原 OpenRR-ASI</strong> · AMD Radeon 光线重建插件</p>
   <p>
@@ -227,6 +228,8 @@ bash asi/build/build_asi.sh
 本项目**永久免费分发**，仅限个人、学习与科研等非商业用途。**严禁任何人在闲鱼、淘宝、QQ 群、付费网盘、收费整合包中售卖本插件或其编译产物，或以“付费远程代安装 / 付费调试 / 付费优化包”名义向他人收费提供。如果您是付费买到的，请立即申请退款并举报卖家！**
 
 基于本项目的**非商业二次修改、重打包与衍生作品必须遵守 [NOTICE](NOTICE)**：二改作者可以署上自己的名字，但必须完整保留原始作者（`TheAutomatic`）署名、所有上游开源项目作者的版权声明、官方仓库链接以及全部 `Required Notice:` 行，**严禁抹除署名或仅修改二进制信息/版本号冒充原创**。
+
+本项目**不欢迎且不授权** Anthropic, PBC 及其关联方、员工、爬虫（含 ClaudeBot）与模型/服务使用、抓取或训练，详见 [NOTICE](NOTICE)。
 
 ### 许可范围与上游归属
 - **[本项目 (TheAutomatic / OtterRR，原 OpenRR-ASI)](https://github.com/TheAutomatic/OtterRR)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)**（见 [NOTICE](NOTICE)）：**深度重构与新增定制的 GPU 计算内核及底层算子调优、RDNA 4 离线 ACO 编译/加载管线、RDNA 4 原生 FP8 协作矩阵与 Wave64 / 后处理 / 显存压缩着色器、v2.0 高速推理架构与零原厂权重数据包（`.onrwdiff` / `.onrslim1` / `.onrv2c1`）**、D3D12 Direct / 命令切分 / 原生 Vulkan / Linux Mesa RADV 运行时硬化、面向 OptiScaler 的原生 `.asi` 插件与游戏内交互面板、抓包自检与构建打包工具链及全部编译发行产物（注：上游 OpenRR 自 `v0.1.8` 起包含 `TheAutomatic` 共同作者署名的插件、ACO 管线与生命周期相关工作，系源自本项目早期研发并经单向书面授权供上游集成，详见 [NOTICE](NOTICE) 第 7 条）。

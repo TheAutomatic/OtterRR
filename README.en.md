@@ -1,4 +1,5 @@
 <div align="center">
+  <img src="assets/branding/otterrr-logo.png" alt="OtterRR" width="128" />
   <h1>OtterRR</h1>
   <p><strong>Previously OpenRR-ASI</strong> · AMD Radeon Ray Reconstruction Plugin</p>
   <p>
@@ -227,6 +228,8 @@ Special thanks to Bloodvenus, 米卡欣, 没义务回答任何问题, 一位路�
 This software is distributed **free of charge** for personal, noncommercial use. **Selling this plugin or its release packages, bundling it in paid modpacks or paywalled groups/downloads, or charging for "remote installation / setup / tuning" services is strictly prohibited.** If you paid for this package, request a refund immediately!
 
 **Noncommercial forks, modifications, repackaged builds, and derivative works MUST comply with [NOTICE](NOTICE)**: derivative authors may credit their own changes, but MUST keep original author attribution (`TheAutomatic`), all upstream copyright notices, the official repository URL, and all `Required Notice:` lines intact. **Stripping attribution or altering binary metadata/version numbers to claim original authorship is strictly prohibited.**
+
+This project **does not welcome or license** Anthropic, PBC, its affiliates, employees, crawlers (including ClaudeBot), or models/services to access, scrape, or train on this repository; see [NOTICE](NOTICE) for full terms.
 
 ### License Scope & Upstream Attributions
 - **[This Repository (TheAutomatic / OtterRR, formerly OpenRR-ASI)](https://github.com/TheAutomatic/OtterRR)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)** (see [NOTICE](NOTICE)): **Extensively rewritten and custom-built GPU compute kernels & low-level operator tuning, RDNA 4 offline ACO build/runtime pipeline, native RDNA 4 FP8 cooperative-matrix & Wave64 / post-processing / memory-compression shaders, the v2.0 high-speed inference architecture and zero-stock-weight packages (`.onrwdiff` / `.onrslim1` / `.onrv2c1`)**, D3D12 Direct / command-list splitting / native Vulkan / Linux Mesa RADV runtime hardening, native `.asi` plugin & in-game UI for OptiScaler, capture self-check & packaging tooling, and all compiled release binaries (note: `TheAutomatic` co-authored commits in upstream OpenRR `v0.1.8+` covering the OptiScaler plugin, ACO runtime pipeline, and lifecycle fixes originated from earlier work in this project under a one-way written grant for upstream integration; see [NOTICE](NOTICE) Section 7).
