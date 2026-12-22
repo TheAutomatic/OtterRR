@@ -20,6 +20,7 @@
 #include "opennr_rr_api.h"
 #include "rr_d3d12_record.hpp"
 #include "rr_data_paths.hpp"
+#include "rr_eval_size.hpp"
 #include "rr_frame_reset.hpp"
 #include "rr_raw_capture.hpp"
 #include "camera_and_sl.hpp"
@@ -10154,6 +10155,85 @@ static int test_diagnostic_logging_fields() {
     return 0;
 }
 
+static int test_eval_render_size_subrect() {
+    using openrr::pe::read_eval_render_size;
+    uint32_t rw = 0, rh = 0;
+
+    // 1. Crimson Desert: CreateFeature=2258x1270, Render.Subrect.Dimensions=2272x1280, avail=2272x1280 -> 2272x1280
+    {
+        RawTestNgxParams p{};
+        p.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 2272u);
+        p.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 1280u);
+        read_eval_render_size(&p.base, 2258u, 1270u, 2272u, 1280u, rw, rh);
+        if (rw != 2272u || rh != 1280u) {
+            std::fprintf(stderr, "FAIL: Crimson Desert subrect case expected 2272x1280, got %ux%u\n", rw, rh);
+            return 1;
+        }
+    }
+
+    // 2. DRS downscale: max=2560x1440, avail=2560x1440, subrect=1920x1080 -> 1920x1080
+    {
+        RawTestNgxParams p{};
+        p.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 1920u);
+        p.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 1080u);
+        read_eval_render_size(&p.base, 2560u, 1440u, 2560u, 1440u, rw, rh);
+        if (rw != 1920u || rh != 1080u) {
+            std::fprintf(stderr, "FAIL: DRS downscale expected 1920x1080, got %ux%u\n", rw, rh);
+            return 1;
+        }
+    }
+
+    // 3. Oversized/stale subrect=3840x2160 clamped safely to avail=2272x1280
+    {
+        RawTestNgxParams p{};
+        p.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 3840u);
+        p.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 2160u);
+        read_eval_render_size(&p.base, 2258u, 1270u, 2272u, 1280u, rw, rh);
+        if (rw != 2272u || rh != 1280u) {
+            std::fprintf(stderr, "FAIL: Oversized subrect expected clamp to 2272x1280, got %ux%u\n", rw, rh);
+            return 1;
+        }
+    }
+
+    // 4. Missing subrect + Width/Height/OutWidth/OutHeight = 2272x1280 / 3840x2160, avail=2272x1280 -> 2272x1280
+    {
+        RawTestNgxParams p{};
+        p.base.Set(NVSDK_NGX_Parameter_Width, 2272u);
+        p.base.Set(NVSDK_NGX_Parameter_Height, 1280u);
+        p.base.Set(NVSDK_NGX_Parameter_OutWidth, 3840u);
+        p.base.Set(NVSDK_NGX_Parameter_OutHeight, 2160u);
+        read_eval_render_size(&p.base, 2258u, 1270u, 2272u, 1280u, rw, rh);
+        if (rw != 2272u || rh != 1280u) {
+            std::fprintf(stderr, "FAIL: Width/Height+OutWidth/OutHeight expected 2272x1280, got %ux%u\n", rw, rh);
+            return 1;
+        }
+    }
+
+    // 5. Missing subrect + only display Width/Height=3840x2160 (no OutWidth/OutHeight) -> fallback to max 2258x1270
+    {
+        RawTestNgxParams p{};
+        p.base.Set(NVSDK_NGX_Parameter_Width, 3840u);
+        p.base.Set(NVSDK_NGX_Parameter_Height, 2160u);
+        read_eval_render_size(&p.base, 2258u, 1270u, 3840u, 2160u, rw, rh);
+        if (rw != 2258u || rh != 1270u) {
+            std::fprintf(stderr, "FAIL: Display-only Width/Height fallback expected 2258x1270, got %ux%u\n", rw, rh);
+            return 1;
+        }
+    }
+
+    // 6. Null params with max=2258x1270, avail=1920x1080 -> 1920x1080
+    {
+        read_eval_render_size(nullptr, 2258u, 1270u, 1920u, 1080u, rw, rh);
+        if (rw != 1920u || rh != 1080u) {
+            std::fprintf(stderr, "FAIL: Null params expected 1920x1080, got %ux%u\n", rw, rh);
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] read_eval_render_size subrect/DRS/avail clamping (6 cases incl. Crimson Desert 2258->2272)\n");
+    return 0;
+}
+
 static int test_raw_ngx_capture_pure() {
     using namespace openrr::rawcap;
     const auto hk_def = parse_hotkey("");
@@ -14190,6 +14270,7 @@ int main() {
     if (test_wine_radv_spoof_classifier() != 0) return 1;
     if (test_radv_aco_set_wave() != 0) return 1;
     if (test_diagnostic_logging_fields() != 0) return 1;
+    if (test_eval_render_size_subrect() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;
 }

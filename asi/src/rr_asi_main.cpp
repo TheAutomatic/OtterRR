@@ -13,6 +13,7 @@
 #include "rr_d3d12_record.hpp"
 #include "rr_raw_capture.hpp"
 #include "rr_data_paths.hpp"
+#include "rr_eval_size.hpp"
 #include "rr_frame_reset.hpp"
 #include "rr_pe_log.hpp"
 #include "rr_pe_nvapi_compat.hpp"
@@ -1784,35 +1785,6 @@ RrCreateParams read_create_params(const NVSDK_NGX_Parameter& params) {
     return create;
 }
 
-// Read per-frame render resolution matching OptiScaler's IFeature::GetRenderResolution.
-void read_eval_render_size(const NVSDK_NGX_Parameter* p, uint32_t max_rw, uint32_t max_rh, uint32_t& rw, uint32_t& rh) {
-    rw = max_rw;
-    rh = max_rh;
-    if (!p) return;
-    unsigned int sub_w = 0, sub_h = 0;
-    if (p->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &sub_w) == NVSDK_NGX_Result_Success &&
-        p->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &sub_h) == NVSDK_NGX_Result_Success &&
-        sub_w > 0 && sub_h > 0) {
-        rw = std::min(sub_w, max_rw);
-        rh = std::min(sub_h, max_rh);
-        return;
-    }
-    unsigned int w = 0, h = 0, out_w = 0, out_h = 0;
-    if (p->Get(NVSDK_NGX_Parameter_Width, &w) == NVSDK_NGX_Result_Success &&
-        p->Get(NVSDK_NGX_Parameter_Height, &h) == NVSDK_NGX_Result_Success && w > 0 && h > 0) {
-        if (p->Get(NVSDK_NGX_Parameter_OutWidth, &out_w) == NVSDK_NGX_Result_Success &&
-            p->Get(NVSDK_NGX_Parameter_OutHeight, &out_h) == NVSDK_NGX_Result_Success && out_w > 0 && out_h > 0) {
-            const unsigned int cand_w = std::min(w, out_w);
-            const unsigned int cand_h = std::min(h, out_h);
-            rw = std::min(cand_w, max_rw);
-            rh = std::min(cand_h, max_rh);
-        } else if (w <= max_rw && h <= max_rh) {
-            rw = w;
-            rh = h;
-        }
-    }
-}
-
 enum class DepthKind { Unknown, Hardware, GameWritten };
 
 DepthKind classify_d3d12_depth(ID3D12Resource* depth) {
@@ -2206,8 +2178,6 @@ bool fill_d3d12_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFr
     frame = {};
     frame.size = sizeof(frame);
 
-    read_eval_render_size(&params, ctx.max_render_w, ctx.max_render_h, frame.render_width, frame.render_height);
-
     params.Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &frame.jitter_x);
     params.Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &frame.jitter_y);
     if (!std::isfinite(frame.jitter_x)) frame.jitter_x = 0.0f;
@@ -2326,6 +2296,19 @@ bool fill_d3d12_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFr
     if (!cfg.use_reflection_motion_vectors) frame.specular_motion = {};
     if (!cfg.use_layer_opacity_and_motion) frame.transparency_opacity = frame.transparency_motion = {};
 
+    uint32_t avail_w = 0, avail_h = 0;
+    for (const OnrRrTexture* t : {&frame.color, &frame.depth, &frame.motion}) {
+        if (!t->resource) continue;
+        const D3D12_RESOURCE_DESC desc = static_cast<ID3D12Resource*>(t->resource)->GetDesc();
+        if (desc.Width <= t->x || desc.Height <= t->y) continue;
+        const uint32_t tw = uint32_t(std::min<uint64_t>(desc.Width - t->x, 16384u));
+        const uint32_t th = uint32_t(std::min<uint32_t>(desc.Height - t->y, 16384u));
+        avail_w = avail_w ? std::min(avail_w, tw) : tw;
+        avail_h = avail_h ? std::min(avail_h, th) : th;
+    }
+    openrr::pe::read_eval_render_size(&params, ctx.max_render_w, ctx.max_render_h, avail_w, avail_h,
+                                      frame.render_width, frame.render_height);
+
     log_d3d12_ngx_inputs(ctx, params, frame);
 
     if (!frame.color.resource || !frame.depth.resource || !frame.motion.resource || !frame.output.resource) {
@@ -2395,8 +2378,6 @@ bool fill_vk_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFrame
     frame = {};
     frame.size = sizeof(frame);
     ctx.num_vk_images = 0;
-
-    read_eval_render_size(&params, ctx.max_render_w, ctx.max_render_h, frame.render_width, frame.render_height);
 
     params.Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &frame.jitter_x);
     params.Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &frame.jitter_y);
@@ -2542,6 +2523,18 @@ bool fill_vk_frame(RrContext& ctx, const NVSDK_NGX_Parameter& params, OnrRrFrame
         log("[OtterRR] Vulkan evaluate missing required resource");
         return false;
     }
+
+    uint32_t avail_w = 0, avail_h = 0;
+    for (const OnrRrTexture* t : {&frame.color, &frame.depth, &frame.motion}) {
+        const auto* im = static_cast<const OnrRrVkImage*>(t->resource);
+        if (im->width <= t->x || im->height <= t->y) continue;
+        const uint32_t tw = im->width - t->x;
+        const uint32_t th = im->height - t->y;
+        avail_w = avail_w ? std::min(avail_w, tw) : tw;
+        avail_h = avail_h ? std::min(avail_h, th) : th;
+    }
+    openrr::pe::read_eval_render_size(&params, ctx.max_render_w, ctx.max_render_h, avail_w, avail_h,
+                                      frame.render_width, frame.render_height);
 
     int rough_mode = -1;
     if (params.Get(NVSDK_NGX_Parameter_DLSS_Roughness_Mode, &rough_mode) == NVSDK_NGX_Result_Success) {
