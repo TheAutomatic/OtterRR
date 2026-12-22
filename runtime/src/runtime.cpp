@@ -461,6 +461,7 @@ struct Ctx {
     bool lite_logged = false;
     std::atomic<bool> f8_host_req{false};
     bool lite_has_fp8 = false;
+    bool gfx11_shaders = false;
     uint32_t requested_preset = ONR_RR_PRESET_FULL;
     uint32_t active_preset = ONR_RR_PRESET_FULL;
     bool hfa4_ok = false;
@@ -751,7 +752,7 @@ bool slim_spvs_present(const std::wstring& shader_dir) {
     return true;
 }
 
-bool v2_spvs_present(const std::wstring& shader_dir) {
+bool v2_spvs_present(const std::wstring& shader_dir, bool gfx11) {
     static const char* kV2Spvs[] = {
         "enc_slim_1p_4w_shqk_lt.spv",
         "dec_slim_1p_4w_nolf_shqk_lt.spv",
@@ -764,7 +765,6 @@ bool v2_spvs_present(const std::wstring& shader_dir) {
         "dec_up_160_256_160_f_relu_lt.spv",
         "dec_dfn_160_256_f_relu_lt.spv",
         "dec0_half_1p_4w_h96_lt.spv",
-        "enc0_attr_f_k32steady_lt.spv",
         "dec_up_32_64_64_f_hfa_lt.spv",
         "dec_head_32_64_f_hfa_lt.spv",
     };
@@ -773,6 +773,7 @@ bool v2_spvs_present(const std::wstring& shader_dir) {
     for (const char* f : kV2Spvs) {
         if (!std::filesystem::is_regular_file(dir / f, ec)) return false;
     }
+    if (!gfx11 && !std::filesystem::is_regular_file(dir / "enc0_attr_f_k32steady_lt.spv", ec)) return false;
     return true;
 }
 
@@ -855,7 +856,7 @@ void build_network(Ctx* c) {
                 case ONR_RR_PRESET_ULTRA_PERFORMANCE:
                     patch_file = L"ultra_perf_compat.onrwdiff";
                     needs_hfa4 = true;
-                    fail_closed_to_full = false;
+                    fail_closed_to_full = c->gfx11_shaders;
                     break;
                 case ONR_RR_PRESET_V2_EXPERIMENTAL:
                     patch_file = L"balanced.onrwdiff";
@@ -866,10 +867,15 @@ void build_network(Ctx* c) {
                     break;
                 }
 
-                // RDNA4 Ultra Performance: pair bundled ultra_perf.onrslim1 (or ONR_RR_L1_SLIM_WEIGHTS override)
+                // Ultra Performance: pair bundled ultra_perf.onrslim1 (or ONR_RR_L1_SLIM_WEIGHTS override)
                 // on top of performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (DL=3).
-                // On RDNA3 (gfx11) or when slim kernels/weights are unavailable, fall back cleanly to ultra_perf_compat + Mode 5 L2.
-                if (req_p == ONR_RR_PRESET_ULTRA_PERFORMANCE &&
+#ifdef OPENRR_TEST_HOOKS
+                const char* slim_opt = std::getenv("ONR_RR_GFX11_SLIM");
+                const bool allow_slim = !c->gfx11_shaders || !slim_opt || std::strcmp(slim_opt, "0") != 0;
+#else
+                const bool allow_slim = true;
+#endif
+                if (req_p == ONR_RR_PRESET_ULTRA_PERFORMANCE && allow_slim &&
                     hfa4_spvs_present(c->shader_dir) && slim_spvs_present(c->shader_dir)) {
                     const bool env_slim = slim_env_requested();
                     std::error_code slim_ec;
@@ -918,9 +924,9 @@ void build_network(Ctx* c) {
                         (std::filesystem::path(c->data_dir) / L"patches" / L"v2.onrv2c1").wstring();
                     const std::wstring bundled_v2_diff =
                         (std::filesystem::path(c->data_dir) / L"patches" / L"v2.onrwdiff").wstring();
-                    if (!v2_spvs_present(c->shader_dir)) {
-                        v2_fail_reason = "v2 requires RDNA4";
-                        g_log("preset v2_experimental unavailable (v2 shaders missing / RDNA4 required); falling back");
+                    if (!v2_spvs_present(c->shader_dir, c->gfx11_shaders)) {
+                        v2_fail_reason = "v2 shaders missing";
+                        g_log("preset v2_experimental unavailable (v2 shaders missing); falling back");
                     } else if (!env_v2 && (!std::filesystem::is_regular_file(bundled_v2, v2_ec) ||
                                            !std::filesystem::is_regular_file(bundled_v2_diff, v2_ec))) {
                         v2_fail_reason = "bundled v2 files missing";
@@ -1132,10 +1138,10 @@ void build_network(Ctx* c) {
                 c->slim_weights_path.clear();
                 c->patch_applied = compat_ok;
                 c->headfa_want = compat_ok;
-                c->active_preset = ONR_RR_PRESET_ULTRA_PERFORMANCE;
+                c->active_preset = !compat_ok && c->gfx11_shaders ? ONR_RR_PRESET_FULL : ONR_RR_PRESET_ULTRA_PERFORMANCE;
                 c->preset_note = compat_ok
                                      ? (c->w.diff_profile_tag.empty() ? "ultra_perf_compat (L1 slim build failed)" : c->w.diff_profile_tag)
-                                     : "0-step Mode 5 L2 (L1 slim build failed)";
+                                     : (c->gfx11_shaders ? "fallback to Full (L1 slim and compat failed)" : "0-step Mode 5 L2 (L1 slim build failed)");
                 rollback_note = c->preset_note;
             }
             g_log("L1 Slim kernels unavailable after build_lite; rolled back ultra_performance (%s)", rollback_note.c_str());
@@ -1159,7 +1165,7 @@ void build_network(Ctx* c) {
                 c->headfa_want = false;
                 c->slim_want = false;
                 c->slim_weights_path.clear();
-                if (c->requested_preset == ONR_RR_PRESET_ULTRA_PERFORMANCE) {
+                if (!c->gfx11_shaders && c->requested_preset == ONR_RR_PRESET_ULTRA_PERFORMANCE) {
                     c->active_preset = ONR_RR_PRESET_ULTRA_PERFORMANCE;
                     c->preset_note = "0-step Mode 5 L2 (HeadFA build failed)";
                 } else {
@@ -1325,7 +1331,7 @@ void build_lite(Ctx* c) {
         bool v2_loaded = false;
         {
             const bool want_direct = c->use_d3d || (c->vk_host && c->direct_ok) || c->net.has("d3d_enc0_attr_f");
-            const auto v2_stems = Engine::v2_required_stems(want_direct, bundled_v2_path, bundled_v2);
+            const auto v2_stems = Engine::v2_required_stems(want_direct, bundled_v2_path, bundled_v2, c->gfx11_shaders);
             if (!v2_stems.empty()) {
                 if (env_v2) {
                     load_named(c, c->net_lite, d, be, "fast_v2", v2_stems, "_lt");
@@ -2009,19 +2015,16 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
         {
             std::wstring bundled_slim;
             std::wstring bundled_v2;
-            {
-                std::lock_guard l(c->m);
-                if (c->slim_want && c->slim_ok && !slim_env_requested()) {
-                    bundled_slim = c->slim_weights_path;
-                }
-                if (c->v2_want && c->v2_ok && !v2_weights_env_requested()) {
-                    bundled_v2 = c->v2_weights_path;
-                }
-            }
+            // Record, RecordVk and the enqueue caller already hold the non-recursive c->m.
+            if (c->slim_want && c->slim_ok && !slim_env_requested())
+                bundled_slim = c->slim_weights_path;
+            if (c->v2_want && c->v2_ok && !v2_weights_env_requested())
+                bundled_v2 = c->v2_weights_path;
             c->engine.set_slim_weights_path(bundled_slim);
             c->engine.set_v2_weights_path(bundled_v2);
             c->engine.set_v2_bundled_a_pp(!bundled_v2.empty());
         }
+        c->engine.set_headfa_4dec(c->headfa_want && c->hfa4_ok);
         if (!c->engine.init(d, c->net, c->w, c->dev.info().fp8_coopmat)) {
             const std::string err = c->engine.last_init_error().empty()
                                         ? "engine initialization failed"
@@ -2092,6 +2095,10 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
         }
         if (use_lite && !lx && c->preset_logged != int(c->active_preset)) {
             c->preset_logged = int(c->active_preset);
+            if (c->gfx11_shaders)
+                g_log("gfx11 requested=%s slim=%d deep_mode=%d deep_level=%d", preset_name(c->requested_preset),
+                      int(c->engine.slim_active()), c->engine.deep_on() ? c->engine.deep_mode() : 0,
+                      c->engine.deep_on() && c->engine.deep_mode() ? c->engine.deep_level() : 0);
             g_log("standard preset active: %s (patch=%s, headfa4=%s%s%s) at frame %llu",
                   preset_name(c->active_preset), c->patch_applied ? "on" : "off",
                   use_hfa4 ? "on" : "off",
@@ -2456,6 +2463,7 @@ std::string gpu_reason(const Device& d, const std::wstring& shaders) {
 void pick_kernels(Ctx* c) {
     if (!rdna3(c->dev, c->shader_dir)) return;
     c->shader_dir += L"-gfx11";
+    c->gfx11_shaders = true;
     g_log("RDNA3 GPU (experimental): kernels from %s", utf8(c->shader_dir).c_str());
 }
 
@@ -5063,6 +5071,13 @@ extern "C" int32_t OnrRrGetFp8(void* context) {
     if (c->lite_failed || (c->lx_want && c->lx_failed)) return 3;
     if (!c->lite_built || (c->lx_want && !c->lx_built)) return 2;
     return 1;
+}
+
+extern "C" int32_t OnrRrUsesGfx11Shaders(void* context) {
+    if (!context) return 0;
+    auto* c = static_cast<Ctx*>(context);
+    std::lock_guard l(c->m);
+    return c->gfx11_shaders ? 1 : 0;
 }
 
 extern "C" int32_t OnrRrGetActivePreset(void* context, uint32_t* active_preset, uint32_t* patch_applied,

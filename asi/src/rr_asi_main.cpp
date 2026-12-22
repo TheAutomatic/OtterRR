@@ -2409,6 +2409,7 @@ void update_status_from_context(const RrContext& ctx) {
     st.state = info.state;
     st.backend = info.backend;
     st.fast_mode = uint32_t(OnrRrGetFastMode(ctx.runtime_ctx));
+    st.gfx11_shaders = (OnrRrUsesGfx11Shaders(ctx.runtime_ctx) != 0);
     {
         uint32_t ap = 0, pa = 0, ha = 0;
         char pnote[128]{};

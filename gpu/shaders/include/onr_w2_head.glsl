@@ -135,6 +135,16 @@
 #define VLAY ROW
 #else
 #define VLAY COL
+#if W2_HD_FA2 && ONR_GFX11
+        // Only V is needed. Preserve the dynamic head's shared-memory layout.
+        ACC v00 = ACC(0.0), v01 = ACC(0.0), v10 = ACC(0.0), v11 = ACC(0.0);
+#define QV_KN(n) { MA a_; MB lo_, hi_; \
+            WLD(lo_, pc.in_b.v, wq + uint(n) * 16u, ENC_C, COL); \
+            WLD(hi_, pc.in_b.v, wq + 16u * ENC_C + uint(n) * 16u, ENC_C, COL); \
+            XPA(a_, x0##n) MMA(v00, a_, lo_) MMA(v01, a_, hi_) \
+            XPA(a_, x1##n) MMA(v10, a_, lo_) MMA(v11, a_, hi_) }
+        W2T(QV_KN)
+#else
         // Q^T [dim tile][token tile] = in_a x^T, V [token tile][dim tile] = x in_b^T; K = channel tiles in order
         ACC q00 = ACC(0.0), q01 = ACC(0.0), q10 = ACC(0.0), q11 = ACC(0.0);
         ACC v00 = ACC(0.0), v01 = ACC(0.0), v10 = ACC(0.0), v11 = ACC(0.0);
@@ -147,12 +157,13 @@
 #define QV_KN(n) QV_K(uint(n), x0##n, x1##n)
         W2T(QV_KN)
 #endif
+#endif
         // the other subgroup has read the keys of the previous head before they are overwritten
 #if !(FP8QV && defined(LT_PV8))
         if (hd > 0u) WG_SYNC();
 #endif
         // Q rows: Q^T stored column-major; V^T rows: V stored column-major (FP8QV: V^T row-major)
-#if !(FP8QV && defined(LT_PV8) && (defined(LT_W2_QK8) || W2_HD_FA2))
+#if !(ONR_GFX11 && W2_HD_FA2) && !(FP8QV && defined(LT_PV8) && (defined(LT_W2_QK8) || W2_HD_FA2))
         coopMatStore(q00, lds, W2Q + ra * QST, QST, COL); coopMatStore(q01, lds, W2Q + ra * QST + 16u, QST, COL);
         coopMatStore(q10, lds, W2Q + rb * QST, QST, COL); coopMatStore(q11, lds, W2Q + rb * QST + 16u, QST, COL);
 #endif
@@ -259,7 +270,17 @@
               IFK((r0_) >> 4, 2u) { CPB(b_, p2) coopMatLoad(a_, lds, W2V + 32u, VST, ROW); MMA(o0, a_, b_) coopMatLoad(a_, lds, W2V + 16u * VST + 32u, VST, ROW); MMA(o1, a_, b_) } \
               IFK((r0_) >> 4, 3u) { CPB(b_, p3) coopMatLoad(a_, lds, W2V + 48u, VST, ROW); MMA(o0, a_, b_) coopMatLoad(a_, lds, W2V + 16u * VST + 48u, VST, ROW); MMA(o1, a_, b_) } } }
 #endif
-#if W2_HD_FA2 && defined(LT_PV8) && FP8QV
+#if W2_HD_FA2 && ONR_GFX11
+        // P was expanded once on upload. V^T [dim,key] * P^T [key,query].
+#define W2_FIXED_TILE(rr, kt, o0, o1) IFK((rr) >> 4, kt) { MA a_; MB b_; \
+            coopMatLoad(b_, pc.bias.v, hd * 4096u + (rr) * 64u + (kt) * 16u, 64u, COL); \
+            coopMatLoad(a_, lds, W2V + (kt) * 16u, VST, ROW); MMA(o0, a_, b_) \
+            coopMatLoad(a_, lds, W2V + 16u * VST + (kt) * 16u, VST, ROW); MMA(o1, a_, b_) }
+#define ATT_FA2(rr, o0, o1) { W2_FIXED_TILE(rr, 0u, o0, o1) W2_FIXED_TILE(rr, 1u, o0, o1) \
+                              W2_FIXED_TILE(rr, 2u, o0, o1) W2_FIXED_TILE(rr, 3u, o0, o1) }
+#define ATT_CALL_A(o0, o1) ATT_FA2(ra, o0, o1)
+#define ATT_CALL_B(o0, o1) ATT_FA2(rb, o0, o1)
+#elif W2_HD_FA2 && defined(LT_PV8) && FP8QV
         // Pre-normalized FP8 P[q, k] = e4m3(256 * softmax(bias)) at byte offset hd * W2_FA_BIAS_STRIDE (0 QK^T, 0 exp/norm, 0 W2S/WG_SYNC)
 #define W2_FA2_PV8_T(r0_, kt) { \
             QB8 pb_; coopMatLoad(pb_, E4View(uint64_t(pc.bias)).v, hd * W2_FA_BIAS_STRIDE + (r0_) * 64u + (kt) * 16u, 64u, COL); \
@@ -514,6 +535,7 @@
 #undef W2_ATT_PV_SYM
 #undef W2_ATT_PV
 #undef W2_FA2_PV8_T
+#undef W2_FIXED_TILE
 #undef ATT_FA2
 #undef W2_QK8_S
 #undef W2S

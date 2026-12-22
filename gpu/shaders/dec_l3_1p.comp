@@ -78,6 +78,7 @@ void main() {
             UPL3_KSTEP(a4, 64u)  UPL3_KSTEP(a5, 80u)
             UPL3_KSTEP(a6, 96u)  UPL3_KSTEP(a7, 112u)
             UPL3_KSTEP(a8, 128u) UPL3_KSTEP(a9, 144u)
+            SLIM_ROWS(u0) SLIM_ROWS(u1) SLIM_ROWS(u2) SLIM_ROWS(u3)
             uvec4 p0, p1;
             SLIM_PACK_PLANE_F32(p0, u0, u1)
             SLIM_PACK_PLANE_F32(p1, u2, u3)
@@ -139,17 +140,19 @@ void main() {
                      wb + OFF_L3D_W_FC1, wb + OFF_L3D_B_FC1,
                      wb + OFF_L3D_W_FC2, wb + OFF_L3D_B_FC2)
 
-    if (own) {
+    {
         uvec4 o0, o1, o2, o3;
         SLIM_PACK_PLANE_B8(o0, h0, h1)
         SLIM_PACK_PLANE_B8(o1, h2, h3)
         SLIM_PACK_PLANE_B8(o2, h4, h5)
         SLIM_PACK_PLANE_B8(o3, h6, h7)
-        U32x4View sv_out = U32x4View(pc.x_out);
-        sv_out.v[slim_plane_u4(p, 0u, hh, pc.hi_size)] = o0;
-        sv_out.v[slim_plane_u4(p, 1u, hh, pc.hi_size)] = o1;
-        sv_out.v[slim_plane_u4(p, 2u, hh, pc.hi_size)] = o2;
-        sv_out.v[slim_plane_u4(p, 3u, hh, pc.hi_size)] = o3;
+        if (own) {
+            U32x4View sv_out = U32x4View(pc.x_out);
+            sv_out.v[slim_plane_u4(p, 0u, hh, pc.hi_size)] = o0;
+            sv_out.v[slim_plane_u4(p, 1u, hh, pc.hi_size)] = o1;
+            sv_out.v[slim_plane_u4(p, 2u, hh, pc.hi_size)] = o2;
+            sv_out.v[slim_plane_u4(p, 3u, hh, pc.hi_size)] = o3;
+        }
     }
 
     {
@@ -167,6 +170,7 @@ void main() {
         coopMatLoad(dw0, E4View(wb + OFF_L3D_W_DFN).v, 96u,  128u, ROW);
         coopMatLoad(dw1, E4View(wb + OFF_L3D_W_DFN).v, 112u, 128u, ROW);
         MMA(d, dw0, h6) MMA(d, dw1, h7)
+        SLIM_ROWS(d)
         if (hh == 0u && own) {
             float16_t sd = uint16BitsToFloat16(uint16_t(pc.s_dfn));
             uint pi = uint(p.y * pc.hi_size.x + p.x);

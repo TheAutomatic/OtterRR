@@ -31,6 +31,7 @@ struct Status {
     std::string backend_message;
     std::string sampler_fallback_reason;
     std::string preset_note;
+    bool gfx11_shaders = false;
 };
 
 void report(const Status& s);

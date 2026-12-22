@@ -21,21 +21,29 @@
 layout(local_size_x = 64) in;
 
 // Canonical 256-byte-aligned weight offsets inside pc.w_base (matches Engine::v2_init_weights)
-const uint64_t OFF_W_MRG_IN    = 0ul;
-const uint64_t OFF_B_MRG_IN    = 8192ul;
-const uint64_t OFF_W_QKV       = 8448ul;
-const uint64_t OFF_B_QKV       = 20736ul;
-const uint64_t OFF_RPB         = 21248ul;
-const uint64_t OFF_W_PROJ      = 22272ul;
-const uint64_t OFF_B_PROJ      = 26368ul;
-const uint64_t OFF_W_FC1       = 26624ul;
-const uint64_t OFF_B_FC1       = OFF_W_FC1 + uint64_t(2u * DEC0_HID * 64u);
-const uint64_t OFF_W_FC2       = (OFF_B_FC1 + uint64_t(4u * DEC0_HID) + 255ul) & ~255ul;
-const uint64_t OFF_B_FC2       = OFF_W_FC2 + uint64_t(64u * DEC0_HID);
-const uint64_t OFF_W_HEAD_MAIN = OFF_B_FC2 + 256ul;
-const uint64_t OFF_B_HEAD_MAIN = OFF_W_HEAD_MAIN + 4096ul;
-const uint64_t OFF_W_HEAD_TAIL = OFF_B_HEAD_MAIN + 256ul;
-const uint64_t OFF_B_HEAD_TAIL = OFF_W_HEAD_TAIL + 1024ul;
+// On gfx11 (SLIM_WEIGHT_BYTES=2), each canonical tensor starts at 2x its file offset.
+const uint64_t OFF_W_MRG_IN    = 0ul * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_B_MRG_IN    = 8192ul * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_W_QKV       = 8448ul * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_B_QKV       = 20736ul * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_RPB         = 21248ul * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_W_PROJ      = 22272ul * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_B_PROJ      = 26368ul * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_W_FC1       = 26624ul * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_B_FC1_RAW   = 26624ul + uint64_t(2u * DEC0_HID * 64u);
+const uint64_t OFF_W_FC2_RAW   = (OFF_B_FC1_RAW + uint64_t(4u * DEC0_HID) + 255ul) & ~255ul;
+const uint64_t OFF_B_FC2_RAW   = OFF_W_FC2_RAW + uint64_t(64u * DEC0_HID);
+const uint64_t OFF_W_HEAD_MAIN_RAW = OFF_B_FC2_RAW + 256ul;
+const uint64_t OFF_B_HEAD_MAIN_RAW = OFF_W_HEAD_MAIN_RAW + 4096ul;
+const uint64_t OFF_W_HEAD_TAIL_RAW = OFF_B_HEAD_MAIN_RAW + 256ul;
+const uint64_t OFF_B_HEAD_TAIL_RAW = OFF_W_HEAD_TAIL_RAW + 1024ul;
+const uint64_t OFF_B_FC1       = OFF_B_FC1_RAW * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_W_FC2       = OFF_W_FC2_RAW * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_B_FC2       = OFF_B_FC2_RAW * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_W_HEAD_MAIN = OFF_W_HEAD_MAIN_RAW * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_B_HEAD_MAIN = OFF_B_HEAD_MAIN_RAW * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_W_HEAD_TAIL = OFF_W_HEAD_TAIL_RAW * uint64_t(SLIM_WEIGHT_BYTES);
+const uint64_t OFF_B_HEAD_TAIL = OFF_B_HEAD_TAIL_RAW * uint64_t(SLIM_WEIGHT_BYTES);
 
 layout(push_constant, scalar) uniform P {
     uint64_t enc0;       // enc_l_[0].tensor (full-res pad, C=32, planar-32 E4M3)
@@ -254,6 +262,7 @@ void main() {
         coopMatLoad(wt0, E4View(w_tail).v, 32u, 64u, ROW);
         coopMatLoad(wt1, E4View(w_tail).v, 48u, 64u, ROW);
         MMA(ta, wt0, ha2) MMA(tb, wt0, hb2) MMA(ta, wt1, ha3) MMA(tb, wt1, hb3)
+        SLIM_ROWS(ta) SLIM_ROWS(tb)
         MH hta = MH(ta), htb = MH(tb);
         // hh == 0 holds rows 0..7 = (sub0 ch16..17, sub1 ch16..17, sub2 ch16..17, sub3 ch16..17) for pa & pb.
         // Shuffle pb's 4 tail pairs from hh==0 to hh==1 once so hh==0 owns pa and hh==1 owns pb across sub=0..3.
@@ -293,6 +302,7 @@ void main() {
         coopMatLoad(wm0, E4View(w_main).v, wm_off + 32u, 64u, ROW);
         coopMatLoad(wm1, E4View(w_main).v, wm_off + 48u, 64u, ROW);
         MMA(ma, wm0, ha2) MMA(mb, wm0, hb2) MMA(ma, wm1, ha3) MMA(mb, wm1, hb3)
+        SLIM_ROWS(ma) SLIM_ROWS(mb)
         MH hma = MH(ma), hmb = MH(mb);
 
         // Exchange 4 packed f16vec2 words across hh=0/1 (HEAD2R):

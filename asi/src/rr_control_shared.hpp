@@ -31,6 +31,7 @@ struct Shared {
     char backend_message[128]{};
     char sampler_fallback_reason[128]{};
     char preset_note[128]{};
+    uint32_t gfx11_shaders = 0;
 };
 
 } // namespace openrr::control

@@ -10347,6 +10347,85 @@ static int test_onrv2c1_loader() {
     return 0;
 }
 
+static int test_gfx11_headfa_prob_table() {
+    onr::H16 bias(8192, 0u);
+    for (size_t i = 4096; i < 8192; ++i) {
+        bias[i] = uint16_t((i * 131u) & 0xFFFFu);
+    }
+    auto* raw = reinterpret_cast<uint8_t*>(bias.data());
+    raw[0] = 0x00; // +0.0 -> 0.0
+    raw[1] = 0x80; // -0.0 -> 0.0 (allowed)
+    raw[2] = 0x01; // subnormal 2^-9 / 256 = 2^-17
+    raw[3] = 0x38; // 1.0 / 256 = 2^-8
+    raw[4] = 0x78; // 256.0 / 256 = 1.0
+    raw[5] = 0x7e; // 448.0 / 256 = 1.75
+
+    onr::H16 expanded;
+    float min_sum = -1.f, max_sum = -1.f;
+    if (!onr::Engine::expand_gfx11_headfa_prob_table(bias, expanded, &min_sum, &max_sum)) {
+        std::fprintf(stderr, "FAIL: expand_gfx11_headfa_prob_table rejected valid table\n");
+        return 1;
+    }
+    auto h2f_local = [](uint16_t h) -> float {
+        const uint32_t s = uint32_t(h >> 15) << 31;
+        const uint32_t e = (h >> 10) & 31u;
+        const uint32_t m = h & 1023u;
+        uint32_t fbits = 0;
+        if (e == 0) {
+            if (m != 0) {
+                int shift = 0;
+                uint32_t mm = m;
+                while ((mm & 1024u) == 0) { mm <<= 1; ++shift; }
+                fbits = s | (uint32_t(127 - 14 - shift) << 23) | ((mm & 1023u) << 13);
+            } else {
+                fbits = s;
+            }
+        } else if (e == 31) {
+            fbits = s | (255u << 23) | (m << 13);
+        } else {
+            fbits = s | ((e + 112u) << 23) | (m << 13);
+        }
+        float f = 0.f;
+        std::memcpy(&f, &fbits, sizeof(f));
+        return f;
+    };
+    const float expected_vals[6] = {
+        0.0f, 0.0f, std::ldexp(1.0f, -17), std::ldexp(1.0f, -8), 1.0f, 1.75f
+    };
+    for (int i = 0; i < 6; ++i) {
+        const float got = h2f_local(expanded[size_t(i)]);
+        if (std::fabs(got - expected_vals[i]) > 1e-6f) {
+            std::fprintf(stderr, "FAIL: gfx11 HeadFA expand[%d] got %.8f expected %.8f\n", i, got, expected_vals[i]);
+            return 1;
+        }
+    }
+    for (size_t i = 4096; i < 8192; ++i) {
+        if (expanded[i] != bias[i]) {
+            std::fprintf(stderr, "FAIL: gfx11 HeadFA expand modified head-1 slot %zu\n", i);
+            return 1;
+        }
+    }
+    if (min_sum != 0.0f || std::fabs(max_sum - (expected_vals[2] + expected_vals[3] + expected_vals[4] + expected_vals[5])) > 1e-5f) {
+        std::fprintf(stderr, "FAIL: gfx11 HeadFA row sums unexpected min=%.6f max=%.6f\n", min_sum, max_sum);
+        return 1;
+    }
+    onr::H16 short_bias(4096, 0u);
+    if (onr::Engine::expand_gfx11_headfa_prob_table(short_bias, expanded)) {
+        std::fprintf(stderr, "FAIL: gfx11 HeadFA accepted wrong table size\n");
+        return 1;
+    }
+    for (uint8_t bad : {uint8_t(0x7f), uint8_t(0x81), uint8_t(0xff)}) {
+        onr::H16 bad_bias = bias;
+        reinterpret_cast<uint8_t*>(bad_bias.data())[123] = bad;
+        if (onr::Engine::expand_gfx11_headfa_prob_table(bad_bias, expanded)) {
+            std::fprintf(stderr, "FAIL: gfx11 HeadFA accepted invalid code 0x%02x\n", unsigned(bad));
+            return 1;
+        }
+    }
+    std::printf("[PASS] gfx11 W2 HeadFA E4M3->FP16 expansion and invalid-code rejection\n");
+    return 0;
+}
+
 static bool create_synthetic_onrw_file(const std::filesystem::path& path) {
     constexpr size_t header = 144, meta = 16 * 24, entry = 64;
     constexpr uint32_t tensor_count = 16 * 15 + 3;
@@ -11957,6 +12036,7 @@ int main() {
     if (test_onrw_tensor_validation() != 0) return 1;
     if (test_onrslim1_loader() != 0) return 1;
     if (test_onrv2c1_loader() != 0) return 1;
+    if (test_gfx11_headfa_prob_table() != 0) return 1;
     if (test_nvapi_gpu_info_fallback() != 0) return 1;
     if (test_vk_unspoof_and_rdna3_pick() != 0) return 1;
     if (test_v017_stage10() != 0) return 1;

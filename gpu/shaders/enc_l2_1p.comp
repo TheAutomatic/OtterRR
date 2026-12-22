@@ -139,6 +139,7 @@ void main() {
         coopMatLoad(dw0, E4View(wb + OFF_L2E_W_DFN).v, 64u, 96u, ROW);
         coopMatLoad(dw1, E4View(wb + OFF_L2E_W_DFN).v, 80u, 96u, ROW);
         MMA(da, dw0, xa4) MMA(db, dw0, xb4) MMA(da, dw1, xa5) MMA(db, dw1, xb5)
+        SLIM_ROWS(da) SLIM_ROWS(db)
 
         #define ENCL2_DFN_POOL_TILE(dacc_, gt_, own_t_, valid_t_, sx_off_, sy_off_) { \
             f16vec4 o_ = f16vec4(0.0hf); \
@@ -208,6 +209,7 @@ void main() {
             MRG_L2_2W_KSTEP(b2, 32u) MRG_L2_2W_KSTEP(b3, 48u)
             MRG_L2_2W_KSTEP(b4, 64u) MRG_L2_2W_KSTEP(b5, 80u)
         }
+        SLIM_ROWS(y0) SLIM_ROWS(y1) SLIM_ROWS(y2) SLIM_ROWS(y3)
         ivec2 qp = q0 + ivec2(qx, qy);
         if (qp.x >= 0 && qp.y >= 0 && qp.x < pc.out_size.x && qp.y < pc.out_size.y) {
             uvec4 yp0, yp1;
@@ -281,6 +283,7 @@ void main() {
         coopMatLoad(dw0, E4View(wb + OFF_L2E_W_DFN).v, 64u, 96u, ROW);
         coopMatLoad(dw1, E4View(wb + OFF_L2E_W_DFN).v, 80u, 96u, ROW);
         MMA(d, dw0, x4) MMA(d, dw1, x5)
+        SLIM_ROWS(d)
 
         f16vec4 o = f16vec4(0.0hf);
         if (hh == 0u && own) {
@@ -343,6 +346,7 @@ void main() {
             MRG_L2_1W_KSTEP(b2, 32u) MRG_L2_1W_KSTEP(b3, 48u)
             MRG_L2_1W_KSTEP(b4, 64u) MRG_L2_1W_KSTEP(b5, 80u)
         }
+        SLIM_ROWS(y0) SLIM_ROWS(y1)
         ivec2 qp = q0 + ivec2(qx, qy);
         if (qp.x >= 0 && qp.y >= 0 && qp.x < pc.out_size.x && qp.y < pc.out_size.y) {
             uvec4 yp;

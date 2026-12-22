@@ -444,6 +444,11 @@ int32_t OnrRrGetDirectStatus(void* context, OnrRrDirectStatus* out);
 __declspec(dllexport)
 #endif
 int32_t OnrRrIsCaptureBusy(void* context);
+// Returns 1 if the context selected the gfx11 (RDNA3) FP16 shader family, 0 otherwise.
+#if defined(ONR_RR_BUILDING) && !defined(ONR_RR_STATIC)
+__declspec(dllexport)
+#endif
+int32_t OnrRrUsesGfx11Shaders(void* context);
 /*
  * Host command-recording lifecycle notifications (required for slot & resource retirement on
  * Record / RecordPost / RecordVk when not using the ASI plugin's automatic API hooks):

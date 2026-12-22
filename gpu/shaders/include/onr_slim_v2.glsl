@@ -7,65 +7,66 @@
 #include "onr_slim.glsl"
 
 // Canonical 256-byte-aligned weight offsets inside unified w_base buffers (must match engine.cpp).
+// On gfx11 (SLIM_WEIGHT_BYTES=2), each canonical tensor starts at 2x its file offset.
 // --- L2-1P Encoder (133,120 B) ---
-#define OFF_L2E_W_QKV      0u
-#define OFF_L2E_B_QKV      27648u
-#define OFF_L2E_RPB        28416u
-#define OFF_L2E_W_PROJ     29952u
-#define OFF_L2E_B_PROJ     39168u
-#define OFF_L2E_W_FC1      39424u
-#define OFF_L2E_B_FC1      67072u
-#define OFF_L2E_W_FC2      67840u
-#define OFF_L2E_B_FC2      81664u
-#define OFF_L2E_W_DFN      81920u
-#define OFF_L2E_B_DFN      83456u
-#define OFF_L2E_W_MRG_OUT  83712u
-#define OFF_L2E_B_MRG_OUT  132864u
+#define OFF_L2E_W_QKV      (0u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_B_QKV      (27648u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_RPB        (28416u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_W_PROJ     (29952u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_B_PROJ     (39168u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_W_FC1      (39424u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_B_FC1      (67072u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_W_FC2      (67840u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_B_FC2      (81664u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_W_DFN      (81920u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_B_DFN      (83456u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_W_MRG_OUT  (83712u * SLIM_WEIGHT_BYTES)
+#define OFF_L2E_B_MRG_OUT  (132864u * SLIM_WEIGHT_BYTES)
 
 // --- L2-1P Decoder (133,632 B) ---
-#define OFF_L2D_W_UP       0u
-#define OFF_L2D_B_UP       49152u
-#define OFF_L2D_W_QKV      49920u
-#define OFF_L2D_B_QKV      77568u
-#define OFF_L2D_RPB        78336u
-#define OFF_L2D_W_PROJ     79872u
-#define OFF_L2D_B_PROJ     89088u
-#define OFF_L2D_W_FC1      89344u
-#define OFF_L2D_B_FC1      116992u
-#define OFF_L2D_W_FC2      117760u
-#define OFF_L2D_B_FC2      131584u
-#define OFF_L2D_W_DFN      131840u
-#define OFF_L2D_B_DFN      133376u
+#define OFF_L2D_W_UP       (0u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_B_UP       (49152u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_W_QKV      (49920u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_B_QKV      (77568u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_RPB        (78336u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_W_PROJ     (79872u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_B_PROJ     (89088u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_W_FC1      (89344u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_B_FC1      (116992u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_W_FC2      (117760u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_B_FC2      (131584u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_W_DFN      (131840u * SLIM_WEIGHT_BYTES)
+#define OFF_L2D_B_DFN      (133376u * SLIM_WEIGHT_BYTES)
 
 // --- L3-1P Encoder (228,096 B) ---
-#define OFF_L3E_W_QKV      0u
-#define OFF_L3E_B_QKV      49152u
-#define OFF_L3E_RPB        49920u
-#define OFF_L3E_W_PROJ     51968u
-#define OFF_L3E_B_PROJ     68352u
-#define OFF_L3E_W_FC1      68608u
-#define OFF_L3E_B_FC1      117760u
-#define OFF_L3E_W_FC2      118528u
-#define OFF_L3E_B_FC2      143104u
-#define OFF_L3E_W_DFN      143360u
-#define OFF_L3E_B_DFN      145408u
-#define OFF_L3E_W_MRG_OUT  145664u
-#define OFF_L3E_B_MRG_OUT  227584u
+#define OFF_L3E_W_QKV      (0u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_B_QKV      (49152u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_RPB        (49920u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_W_PROJ     (51968u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_B_PROJ     (68352u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_W_FC1      (68608u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_B_FC1      (117760u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_W_FC2      (118528u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_B_FC2      (143104u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_W_DFN      (143360u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_B_DFN      (145408u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_W_MRG_OUT  (145664u * SLIM_WEIGHT_BYTES)
+#define OFF_L3E_B_MRG_OUT  (227584u * SLIM_WEIGHT_BYTES)
 
 // --- L3-1P Decoder (228,608 B) ---
-#define OFF_L3D_W_UP       0u
-#define OFF_L3D_B_UP       81920u
-#define OFF_L3D_W_QKV      82944u
-#define OFF_L3D_B_QKV      132096u
-#define OFF_L3D_RPB        132864u
-#define OFF_L3D_W_PROJ     134912u
-#define OFF_L3D_B_PROJ     151296u
-#define OFF_L3D_W_FC1      151552u
-#define OFF_L3D_B_FC1      200704u
-#define OFF_L3D_W_FC2      201472u
-#define OFF_L3D_B_FC2      226048u
-#define OFF_L3D_W_DFN      226304u
-#define OFF_L3D_B_DFN      228352u
+#define OFF_L3D_W_UP       (0u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_B_UP       (81920u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_W_QKV      (82944u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_B_QKV      (132096u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_RPB        (132864u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_W_PROJ     (134912u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_B_PROJ     (151296u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_W_FC1      (151552u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_B_FC1      (200704u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_W_FC2      (201472u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_B_FC2      (226048u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_W_DFN      (226304u * SLIM_WEIGHT_BYTES)
+#define OFF_L3D_B_DFN      (228352u * SLIM_WEIGHT_BYTES)
 
 // Helper: single-window 4x4 ReLU^2 score normalization -> QB8 attention weights (scale 32.0).
 #define SLIM_V2_ATTN_SCORE_1W(st_, rpb_h_, asc_) { \
@@ -112,7 +113,7 @@
             MMA(fq0_, a0_, x5_) MMA(fq1_, a1_, x5_) \
             SLIM_Q8_TO_B(q0_, fq0_) SLIM_Q8_TO_B(q1_, fq1_) \
         } \
-        QA8 k0_, k1_; \
+        SLIM_A_ACT k0_, k1_; \
         { \
             QC8 fk0_ = slim_bias_col((b_qkv_), 96u + hd_ * 32u), fk1_ = slim_bias_col((b_qkv_), 96u + hd_ * 32u + 16u); \
             uint ok_ = (96u + hd_ * 32u) * 96u; \
@@ -134,40 +135,40 @@
         QB8 asc_; \
         { \
             QC8 st_ = QC8(0.0); \
-            MMA(st_, k0_, q0_) MMA(st_, k1_, q1_) \
+            SLIM_MM_BOTH(st_, k0_, q0_) SLIM_MM_BOTH(st_, k1_, q1_) \
             MH rpb_h_; \
             coopMatLoad(rpb_h_, F16Buf(rpb_).v, hd_ * 256u, 16u, COL); \
             SLIM_V2_ATTN_SCORE_1W(st_, rpb_h_, asc_) \
         } \
-        QA8 v0_, v1_; \
+        SLIM_A_ACT v0_, v1_; \
         { \
             QC8 fv0_ = slim_bias_row((b_qkv_), 192u + hd_ * 32u), fv1_ = slim_bias_row((b_qkv_), 192u + hd_ * 32u + 16u); \
             uint ov_ = (192u + hd_ * 32u) * 96u; \
-            QA8 xt_; QB8 b0_, b1_; \
+            SLIM_A_ACT xt_; SLIM_B_WEIGHT b0_, b1_; \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x0_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 0u,  96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 0u,  96u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x1_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 16u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 16u, 96u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x2_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 32u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 32u, 96u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x3_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 48u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 48u, 96u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x4_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 64u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 64u, 96u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x5_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 80u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 80u, 96u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             SLIM_Q8_TO_A(v0_, fv0_) SLIM_Q8_TO_A(v1_, fv1_) \
         } \
         QB8 oq0_, oq1_; \
         { \
             QC8 o0_ = QC8(0.0), o1_ = QC8(0.0); \
-            MMA(o0_, v0_, asc_) MMA(o1_, v1_, asc_) \
+            SLIM_MM_BOTH(o0_, v0_, asc_) SLIM_MM_BOTH(o1_, v1_, asc_) \
             [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
                 fe4m3vec2 r0_ = slim_qe4_pair32(vec2(o0_[i_], o0_[i_ + 1]) * (1.0 / 32.0)); \
                 fe4m3vec2 r1_ = slim_qe4_pair32(vec2(o1_[i_], o1_[i_ + 1]) * (1.0 / 32.0)); \
@@ -200,7 +201,7 @@
     QC8 m2_ = slim_bias_col((b_fc2_), 32u), m3_ = slim_bias_col((b_fc2_), 48u); \
     QC8 m4_ = slim_bias_col((b_fc2_), 64u), m5_ = slim_bias_col((b_fc2_), 80u); \
     uint64_t wu_b_ = (w_fc1_); \
-    uint64_t wv_b_ = (w_fc1_) + uint64_t(144u * 96u); \
+    uint64_t wv_b_ = (w_fc1_) + uint64_t(144u * 96u * SLIM_WEIGHT_BYTES); \
     uint64_t bu_b_ = (b_fc1_); \
     uint64_t bv_b_ = (b_fc1_) + uint64_t(144u * 2u); \
     [[dont_unroll]] for (uint j_ = 0u; j_ < 144u; j_ += 16u) { \
@@ -273,7 +274,7 @@
             SLIM_Q8_TO_B(qa0_, fqa0_) SLIM_Q8_TO_B(qa1_, fqa1_) \
             SLIM_Q8_TO_B(qb0_, fqb0_) SLIM_Q8_TO_B(qb1_, fqb1_) \
         } \
-        QA8 ka0_, ka1_, kb0_, kb1_; \
+        SLIM_A_ACT ka0_, ka1_, kb0_, kb1_; \
         { \
             QC8 fka0_ = slim_bias_col((b_qkv_), 96u + hd_ * 32u), fka1_ = slim_bias_col((b_qkv_), 96u + hd_ * 32u + 16u); \
             QC8 fkb0_ = fka0_, fkb1_ = fka1_; \
@@ -297,45 +298,45 @@
         QB8 asca_, ascb_; \
         { \
             QC8 sta_ = QC8(0.0), stb_ = QC8(0.0); \
-            MMA(sta_, ka0_, qa0_) MMA(stb_, kb0_, qb0_) \
-            MMA(sta_, ka1_, qa1_) MMA(stb_, kb1_, qb1_) \
+            SLIM_MM_BOTH(sta_, ka0_, qa0_) SLIM_MM_BOTH(stb_, kb0_, qb0_) \
+            SLIM_MM_BOTH(sta_, ka1_, qa1_) SLIM_MM_BOTH(stb_, kb1_, qb1_) \
             MH rpb_h_; \
             coopMatLoad(rpb_h_, F16Buf(rpb_).v, hd_ * 256u, 16u, COL); \
             SLIM_V2_ATTN_SCORE_1W(sta_, rpb_h_, asca_) \
             SLIM_V2_ATTN_SCORE_1W(stb_, rpb_h_, ascb_) \
         } \
-        QA8 va0_, va1_, vb0_, vb1_; \
+        SLIM_A_ACT va0_, va1_, vb0_, vb1_; \
         { \
             QC8 fva0_ = slim_bias_row((b_qkv_), 192u + hd_ * 32u), fva1_ = slim_bias_row((b_qkv_), 192u + hd_ * 32u + 16u); \
             QC8 fvb0_ = fva0_, fvb1_ = fva1_; \
             uint ov_ = (192u + hd_ * 32u) * 96u; \
-            QA8 xta_, xtb_; QB8 b0_, b1_; \
+            SLIM_A_ACT xta_, xtb_; SLIM_B_WEIGHT b0_, b1_; \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa0_)[i_]; xtb_[i_] = (xb0_)[i_]; } \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 0u,  96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 0u,  96u, COL); \
-            MMA(fva0_, xta_, b0_) MMA(fvb0_, xtb_, b0_) MMA(fva1_, xta_, b1_) MMA(fvb1_, xtb_, b1_) \
+            SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa1_)[i_]; xtb_[i_] = (xb1_)[i_]; } \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 16u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 16u, 96u, COL); \
-            MMA(fva0_, xta_, b0_) MMA(fvb0_, xtb_, b0_) MMA(fva1_, xta_, b1_) MMA(fvb1_, xtb_, b1_) \
+            SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa2_)[i_]; xtb_[i_] = (xb2_)[i_]; } \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 32u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 32u, 96u, COL); \
-            MMA(fva0_, xta_, b0_) MMA(fvb0_, xtb_, b0_) MMA(fva1_, xta_, b1_) MMA(fvb1_, xtb_, b1_) \
+            SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa3_)[i_]; xtb_[i_] = (xb3_)[i_]; } \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 48u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 48u, 96u, COL); \
-            MMA(fva0_, xta_, b0_) MMA(fvb0_, xtb_, b0_) MMA(fva1_, xta_, b1_) MMA(fvb1_, xtb_, b1_) \
+            SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa4_)[i_]; xtb_[i_] = (xb4_)[i_]; } \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 64u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 64u, 96u, COL); \
-            MMA(fva0_, xta_, b0_) MMA(fvb0_, xtb_, b0_) MMA(fva1_, xta_, b1_) MMA(fvb1_, xtb_, b1_) \
+            SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa5_)[i_]; xtb_[i_] = (xb5_)[i_]; } \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 80u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 80u, 96u, COL); \
-            MMA(fva0_, xta_, b0_) MMA(fvb0_, xtb_, b0_) MMA(fva1_, xta_, b1_) MMA(fvb1_, xtb_, b1_) \
+            SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             SLIM_Q8_TO_A(va0_, fva0_) SLIM_Q8_TO_A(va1_, fva1_) \
             SLIM_Q8_TO_A(vb0_, fvb0_) SLIM_Q8_TO_A(vb1_, fvb1_) \
         } \
         QB8 oqa0_, oqa1_, oqb0_, oqb1_; \
         { \
             QC8 oa0_ = QC8(0.0), oa1_ = QC8(0.0), ob0_ = QC8(0.0), ob1_ = QC8(0.0); \
-            MMA(oa0_, va0_, asca_) MMA(ob0_, vb0_, ascb_) \
-            MMA(oa1_, va1_, asca_) MMA(ob1_, vb1_, ascb_) \
+            SLIM_MM_BOTH(oa0_, va0_, asca_) SLIM_MM_BOTH(ob0_, vb0_, ascb_) \
+            SLIM_MM_BOTH(oa1_, va1_, asca_) SLIM_MM_BOTH(ob1_, vb1_, ascb_) \
             [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
                 fe4m3vec2 r0_ = slim_qe4_pair32(vec2(oa0_[i_], oa0_[i_ + 1]) * (1.0 / 32.0)); \
                 fe4m3vec2 r1_ = slim_qe4_pair32(vec2(oa1_[i_], oa1_[i_ + 1]) * (1.0 / 32.0)); \
@@ -375,7 +376,7 @@
     QC8 ma4_ = slim_bias_col((b_fc2_), 64u), ma5_ = slim_bias_col((b_fc2_), 80u); \
     QC8 mb0_ = ma0_, mb1_ = ma1_, mb2_ = ma2_, mb3_ = ma3_, mb4_ = ma4_, mb5_ = ma5_; \
     uint64_t wu_b_ = (w_fc1_); \
-    uint64_t wv_b_ = (w_fc1_) + uint64_t(144u * 96u); \
+    uint64_t wv_b_ = (w_fc1_) + uint64_t(144u * 96u * SLIM_WEIGHT_BYTES); \
     uint64_t bu_b_ = (b_fc1_); \
     uint64_t bv_b_ = (b_fc1_) + uint64_t(144u * 2u); \
     [[dont_unroll]] for (uint j_ = 0u; j_ < 144u; j_ += 16u) { \
@@ -454,7 +455,7 @@
             MMA(fq0_, a0_, x7_) MMA(fq1_, a1_, x7_) \
             SLIM_Q8_TO_B(q0_, fq0_) SLIM_Q8_TO_B(q1_, fq1_) \
         } \
-        QA8 k0_, k1_; \
+        SLIM_A_ACT k0_, k1_; \
         { \
             QC8 fk0_ = slim_bias_col((b_qkv_), 128u + hd_ * 32u), fk1_ = slim_bias_col((b_qkv_), 128u + hd_ * 32u + 16u); \
             uint ok_ = (128u + hd_ * 32u) * 128u; \
@@ -480,46 +481,46 @@
         QB8 asc_; \
         { \
             QC8 st_ = QC8(0.0); \
-            MMA(st_, k0_, q0_) MMA(st_, k1_, q1_) \
+            SLIM_MM_BOTH(st_, k0_, q0_) SLIM_MM_BOTH(st_, k1_, q1_) \
             MH rpb_h_; \
             coopMatLoad(rpb_h_, F16Buf(rpb_).v, hd_ * 256u, 16u, COL); \
             SLIM_V2_ATTN_SCORE_1W(st_, rpb_h_, asc_) \
         } \
-        QA8 v0_, v1_; \
+        SLIM_A_ACT v0_, v1_; \
         { \
             QC8 fv0_ = slim_bias_row((b_qkv_), 256u + hd_ * 32u), fv1_ = slim_bias_row((b_qkv_), 256u + hd_ * 32u + 16u); \
             uint ov_ = (256u + hd_ * 32u) * 128u; \
-            QA8 xt_; QB8 b0_, b1_; \
+            SLIM_A_ACT xt_; SLIM_B_WEIGHT b0_, b1_; \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x0_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 0u,   128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 0u,   128u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x1_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 16u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 16u,  128u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x2_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 32u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 32u,  128u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x3_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 48u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 48u,  128u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x4_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 64u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 64u,  128u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x5_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 80u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 80u,  128u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x6_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 96u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 96u,  128u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x7_)[i_]; \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 112u, 128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 112u, 128u, COL); \
-            MMA(fv0_, xt_, b0_) MMA(fv1_, xt_, b1_) \
+            SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             SLIM_Q8_TO_A(v0_, fv0_) SLIM_Q8_TO_A(v1_, fv1_) \
         } \
         QB8 oq0_, oq1_; \
         { \
             QC8 o0_ = QC8(0.0), o1_ = QC8(0.0); \
-            MMA(o0_, v0_, asc_) MMA(o1_, v1_, asc_) \
+            SLIM_MM_BOTH(o0_, v0_, asc_) SLIM_MM_BOTH(o1_, v1_, asc_) \
             [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
                 fe4m3vec2 r0_ = slim_qe4_pair32(vec2(o0_[i_], o0_[i_ + 1]) * (1.0 / 32.0)); \
                 fe4m3vec2 r1_ = slim_qe4_pair32(vec2(o1_[i_], o1_[i_ + 1]) * (1.0 / 32.0)); \
@@ -558,7 +559,7 @@
     QC8 m4_ = slim_bias_col((b_fc2_), 64u), m5_ = slim_bias_col((b_fc2_), 80u); \
     QC8 m6_ = slim_bias_col((b_fc2_), 96u), m7_ = slim_bias_col((b_fc2_), 112u); \
     uint64_t wu_b_ = (w_fc1_); \
-    uint64_t wv_b_ = (w_fc1_) + uint64_t(192u * 128u); \
+    uint64_t wv_b_ = (w_fc1_) + uint64_t(192u * 128u * SLIM_WEIGHT_BYTES); \
     uint64_t bu_b_ = (b_fc1_); \
     uint64_t bv_b_ = (b_fc1_) + uint64_t(192u * 2u); \
     [[dont_unroll]] for (uint j_ = 0u; j_ < 192u; j_ += 16u) { \

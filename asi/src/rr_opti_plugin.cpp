@@ -352,6 +352,7 @@ struct TabState {
         std::string reason;
         std::string v2_reason;
         std::string probed_dlssd;
+        bool gfx11 = false;
         ULONGLONG checked_ms = 0;
     } preset_probe;
 
@@ -359,11 +360,12 @@ struct TabState {
         const ULONGLONG now = GetTickCount64();
         const std::string cur_dlssd = st.weights_source;
         if (preset_probe.checked_ms != 0 && (now - preset_probe.checked_ms) < 2000 &&
-            preset_probe.probed_dlssd == cur_dlssd) {
+            preset_probe.probed_dlssd == cur_dlssd && preset_probe.gfx11 == bool(st.gfx11_shaders)) {
             return;
         }
         preset_probe.checked_ms = now;
         preset_probe.probed_dlssd = cur_dlssd;
+        preset_probe.gfx11 = bool(st.gfx11_shaders);
         preset_probe.balanced_ok = true;
         preset_probe.performance_ok = true;
         preset_probe.v2_ok = false;
@@ -387,18 +389,19 @@ struct TabState {
         if (data_dir.empty()) data_dir = openrr::pe::installed_data_dir(base, L"shaders");
         if (data_dir.empty()) data_dir = base / L"OtterRR";
 
-        const std::filesystem::path shader_dir = data_dir / L"shaders";
+        const std::filesystem::path shader_dir = data_dir / (st.gfx11_shaders ? L"shaders-gfx11" : L"shaders");
         const bool hfa_spvs =
             is_existing_file(openrr::u8::text(shader_dir / L"dec_up_32_64_64_f_hfa_lt.spv")) &&
             is_existing_file(openrr::u8::text(shader_dir / L"dec_head_32_64_f_hfa_lt.spv")) &&
             is_existing_file(openrr::u8::text(shader_dir / L"dec_up_64_64_96_f_hfa_lt.spv")) &&
             is_existing_file(openrr::u8::text(shader_dir / L"dec_dfn_64_64_f_hfa_lt.spv"));
         if (!hfa_spvs) {
+            const char* shader_subdir = st.gfx11_shaders ? "OtterRR\\shaders-gfx11" : "OtterRR\\shaders";
             preset_probe.balanced_ok = false;
             preset_probe.performance_ok = false;
             preset_probe.v2_ok = false;
-            preset_probe.reason = "4-Dec HeadFA shaders missing in OtterRR\\shaders";
-            preset_probe.v2_reason = "RDNA4 v2 shaders missing in OtterRR\\shaders";
+            preset_probe.reason = std::string("4-Dec HeadFA shaders missing in ") + shader_subdir;
+            preset_probe.v2_reason = std::string("v2 shaders missing in ") + shader_subdir;
             return;
         }
 
@@ -448,16 +451,17 @@ struct TabState {
             is_existing_file(openrr::u8::text(shader_dir / L"dec_l2_1p_2w_lt.spv")) &&
             is_existing_file(openrr::u8::text(shader_dir / L"dec_l3_1p_1w_lt.spv")) &&
             is_existing_file(openrr::u8::text(shader_dir / L"enc_stage_160_256_160_f_relu_lt.spv")) &&
-            is_existing_file(openrr::u8::text(shader_dir / L"enc0_attr_f_k32steady_lt.spv"));
+            (st.gfx11_shaders || is_existing_file(openrr::u8::text(shader_dir / L"enc0_attr_f_k32steady_lt.spv")));
         const bool v2_c1 = is_existing_file(openrr::u8::text(data_dir / L"patches" / L"v2.onrv2c1"));
         if (!v2_spvs) {
             preset_probe.v2_ok = false;
-            preset_probe.v2_reason = "RDNA4 v2 shaders unavailable";
+            preset_probe.v2_reason = "v2 shaders unavailable";
         } else if (!v2_c1) {
             preset_probe.v2_ok = false;
             preset_probe.v2_reason = "v2.onrv2c1 missing in OtterRR\\patches";
         } else if (st.rr_active && st.preset_note[0] &&
                    (std::strstr(st.preset_note, "v2 requires RDNA4") ||
+                    std::strstr(st.preset_note, "v2 shaders missing") ||
                     std::strstr(st.preset_note, "v2 build failed"))) {
             preset_probe.v2_ok = false;
             preset_probe.v2_reason = st.preset_note;

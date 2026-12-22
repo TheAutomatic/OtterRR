@@ -166,6 +166,7 @@ void main() {
         coopMatLoad(dw1, E4View(pc.w_dfn).v, 48u, 64u, ROW);
         MMA(da, dw0, yoa2) MMA(db, dw0, yob2) MMA(da, dw1, yoa3) MMA(db, dw1, yob3)
 
+        SLIM_ROWS(da) SLIM_ROWS(db)
         #define ENC1P_DFN_POOL_TILE(dacc_, gt_, own_t_, valid_t_, sx_off_) { \
             f16vec4 o_ = f16vec4(0.0hf); \
             if (hh == 0u && (own_t_)) { \
@@ -243,6 +244,7 @@ void main() {
             coopMatLoad(mc, E4View(pc.w_mrg_out).v, (r0 + 32u) * 256u + k0 + 48u, 256u, ROW);
             MMA(y0, ma, b3) MMA(y1, mb, b3) MMA(y2, mc, b3)
         }
+        SLIM_ROWS(y0) SLIM_ROWS(y1) SLIM_ROWS(y2)
         ivec2 qp = q0 + ivec2(qx, qy);
         bool own_q = qp.x >= 0 && qp.y >= 0 && qp.x < pc.out_size.x && qp.y < pc.out_size.y;
         uvec4 yp_direct, yp_half;
