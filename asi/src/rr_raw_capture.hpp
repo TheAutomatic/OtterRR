@@ -117,12 +117,15 @@ public:
     void configure(const RawCaptureConfig& cfg);
     bool is_enabled() const noexcept;
     bool is_busy() const noexcept;
+    bool has_pending_gpu() const noexcept;
 
-    // Built-in command list / allocator lifecycle tracking for safe readback retirement.
+    // Built-in command list / allocator / queue lifecycle tracking for safe readback retirement.
     void note_list_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* alloc);
     void note_list_released(ID3D12GraphicsCommandList* cl);
     void note_allocator_reset(ID3D12CommandAllocator* alloc);
     void note_allocator_released(ID3D12CommandAllocator* alloc);
+    void note_command_lists_executed(ID3D12CommandQueue* queue, uint32_t num_lists,
+                                     ID3D12CommandList* const* lists);
     void note_legacy_barrier(ID3D12GraphicsCommandList* cl, const D3D12_RESOURCE_BARRIER& b);
     void note_enhanced_barrier(ID3D12GraphicsCommandList* cl, const D3D12_TEXTURE_BARRIER& b);
 

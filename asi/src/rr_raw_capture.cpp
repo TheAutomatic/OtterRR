@@ -655,6 +655,8 @@ struct QuarantinedBuffer {
     uint8_t* map = nullptr;
     ID3D12CommandAllocator* alloc = nullptr;
     uint64_t rec_epoch = 0;
+    ID3D12Fence* fence = nullptr;
+    uint64_t fence_val = 0;
     uint64_t dev_gen = 0;
     bool is_sentinel = false;
 };
@@ -691,8 +693,11 @@ struct CapSlot {
     uint8_t* map = nullptr;
     ID3D12Device* dev = nullptr;
     uint64_t dev_gen = 0;
+    ID3D12GraphicsCommandList* cmd = nullptr;
     ID3D12CommandAllocator* alloc = nullptr;
     uint64_t rec_epoch = 0;
+    ID3D12Fence* fence = nullptr;
+    uint64_t fence_val = 0;
     uint32_t slot_clip_id = 0;
     uint32_t generation = 0;
     uint32_t expected_sentinel = 0;
@@ -725,6 +730,7 @@ struct RawNgxCapturer::Impl {
     std::atomic<bool> enabled{false};
     std::atomic<bool> recording{false};
     std::atomic<bool> stop_worker{false};
+    std::atomic<uint32_t> pending_gpu_count{0};
     std::atomic<LogCb> log_cb{nullptr};
 
     // Allocator & command-list lifecycle tracker
@@ -766,10 +772,56 @@ struct RawNgxCapturer::Impl {
     uint64_t dev_gen = 0;
     ID3D12Resource* sentinel_upload = nullptr;
     uint8_t* sentinel_map = nullptr;
+    ID3D12Fence* cap_fence = nullptr;
+    ID3D12Device* cap_fence_dev = nullptr;
+    uint64_t next_fence_val = 0;
     std::array<CapSlot, kRawCapRing> ring{};
     std::vector<QuarantinedBuffer> quarantined;
     std::thread writer;
     bool writer_started = false;
+
+    static bool fence_completed(ID3D12Fence* f, uint64_t fv) noexcept {
+        if (!f || fv == 0) return false;
+        const UINT64 done = f->GetCompletedValue();
+        return done != UINT64_MAX && done >= fv;
+    }
+
+    static void release_slot_fence(CapSlot& s) noexcept {
+        if (s.fence) {
+            s.fence->Release();
+            s.fence = nullptr;
+        }
+        s.fence_val = 0;
+    }
+
+    void set_slot_state_locked(CapSlot& s, SlotState next) noexcept {
+        const bool was_pending = (s.state == SlotState::PendingGpu);
+        const bool is_pending = (next == SlotState::PendingGpu);
+        s.state = next;
+        if (was_pending && !is_pending) {
+            pending_gpu_count.fetch_sub(1u, std::memory_order_release);
+        } else if (!was_pending && is_pending) {
+            pending_gpu_count.fetch_add(1u, std::memory_order_release);
+        }
+    }
+
+    ID3D12Fence* ensure_fence_locked(ID3D12Device* d) {
+        if (!d) return nullptr;
+        if (cap_fence && cap_fence_dev == d) return cap_fence;
+        if (cap_fence) {
+            cap_fence->Release();
+            cap_fence = nullptr;
+            cap_fence_dev = nullptr;
+        }
+        ID3D12Fence* f = nullptr;
+        if (FAILED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f))) || !f) {
+            return nullptr;
+        }
+        cap_fence = f;
+        cap_fence_dev = d;
+        next_fence_val = 0;
+        return cap_fence;
+    }
 
     void emit_log(const std::string& msg) {
         if (auto cb = log_cb.load(std::memory_order_acquire)) cb(msg.c_str());
@@ -780,7 +832,7 @@ struct RawNgxCapturer::Impl {
         if (sentinel_upload && dev != d) {
             // Device changed: keep old sentinel alive until every slot and quarantined buffer
             // referencing the old device generation has retired.
-            quarantined.push_back(QuarantinedBuffer{sentinel_upload, sentinel_map, nullptr, 0, dev_gen, true});
+            quarantined.push_back(QuarantinedBuffer{sentinel_upload, sentinel_map, nullptr, 0, nullptr, 0, dev_gen, true});
             sentinel_upload = nullptr;
             sentinel_map = nullptr;
         }
@@ -836,8 +888,13 @@ struct RawNgxCapturer::Impl {
         // First retire non-sentinel readback buffers.
         for (auto it = quarantined.begin(); it != quarantined.end();) {
             if (it->is_sentinel) { ++it; continue; }
-            const bool retired = force_release || alloc_is_retired(it->alloc, it->rec_epoch);
+            const bool retired = force_release || fence_completed(it->fence, it->fence_val) ||
+                                 alloc_is_retired(it->alloc, it->rec_epoch);
             if (retired) {
+                if (it->fence) {
+                    it->fence->Release();
+                    it->fence = nullptr;
+                }
                 if (it->res) {
                     if (it->map) it->res->Unmap(0, nullptr);
                     it->res->Release();
@@ -862,6 +919,10 @@ struct RawNgxCapturer::Impl {
                 }
             }
             if (!in_use) {
+                if (it->fence) {
+                    it->fence->Release();
+                    it->fence = nullptr;
+                }
                 if (it->res) {
                     if (it->map) it->res->Unmap(0, nullptr);
                     it->res->Release();
@@ -875,19 +936,24 @@ struct RawNgxCapturer::Impl {
 
     void quarantine_slot_locked(CapSlot& s) {
         if (s.rb) {
-            quarantined.push_back(QuarantinedBuffer{s.rb, s.map, s.alloc, s.rec_epoch, s.rb_dev_gen, false});
+            quarantined.push_back(QuarantinedBuffer{s.rb, s.map, s.alloc, s.rec_epoch, s.fence, s.fence_val, s.rb_dev_gen, false});
             s.rb = nullptr;
             s.rb_dev = nullptr;
             s.rb_dev_gen = 0;
             s.map = nullptr;
             s.rb_size = 0;
+            s.fence = nullptr;
+            s.fence_val = 0;
+        } else {
+            release_slot_fence(s);
         }
         s.dev = nullptr;
         s.dev_gen = 0;
+        s.cmd = nullptr;
         s.alloc = nullptr;
         s.rec_epoch = 0;
         s.slot_clip_id = 0;
-        s.state = SlotState::Free;
+        set_slot_state_locked(s, SlotState::Free);
         s.meta = PendingFrameData{};
     }
 
@@ -1182,10 +1248,12 @@ struct RawNgxCapturer::Impl {
                 }
             }
             s.meta = PendingFrameData{};
-            s.state = SlotState::Free;
+            release_slot_fence(s);
+            s.cmd = nullptr;
             s.alloc = nullptr;
             s.rec_epoch = 0;
             s.slot_clip_id = 0;
+            set_slot_state_locked(s, SlotState::Free);
             cv.notify_all();
         }
         if (beep_on) {
@@ -1237,12 +1305,12 @@ struct RawNgxCapturer::Impl {
                         quarantine_slot_locked(s);
                         continue;
                     }
-                    const bool retired = alloc_is_retired(s.alloc, s.rec_epoch);
+                    const bool retired = fence_completed(s.fence, s.fence_val) || alloc_is_retired(s.alloc, s.rec_epoch);
                     if (retired && s.map) {
                         MemoryBarrier();
                         const uint32_t seen = *reinterpret_cast<const volatile uint32_t*>(s.map);
                         if (seen == s.expected_sentinel) {
-                            s.state = SlotState::Writing;
+                            set_slot_state_locked(s, SlotState::Writing);
                             ready_idx = int(i);
                             break;
                         } else {
@@ -1258,10 +1326,12 @@ struct RawNgxCapturer::Impl {
                             }
                             emit_log("[raw_ngx] capture sentinel missing after allocator retirement (dropped list)");
                             s.meta = PendingFrameData{};
+                            release_slot_fence(s);
+                            s.cmd = nullptr;
                             s.alloc = nullptr;
                             s.rec_epoch = 0;
                             s.slot_clip_id = 0;
-                            s.state = SlotState::Free;
+                            set_slot_state_locked(s, SlotState::Free);
                             cv.notify_all();
                         }
                     } else {
@@ -1447,6 +1517,7 @@ struct RawNgxCapturer::Impl {
             sentinel_map = nullptr;
         }
         for (auto& s : ring) {
+            release_slot_fence(s);
             if (s.rb) {
                 if (s.map) s.rb->Unmap(0, nullptr);
                 s.rb->Release();
@@ -1455,6 +1526,11 @@ struct RawNgxCapturer::Impl {
             }
         }
         sweep_quarantined_locked(true);
+        if (cap_fence) {
+            cap_fence->Release();
+            cap_fence = nullptr;
+            cap_fence_dev = nullptr;
+        }
     }
 };
 
@@ -1521,6 +1597,67 @@ void RawNgxCapturer::note_allocator_released(ID3D12CommandAllocator* alloc) {
     e.epoch = impl_->next_epoch++;
     e.released = true;
     impl_->cv.notify_all();
+}
+
+bool RawNgxCapturer::has_pending_gpu() const noexcept {
+    return impl_->pending_gpu_count.load(std::memory_order_acquire) != 0;
+}
+
+void RawNgxCapturer::note_command_lists_executed(ID3D12CommandQueue* queue, uint32_t num_lists,
+                                                 ID3D12CommandList* const* lists) {
+    if (!queue || num_lists == 0 || !lists) return;
+    if (impl_->pending_gpu_count.load(std::memory_order_acquire) == 0) return;
+    if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+
+    struct MatchedSlot {
+        uint32_t idx;
+        uint32_t clip_id;
+        uint32_t generation;
+    };
+    std::array<MatchedSlot, kRawCapRing> matched{};
+    size_t matched_n = 0;
+    ID3D12Fence* sig_fence = nullptr;
+    uint64_t sig_val = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(impl_->m);
+        ID3D12Device* match_dev = nullptr;
+        for (uint32_t i = 0; i < kRawCapRing; ++i) {
+            const CapSlot& s = impl_->ring[i];
+            if (s.state != SlotState::PendingGpu || !s.cmd || s.fence_val != 0) continue;
+            for (uint32_t k = 0; k < num_lists; ++k) {
+                if (static_cast<void*>(s.cmd) == static_cast<void*>(lists[k])) {
+                    if (!match_dev) match_dev = s.dev;
+                    if (s.dev == match_dev && matched_n < kRawCapRing) {
+                        matched[matched_n++] = MatchedSlot{i, s.slot_clip_id, s.generation};
+                    }
+                    break;
+                }
+            }
+        }
+        if (matched_n == 0 || !match_dev) return;
+        ID3D12Fence* f = impl_->ensure_fence_locked(match_dev);
+        if (!f) return;
+        f->AddRef();
+        sig_fence = f;
+        sig_val = ++impl_->next_fence_val;
+    }
+
+    const HRESULT hr = queue->Signal(sig_fence, sig_val);
+    if (SUCCEEDED(hr)) {
+        std::lock_guard<std::mutex> lock(impl_->m);
+        for (size_t m = 0; m < matched_n; ++m) {
+            CapSlot& s = impl_->ring[matched[m].idx];
+            if (s.state == SlotState::PendingGpu && s.slot_clip_id == matched[m].clip_id &&
+                s.generation == matched[m].generation && s.fence_val == 0) {
+                sig_fence->AddRef();
+                s.fence = sig_fence;
+                s.fence_val = sig_val;
+            }
+        }
+        impl_->cv.notify_all();
+    }
+    sig_fence->Release();
 }
 
 void RawNgxCapturer::note_legacy_barrier(ID3D12GraphicsCommandList* cl, const D3D12_RESOURCE_BARRIER& b) {
@@ -1729,9 +1866,11 @@ bool RawNgxCapturer::begin_evaluate(ID3D12GraphicsCommandList* cmd, const NVSDK_
             return false;
         }
         CapSlot& s = impl_->ring[slot_idx];
-        s.state = SlotState::Recording;
+        impl_->release_slot_fence(s);
+        impl_->set_slot_state_locked(s, SlotState::Recording);
         s.dev = dev;
         s.dev_gen = impl_->dev_gen;
+        s.cmd = cmd;
         s.alloc = list_alloc;
         s.rec_epoch = rec_epoch;
         s.slot_clip_id = impl_->active_clip_id;
@@ -1753,9 +1892,11 @@ bool RawNgxCapturer::begin_evaluate(ID3D12GraphicsCommandList* cmd, const NVSDK_
         std::lock_guard<std::mutex> lock(impl_->m);
         CapSlot& s = impl_->ring[slot_idx];
         s.meta = PendingFrameData{};
+        impl_->release_slot_fence(s);
+        s.cmd = nullptr;
         s.alloc = nullptr;
         s.rec_epoch = 0;
-        s.state = SlotState::Free;
+        impl_->set_slot_state_locked(s, SlotState::Free);
         impl_->clip_aborted = true;
         impl_->abort_reason = why ? why : "begin_evaluate aborted";
         impl_->recording.store(false, std::memory_order_release);
@@ -1997,8 +2138,10 @@ bool RawNgxCapturer::begin_evaluate(ID3D12GraphicsCommandList* cmd, const NVSDK_
         CapSlot& s = impl_->ring[slot_idx];
         if (!s.rb || s.rb_size < need_bytes || s.rb_dev != dev) {
             if (s.rb) {
-                impl_->quarantined.push_back(QuarantinedBuffer{s.rb, s.map, s.alloc, s.rec_epoch, s.rb_dev_gen, false});
+                impl_->quarantined.push_back(QuarantinedBuffer{s.rb, s.map, s.alloc, s.rec_epoch, s.fence, s.fence_val, s.rb_dev_gen, false});
                 s.rb = nullptr;
+                s.fence = nullptr;
+                s.fence_val = 0;
                 s.rb_dev = nullptr;
                 s.rb_dev_gen = 0;
                 s.map = nullptr;
@@ -2018,7 +2161,9 @@ bool RawNgxCapturer::begin_evaluate(ID3D12GraphicsCommandList* cmd, const NVSDK_
             ID3D12Resource* new_rb = nullptr;
             if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&new_rb))) || !new_rb) {
-                s.state = SlotState::Free;
+                impl_->release_slot_fence(s);
+                s.cmd = nullptr;
+                impl_->set_slot_state_locked(s, SlotState::Free);
                 impl_->clip_aborted = true;
                 impl_->abort_reason = "readback buffer allocation failed";
                 impl_->recording.store(false, std::memory_order_release);
@@ -2031,7 +2176,9 @@ bool RawNgxCapturer::begin_evaluate(ID3D12GraphicsCommandList* cmd, const NVSDK_
             void* mapped = nullptr;
             if (FAILED(new_rb->Map(0, nullptr, &mapped)) || !mapped) {
                 new_rb->Release();
-                s.state = SlotState::Free;
+                impl_->release_slot_fence(s);
+                s.cmd = nullptr;
+                impl_->set_slot_state_locked(s, SlotState::Free);
                 impl_->clip_aborted = true;
                 impl_->abort_reason = "readback buffer Map failed";
                 impl_->recording.store(false, std::memory_order_release);
@@ -2185,7 +2332,7 @@ void RawNgxCapturer::end_evaluate(ID3D12GraphicsCommandList* cmd, const NVSDK_NG
             }
         } else {
             s.submitted_at = std::chrono::steady_clock::now();
-            s.state = SlotState::PendingGpu;
+            impl_->set_slot_state_locked(s, SlotState::PendingGpu);
             ++impl_->active_clip_frame;
             impl_->cv.notify_all();
         }
@@ -2250,6 +2397,11 @@ void RawNgxCapturer::flush_and_shutdown(bool allow_force_release_for_device_dest
             }
         }
         impl_->sweep_quarantined_locked(allow_force_release_for_device_destroy);
+        if (allow_force_release_for_device_destroy && impl_->cap_fence) {
+            impl_->cap_fence->Release();
+            impl_->cap_fence = nullptr;
+            impl_->cap_fence_dev = nullptr;
+        }
     }
 }
 

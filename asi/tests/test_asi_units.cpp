@@ -10887,6 +10887,64 @@ static int test_raw_ngx_capture_d3d12_live() {
         }
     }
 
+    // LIFO / never-reset allocator pool test (6 frames > kRawCapRing=4, retired purely via ExecuteCommandLists fence)
+    {
+        constexpr int kLifoFrames = 6;
+        ID3D12CommandAllocator* al[kLifoFrames]{};
+        ID3D12GraphicsCommandList* cls[kLifoFrames]{};
+        for (int i = 0; i < kLifoFrames; ++i) {
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al[i]))) ||
+                FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al[i], nullptr, IID_PPV_ARGS(&cls[i])))) {
+                std::fprintf(stderr, "FAIL: LIFO fence-retirement allocator/list alloc failed\n");
+                for (int j = 0; j <= i; ++j) { if (cls[j]) cls[j]->Release(); if (al[j]) al[j]->Release(); }
+                release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+            }
+            cls[i]->Close();
+        }
+        RawCaptureConfig fcfg = cfg;
+        fcfg.frames = kLifoFrames;
+        fcfg.ref_mode = 0;
+        fcfg.force_reset_f0 = false;
+        fcfg.wait_timeout_ms = 2000;
+        RawNgxCapturer fcap;
+        fcap.configure(fcfg);
+        fcap.on_create_feature(dev, create_p.base, "unit_lifo_fence", nullptr, nullptr, false, 123u);
+        fcap.request_clip("unit_lifo_fence_6");
+        for (int i = 0; i < kLifoFrames; ++i) {
+            al[i]->Reset();
+            fcap.note_allocator_reset(al[i]);
+            cls[i]->Reset(al[i], nullptr);
+            fcap.note_list_reset(cls[i], al[i]);
+            RawTestNgxParams ep;
+            ep.base.Set("Color", t_color);
+            ep.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 32u);
+            ep.base.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 24u);
+            ActiveFrameToken tok{};
+            if (!fcap.begin_evaluate(cls[i], ep.base, dev, uint64_t(i), nullptr, tok, 123u)) {
+                std::fprintf(stderr, "FAIL: LIFO fence-retirement begin_evaluate failed on frame %d\n", i);
+                for (int j = 0; j < kLifoFrames; ++j) { cls[j]->Release(); al[j]->Release(); }
+                release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+            }
+            fcap.end_evaluate(cls[i], ep.base, tok, true);
+            cls[i]->Close();
+            ID3D12CommandList* lst[] = {cls[i]};
+            queue->ExecuteCommandLists(1, lst);
+            fcap.note_command_lists_executed(queue, 1, lst);
+            // Intentionally do NOT call note_allocator_reset() after submission!
+        }
+        fcap.flush_and_shutdown(false);
+        const std::string fsess = read_text_file(openrr::u8::path(fcap.last_clip_dir()) / "session.json");
+        const size_t qcnt = fcap.quarantined_slot_count();
+        fcap.flush_and_shutdown(true);
+        for (int i = 0; i < kLifoFrames; ++i) { cls[i]->Release(); al[i]->Release(); }
+        if (fsess.find("\"status\": \"complete\"") == std::string::npos ||
+            fsess.find("\"frames_written\": 6") == std::string::npos ||
+            qcnt != 0) {
+            std::fprintf(stderr, "FAIL: LIFO fence-retirement clip incomplete (q=%zu):\n%s\n", qcnt, fsess.c_str());
+            release_tex(); cleanup_d3d(); fs::remove_all(cap_root, ec); return 1;
+        }
+    }
+
     release_tex();
     cleanup_d3d();
     fs::remove_all(cap_root, ec);

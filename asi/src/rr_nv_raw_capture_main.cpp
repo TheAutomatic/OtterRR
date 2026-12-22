@@ -169,6 +169,7 @@ using PFN_CL_Barrier = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT
 using PFN_CL_Barrier7 = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList7*, UINT32, const D3D12_BARRIER_GROUP*);
 using PFN_CA_Reset = HRESULT(STDMETHODCALLTYPE*)(ID3D12CommandAllocator*);
 using PFN_CA_Release = ULONG(STDMETHODCALLTYPE*)(void*);
+using PFN_CQ_Execute = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
 PFN_Dev_CreateCL real_dev_create_cl = nullptr;
 PFN_CL_Reset real_cl_reset = nullptr;
@@ -177,6 +178,7 @@ PFN_CL_Barrier real_cl_barrier = nullptr;
 PFN_CL_Barrier7 real_cl_barrier7 = nullptr;
 PFN_CA_Reset real_ca_reset = nullptr;
 PFN_CA_Release real_ca_release = nullptr;
+PFN_CQ_Execute real_cq_execute = nullptr;
 std::atomic<bool> g_d3d_hooks_done{false};
 
 HRESULT STDMETHODCALLTYPE hk_dev_create_cl(ID3D12Device* dev, UINT mask, D3D12_COMMAND_LIST_TYPE type,
@@ -236,6 +238,13 @@ ULONG STDMETHODCALLTYPE hk_ca_release(void* alloc) {
     return left;
 }
 
+void STDMETHODCALLTYPE hk_cq_execute(ID3D12CommandQueue* q, UINT num_lists, ID3D12CommandList* const* lists) {
+    real_cq_execute(q, num_lists, lists);
+    if (g_cap.has_pending_gpu()) {
+        g_cap.note_command_lists_executed(q, num_lists, lists);
+    }
+}
+
 void ensure_d3d12_hooks(ID3D12GraphicsCommandList* cmd) {
     if (g_d3d_hooks_done.load(std::memory_order_acquire) || !cmd) return;
     if (g_d3d_hooks_done.exchange(true)) return;
@@ -263,6 +272,14 @@ void ensure_d3d12_hooks(ID3D12GraphicsCommandList* cmd) {
         hk(avt[8], reinterpret_cast<void*>(&hk_ca_reset), reinterpret_cast<void**>(&real_ca_reset));
         hk(avt[2], reinterpret_cast<void*>(&hk_ca_release), reinterpret_cast<void**>(&real_ca_release));
         ca->Release();
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12CommandQueue* cq = nullptr;
+    if (SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&cq))) && cq) {
+        void** qvt = *reinterpret_cast<void***>(cq);
+        hk(qvt[10], reinterpret_cast<void*>(&hk_cq_execute), reinterpret_cast<void**>(&real_cq_execute));
+        cq->Release();
     }
     dev->Release();
     openrr::pe::log("[ngx_raw_capture] D3D12 observer hooks installed");

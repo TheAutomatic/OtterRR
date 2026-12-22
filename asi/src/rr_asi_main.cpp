@@ -382,6 +382,52 @@ PFN_CL_SetPipelineState1 real_cl_set_pso1 = nullptr;
 PFN_Dev_CreateCommandList real_dev_create_cl = nullptr;
 PFN_Dev4_CreateCommandList1 real_dev4_create_cl1 = nullptr;
 PFN_COM_Release real_cl_release = nullptr;
+using PFN_CQ_Execute_RawCap = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+PFN_CQ_Execute_RawCap real_cq_execute_rawcap = nullptr;
+std::atomic<bool> g_rawcap_cq_hook_done{false};
+
+void STDMETHODCALLTYPE hk_cq_execute_rawcap(ID3D12CommandQueue* q, UINT num_lists, ID3D12CommandList* const* lists) {
+    real_cq_execute_rawcap(q, num_lists, lists);
+    if (!g_raw_capturer.has_pending_gpu() || num_lists == 0 || !lists) return;
+    ID3D12CommandList* stack_buf[32]{};
+    std::vector<ID3D12CommandList*> heap_buf;
+    ID3D12CommandList** resolved_lists = stack_buf;
+    if (num_lists > 32) {
+        heap_buf.resize(num_lists);
+        resolved_lists = heap_buf.data();
+    }
+    for (UINT i = 0; i < num_lists; ++i) {
+        auto* gcl = static_cast<ID3D12GraphicsCommandList*>(lists[i]);
+        resolved_lists[i] = gcl ? openrr::pe::resolve_direct_state_cmd(gcl).state_cl : nullptr;
+    }
+    g_raw_capturer.note_command_lists_executed(q, num_lists, resolved_lists);
+}
+
+void ensure_rawcap_queue_execute_hook(ID3D12Device* dev) {
+    if (g_rawcap_cq_hook_done.load(std::memory_order_acquire) || !dev) return;
+    std::lock_guard<std::mutex> lock(g_direct_hook_install_mutex);
+    if (g_rawcap_cq_hook_done.load(std::memory_order_relaxed)) return;
+    ComPtrHold<ID3D12Device> dev_hold{onr::unwrap_d3d12_device(dev, /*allow_heap_fallback=*/false)};
+    ID3D12Device* target_dev = dev_hold.p;
+    if (!target_dev) return;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12CommandQueue* cq = nullptr;
+    if (SUCCEEDED(target_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&cq))) && cq) {
+        void** qvt = *reinterpret_cast<void***>(cq);
+        void* fn = qvt ? qvt[10] : nullptr;
+        std::string mod;
+        if (fn && in_hookable_d3d12_module(fn, &mod)) {
+            if (MH_CreateHook(fn, reinterpret_cast<void*>(&hk_cq_execute_rawcap),
+                              reinterpret_cast<void**>(&real_cq_execute_rawcap)) == MH_OK) {
+                MH_EnableHook(fn);
+                g_rawcap_cq_hook_done.store(true, std::memory_order_release);
+                log("[OtterRR] raw_ngx ExecuteCommandLists observer hook installed (%s)", mod.c_str());
+            }
+        }
+        cq->Release();
+    }
+}
 
 HRESULT hk_ca_reset_impl(size_t slot, ID3D12CommandAllocator* alloc) {
     auto orig = reinterpret_cast<PFN_CA_Reset>(g_ca_reset_hooks.slots[slot].orig);
@@ -3097,6 +3143,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
             g_raw_capturer.notify_unsupported_path("Vulkan bridge");
         } else if (direct_hooks_ok && !split_ok) {
             ensure_allocator_reset_hook(ctx.d3d12_device);
+            ensure_rawcap_queue_execute_hook(ctx.d3d12_device);
             const auto pre_resolved = openrr::pe::resolve_direct_state_cmd(cmd);
             raw_state_cl = pre_resolved.state_cl;
             ID3D12Device* raw_dev = ctx.native_d3d12_device ? ctx.native_d3d12_device : ctx.d3d12_device;
