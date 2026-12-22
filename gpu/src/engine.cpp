@@ -517,7 +517,6 @@ bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w_in, bool pack_fp8
         for (Buffer* r : refs) r->addr += wb.addr;
     }
     flow_ = dev.create(10 * 1280 * 4), fixed_.push_back(flow_);
-    gtab_ = dev.create(sizeof(GuideTable)), fixed_.push_back(gtab_);
     hist_smp_ = dev.sampler(true, true);
     // the fast mode's deep levels (set_deep): gpu/fastmode.cmake's LT_ENGINE_DEEP, or ONR_RR_DEEP=mode,level,period,guard
     // (measurements; 0 turns it off)
@@ -990,7 +989,7 @@ void Engine::resize(I2 render, I2 output, I2 max_render) {
             fix_ = S(post_fix_bytes(internal_)), frg_ = S(ip * 4), fb_ = S(ip * 2);
             ajab_ = S(arp * 4), mvf_ = S(arp * 4), aniso_ = S(arp * 8);
         }
-        prm_ = S(kBlockBytes + 64);
+        prm_ = S(kBlockBytes + 64 + sizeof(GuideTable));
         attr_wide_ = {};
         for (int i = 0; i < 2; ++i) deep_t_[i] = deep_d_[i] = {};
         for (int i = 0; i < 6; ++i) p_enc_[i] = {};
@@ -1214,7 +1213,16 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         d.fill(expo_[old], 0, 4, 0);
     }
     static_assert(sizeof(blk) == kBlockBytes);
-    if (has_opt_tab) {
+    static_assert(sizeof(GuideTable) % 4 == 0);
+    const uint64_t gtab_addr = prm_.addr + kBlockBytes + sizeof opt_tab;
+    if (dg) {
+        alignas(8) uint8_t prm_data[kBlockBytes + sizeof opt_tab + sizeof(GuideTable)];
+        memcpy(prm_data, blk.data(), kBlockBytes);
+        if (has_opt_tab) memcpy(prm_data + kBlockBytes, opt_tab, sizeof opt_tab);
+        else memset(prm_data + kBlockBytes, 0, sizeof opt_tab);
+        memcpy(prm_data + kBlockBytes + sizeof opt_tab, g.direct, sizeof(GuideTable));
+        d.update(prm_, 0, sizeof prm_data, prm_data);
+    } else if (has_opt_tab) {
         alignas(8) uint8_t prm_data[kBlockBytes + sizeof opt_tab];
         memcpy(prm_data, blk.data(), kBlockBytes);
         memcpy(prm_data + kBlockBytes, opt_tab, sizeof opt_tab);
@@ -1222,7 +1230,6 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     } else {
         d.update(prm_, 0, kBlockBytes, blk.data());
     }
-    if (dg) d.update(gtab_, 0, sizeof(GuideTable), g.direct);
     // the small levels (enc2 .. dec2_1) on row flags instead of barriers (the _fl kernels), while level 2 has at most
     // 240 window rows (onr_flow.glsl FLOW_ROWS; the shifts add at most one)
     bool flow = flow_on_ && fast_ && !use_v2_l2 && !use_v2_l3 && (pad_.y >> 2) / 8 + 1 <= 240;
@@ -1296,11 +1303,11 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         // a skipped level's row flags read as done: the first decoder kernel that runs waits on the slot before it
         // (three fills that do not overlap: nothing orders them)
         const size_t sl = size_t(DL == 5 ? 3 : DL == 4 ? 5 : 7) * 1280 * 4;
-        d.fill(flow_, 0, sl, 0);
-        d.fill(flow_, sl, 1280 * 4, 1);
-        d.fill(flow_, sl + 1280 * 4, 10 * 1280 * 4 - sl - 1280 * 4, 0);
+        d.fill_async(flow_, 0, sl, 0);
+        d.fill_async(flow_, sl, 1280 * 4, 1);
+        d.fill_async(flow_, sl + 1280 * 4, 10 * 1280 * 4 - sl - 1280 * 4, 0);
     } else if (flow) {
-        d.fill(flow_, 0, 10 * 1280 * 4, 0);
+        d.fill_async(flow_, 0, 10 * 1280 * 4, 0);
     }
 
     // launches 0 and 1: DownsampledHistory2 and the exposure (one dispatch; its last block leaves acc_ at +0)
@@ -1309,7 +1316,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     const bool ds2 = !attr_kernel.no_ds2;
     last_ds2_ran_ = !fresh_net_ && ds2;
     if (last_ds2_ran_) (frame_lite_ && lk_ && lk_->has("pooled_history2") ? *lk_ : K).pooled_history2(d, PooledHistory2PC{down_[old].addr, pdst_.addr, ds_, ds2_});
-    AePC ae{dg ? gtab_.addr : g.color, acc_.addr, f.render, {0, 0}, {f.render.x - 1, f.render.y - 1}, expo_[cur].addr, expo_[old].addr, blk_.addr,
+    AePC ae{dg ? gtab_addr : g.color, acc_.addr, f.render, {0, 0}, {f.render.x - 1, f.render.y - 1}, expo_[cur].addr, expo_[old].addr, blk_.addr,
             float(1.0 / (429496.71875 * double(f.render.x) * double(f.render.y))), reset_post ? 1u : 0u,
             uint32_t(div_up(f.render.x, 16) * div_up(f.render.y, 16))};
     d.dispatch(K[dg ? "d3d_ae" : "ae"], &ae, sizeof ae, div_up(f.render.x, 16), div_up(f.render.y, 16));
@@ -1323,7 +1330,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     if (dg) {
         // d3d_enc0_attr_f: dwords 0..3 unused, the guide table in place of spec
         a.color = a.albedo = a.normals = a.rough = a.depth = a.mv = a.hit = 0;
-        a.spec = gtab_.addr;
+        a.spec = gtab_addr;
     }
     // the optional guide table after the block (enc0_attr.comp, OPT_*), uploaded together with blk above when
     // non-empty; attributes 32 / 33 need the 64-byte record in the fast mode, without its kernels those two guides are left out

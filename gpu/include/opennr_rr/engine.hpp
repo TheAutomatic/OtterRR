@@ -408,7 +408,7 @@ private:
     bool last_ds2_ran_ = false;   // whether the last record_net() dispatched pooled_history2 (tests)
     std::vector<Buffer> fixed_, sized_;
     StageBufs enc_[6], dec0_[5], dec1_[5];
-    Buffer embed_w_, embed_b_, lut_, masks_, tab_, bicubic_, gtab_;
+    Buffer embed_w_, embed_b_, lut_, masks_, tab_, bicubic_;
     Buffer flow_;   // row flags of the _fl kernels (onr_flow.glsl): 10 slots x 512 words
     I2 render_{}, output_{}, alloc_render_{}, alloc_output_{}, internal_{}, ds_{}, ds2_{}, pad_{};
     uint64_t frame_ = 0;

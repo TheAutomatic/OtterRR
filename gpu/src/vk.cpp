@@ -2103,6 +2103,7 @@ std::string Device::stats(const Kernel& k) {
 }
 
 void Device::destroy(Kernel& k) {
+    if (bound_pipe_ && bound_pipe_ == k.pipe) bound_pipe_ = VK_NULL_HANDLE;
     if ((hosted_ || own_fence_pending_) && (k.pipe || k.module)) {
         Grave g;
         g.pipe = k.pipe, g.module = k.module;
@@ -2737,6 +2738,9 @@ void Device::begin() {
     vkBeginCommandBuffer(cmd_, &bi);
     vkCmdResetQueryPool(cmd_, qpool_, 0, kMaxQueries);
     nquery_ = 0;
+    bound_pipe_ = VK_NULL_HANDLE;
+    bound_layout_ = VK_NULL_HANDLE;
+    bound_set_ = VK_NULL_HANDLE;
     shader_ = transfer_ = false;
 }
 
@@ -2749,8 +2753,22 @@ void Device::dispatch(const Kernel& k, const void* push, uint32_t push_size, uin
     }
     if (transfer_) barrier_wide();
     VkPipelineLayout lay = k.views ? d3d_layout_ : layout_;
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, k.pipe);
-    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, 1, k.views ? &views_ : &set_, 0, nullptr);
+    VkDescriptorSet ds = k.views ? views_ : set_;
+    if (bound_pipe_ != k.pipe) {
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, k.pipe);
+        bound_pipe_ = k.pipe;
+#ifdef OPENRR_TEST_HOOKS
+        ++vk_pipe_binds_;
+#endif
+    }
+    if (bound_layout_ != lay || bound_set_ != ds) {
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, 1, &ds, 0, nullptr);
+        bound_layout_ = lay;
+        bound_set_ = ds;
+#ifdef OPENRR_TEST_HOOKS
+        ++vk_set_binds_;
+#endif
+    }
     if (push_size) vkCmdPushConstants(cmd_, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
     const bool timed = per_dispatch_ && nquery_ + 2 <= kMaxQueries;
     if (timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_NONE, qpool_, nquery_++);
@@ -2768,8 +2786,22 @@ void Device::dispatch_indirect(const Kernel& k, const void* push, uint32_t push_
     }
     barrier_wide();   // the arguments were written by a shader
     VkPipelineLayout lay = k.views ? d3d_layout_ : layout_;
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, k.pipe);
-    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, 1, k.views ? &views_ : &set_, 0, nullptr);
+    VkDescriptorSet ds = k.views ? views_ : set_;
+    if (bound_pipe_ != k.pipe) {
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, k.pipe);
+        bound_pipe_ = k.pipe;
+#ifdef OPENRR_TEST_HOOKS
+        ++vk_pipe_binds_;
+#endif
+    }
+    if (bound_layout_ != lay || bound_set_ != ds) {
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, 1, &ds, 0, nullptr);
+        bound_layout_ = lay;
+        bound_set_ = ds;
+#ifdef OPENRR_TEST_HOOKS
+        ++vk_set_binds_;
+#endif
+    }
     if (push_size) vkCmdPushConstants(cmd_, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
     const bool timed = per_dispatch_ && nquery_ + 2 <= kMaxQueries;
     if (timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_NONE, qpool_, nquery_++);
@@ -2905,6 +2937,9 @@ void Device::bind(VkCommandBuffer c, VkQueryPool q, bool preswept) {
         cmd_ = c, qpool_ = q;
         vkCmdResetQueryPool(cmd_, qpool_, 0, kMaxQueries);
         nquery_ = 0;
+        bound_pipe_ = VK_NULL_HANDLE;
+        bound_layout_ = VK_NULL_HANDLE;
+        bound_set_ = VK_NULL_HANDLE;
         shader_ = transfer_ = false;
     } catch (...) {
         current_serial_ = 0;
@@ -2912,6 +2947,9 @@ void Device::bind(VkCommandBuffer c, VkQueryPool q, bool preswept) {
         own_cmd_ = VK_NULL_HANDLE, own_qpool_ = VK_NULL_HANDLE;
         views_ = VK_NULL_HANDLE;
         views_bound_ = false;
+        bound_pipe_ = VK_NULL_HANDLE;
+        bound_layout_ = VK_NULL_HANDLE;
+        bound_set_ = VK_NULL_HANDLE;
         bound_cmd_epoch_ = 0;
         bound_cmd_pool_ = VK_NULL_HANDLE;
         bound_pool_epoch_ = 0;
@@ -2935,6 +2973,9 @@ void Device::unbind() {
     own_cmd_ = VK_NULL_HANDLE, own_qpool_ = VK_NULL_HANDLE;
     views_ = VK_NULL_HANDLE;
     views_bound_ = false;
+    bound_pipe_ = VK_NULL_HANDLE;
+    bound_layout_ = VK_NULL_HANDLE;
+    bound_set_ = VK_NULL_HANDLE;
     bound_cmd_epoch_ = 0;
     bound_cmd_pool_ = VK_NULL_HANDLE;
     bound_pool_epoch_ = 0;

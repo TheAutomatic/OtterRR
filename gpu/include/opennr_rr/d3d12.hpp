@@ -72,9 +72,8 @@ public:
     static constexpr uint32_t kOverflowDescSlots = 64;
     static constexpr uint32_t kSlotQueries = 192;  // timestamps per recording
     static constexpr uint32_t kSlotViews = 18;     // set 0 of the d3d_ kernels per recording: 16 SRVs, then 2 UAVs
-    static constexpr uint32_t kTableViews = 12;    // unified set 0 (336 B <= 384 B): b0 SAMPLED[8]@0, b1 STORAGE[2]@256, b2 SAMPLER[1]@320
-    static constexpr uint32_t kAcoTableViews = 16; // RADV/ACO set 0 (336 B <= 512 B): b0@0, b1@256, b2@320
-    static constexpr uint32_t kSlotStride = kSlotViews + kTableViews + kAcoTableViews;
+    static constexpr uint32_t kTableViews = 12;    // unified LLPC & RADV/ACO set 0 (336 B <= 384 B): b0 SAMPLED[8]@0, b1 STORAGE[2]@256, b2 SAMPLER[1]@320
+    static constexpr uint32_t kSlotStride = kSlotViews + kTableViews;
 
     ~D3dDevice() override;
     // dev: the game's device (kept referenced). compiler: the Vulkan device on the same adapter that builds the
@@ -142,6 +141,7 @@ public:
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) override;
     void dispatch_indirect(const Kernel& k, const void* push, uint32_t push_size, const Buffer& args, VkDeviceSize off = 0) override;
     void fill(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) override;
+    void fill_async(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) override;
     void update(const Buffer& b, VkDeviceSize off, VkDeviceSize size, const void* data) override;
     void copy_recorded(const Buffer& src, VkDeviceSize src_off, const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize size) override;
     uint64_t recording_serial() const override { return current_serial_; }
@@ -161,7 +161,7 @@ public:
     // it alias_image returns an empty image and the post blends by hand.
     bool init_sampler(std::string& why);
     bool sampler_ready() const { return srd_ok_; }
-    void sampler_off() { srd_ok_ = false; for (auto& b : tex_smp_) b = 0; srd_.reset(); }
+    void sampler_off() { srd_ok_ = false; for (auto& b : tex_smp_) b = 0; srd_.reset(); ++table_gen_; }
     Image alias_image(const Buffer& b, uint32_t w, uint32_t h, VkFormat fmt, uint32_t bpp) override;
     bool supports_rw_image(VkFormat fmt) const override;
     bool format_supports_shader_load(uint32_t dxgi_fmt) const;
@@ -187,6 +187,7 @@ private:
     std::function<void(const std::string&)> compiler_log_;
     std::vector<uint8_t> elf_of(const std::string& spv_path, uint32_t subgroup);
     void bind_kernel(const Kernel& k, const void* push, uint32_t push_size);
+    void fill_impl(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value, bool sync);
     void staged(const Buffer& b, uint64_t off, uint64_t size, const void* data, uint32_t fill_value, bool is_fill);
     bool wait_own();
 
@@ -250,8 +251,11 @@ private:
     ID3D12DescriptorHeap* heap_ = nullptr;
     uint64_t heap_cpu_ = 0, heap_gpu_ = 0;
     uint32_t desc_lo_ = 0;             // root constant 61 of the bound recording (d3d_ kernels)
-    uint32_t table_lo_ = 0;            // root constant 61 of the others (per-slot snapshot)
-    uint32_t aco_table_lo_ = 0;
+    uint32_t table_lo_ = 0;            // root constant 61 of the others (per-slot unified snapshot)
+    uint64_t table_gen_ = 1;
+    uint64_t slot_table_gen_[kSlots + kOverflowDescSlots] = {};
+    bool bound_rc61_valid_ = false;
+    uint32_t bound_rc61_ = 0;
     bool aco_enabled_ = false;
     bool aco_strict_ = false;
     uint8_t tex_table_[8][48] = {};
@@ -292,6 +296,9 @@ private:
     mutable std::unordered_map<uint32_t, CachedD3dFmt> fmt_cache_;
 #ifdef OPENRR_TEST_HOOKS
     mutable uint64_t fmt_query_count_ = 0;
+    uint64_t sampled_table_writes_ = 0;
+    uint64_t root_const_dwords_ = 0;
+    uint64_t rc61_writes_ = 0;
 #endif
     bool query_format_support(uint32_t dxgi_fmt, uint32_t& s1, uint32_t& s2) const;
 };

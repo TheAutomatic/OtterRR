@@ -6,6 +6,12 @@ namespace onr {
 struct D3dTestAccess {
     static auto& hook(D3dDevice& d) { return d.dispatch_probe_; }
     static auto& buffers(D3dDevice& d) { return d.probe_buffers_; }
+#ifdef OPENRR_TEST_HOOKS
+    static uint64_t sampled_table_writes(const D3dDevice& d) { return d.sampled_table_writes_; }
+    static uint64_t root_const_dwords(const D3dDevice& d) { return d.root_const_dwords_; }
+    static uint64_t rc61_writes(const D3dDevice& d) { return d.rc61_writes_; }
+    static void reset_counters(D3dDevice& d) { d.sampled_table_writes_ = d.root_const_dwords_ = d.rc61_writes_ = 0; }
+#endif
 };
 struct EngineTestAccess {
     static std::vector<std::pair<std::string, Buffer>> buffers(const Engine& e) {
@@ -47,7 +53,20 @@ struct EngineTestAccess {
     static const Buffer& exposure_block(const Engine& e) { return e.blk_; }
     static const Buffer& exposure_accumulator(const Engine& e) { return e.acc_; }
     static const Buffer& prm_buffer(const Engine& e) { return e.prm_; }
+    static const Buffer& flow_buffer(const Engine& e) { return e.flow_; }
     static const Buffer& expo_buffer(const Engine& e, int i) { return e.expo_[i]; }
+    static void set_deep_reuse_for_test(Engine& e, bool on, int mode, int level, int period, int guard) {
+        e.deep_on_ = on;
+        e.deep_mode_ = mode;
+        e.deep_level_ = level;
+        e.deep_period_ = period;
+        e.deep_guard_ = guard;
+    }
+    static void advance_frame_for_test(Engine& e) {
+        e.fresh_net_ = false;
+        e.fresh_post_ = false;
+        ++e.frame_;
+    }
     static void insert_named(Kernels& k, const std::string& n) {
         Kernel kk{};
         kk.name = n;

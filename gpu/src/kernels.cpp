@@ -105,12 +105,9 @@ static void post_pass(Gpu& d, const std::map<std::string, Kernel>& k, const std:
         d.dispatch(k.at(n + "_f"), pc, size, gx, gy);
         return;
     }
-    d.fill(fix, 0, 4, 0);
-    d.fill(fix, 4, 8, 1);
-    d.fill(fix, 12, 4, 0);
-    d.barrier();
+    const uint32_t init[4] = {0, 1, 1, 0};
+    d.update(fix, 0, sizeof init, init);
     d.dispatch(k.at(n), pc, size, gx, gy);
-    d.barrier();
     d.dispatch_indirect(k.at(n == "post" ? "post_fixup" : "post_fixup_dlt"), pc, size, fix);
 }
 

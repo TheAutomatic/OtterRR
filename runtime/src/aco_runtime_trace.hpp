@@ -41,7 +41,7 @@ struct EngineRuntimeTraceAccess {
         else if(n=="ae" || n=="d3d_ae") {add("exposure",e.expo_[cur]);add("exposure-block",e.blk_);}
         else if(n.find("enc0_attr")!=std::string::npos) {
             add("attributes",e.attr_);add("image",e.img_);add("motion",e.pmv2_[cur]);add("eroded",e.ero_);add("nondilated",e.nond_);
-            add("parameters",e.prm_);add("guide-table",e.gtab_);
+            add("parameters",e.prm_);
         } else if(n.find("enc0_stage")!=std::string::npos || n.find("enc_stage")!=std::string::npos) {
             for(int s=0;s<6;++s) {
                 const auto& w=e.w_->enc[s];

@@ -58,6 +58,8 @@ struct Kernel {
     bool views = false;    // D3D12: set 0 is the recording's views (d3d_ kernels), not the sampled-image table
     bool aco = false;      // D3D12: linear push ABI (entry 4), from a validated ACO record
     bool no_ds2 = false;   // enc0_attr variant compiled with LT_ATTR_NODS2 (does not read pc.ds2)
+    bool uses_set0 = true;       // D3D12 ACO: record.set0 >= 0 (shader reads root constant 61)
+    uint8_t push_dwords = 0;     // D3D12 ACO: (record.push_bytes + 3) / 4
     uint32_t local_size_x = 0;   // SPIR-V OpExecutionMode LocalSize.x (0 = unknown)
 };
 
@@ -120,6 +122,7 @@ public:
     virtual void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) = 0;
     virtual void dispatch_indirect(const Kernel& k, const void* push, uint32_t push_size, const Buffer& args, VkDeviceSize off = 0) = 0;
     virtual void fill(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) = 0;
+    virtual void fill_async(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) { fill(b, off, size, value); }
     virtual void update(const Buffer& b, VkDeviceSize off, VkDeviceSize size, const void* data) = 0;
     virtual void copy_recorded(const Buffer& src, VkDeviceSize src_off, const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize size) = 0;
     virtual void flush_readback_host() {}
@@ -382,6 +385,9 @@ private:
     PoolSet own_vset_{};
     VkDescriptorSet views_ = VK_NULL_HANDLE;
     bool views_bound_ = false;
+    VkPipeline bound_pipe_ = VK_NULL_HANDLE;
+    VkPipelineLayout bound_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSet bound_set_ = VK_NULL_HANDLE;
     std::vector<std::pair<VkDeviceMemory, uint32_t>> mem_types_;
     uint64_t bound_cmd_epoch_ = 0;
     VkCommandPool bound_cmd_pool_ = VK_NULL_HANDLE;
@@ -403,6 +409,8 @@ private:
 #ifdef OPENRR_TEST_HOOKS
     mutable uint64_t fmt_query_count_ = 0;
     uint64_t sweep_count_ = 0;
+    uint64_t vk_pipe_binds_ = 0;
+    uint64_t vk_set_binds_ = 0;
 #endif
     VkFormatFeatureFlags query_optimal_features_v1(VkFormat fmt) const;
     VkFormatFeatureFlags2 query_optimal_features_v3(VkFormat fmt) const;

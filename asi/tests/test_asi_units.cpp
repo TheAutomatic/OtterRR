@@ -52,6 +52,7 @@ namespace onr {
 struct VkTestAccess {
     static int run_retirement_and_gate_tests();
     static int run_batch2_sweep_tests();
+    static int run_bind_dedup_tests(const std::string& spv_dir);
     static int run_vulkan_bridge_capture_tests(Device& vk, const Weights& w, const std::string& spv_dir,
                                                const std::vector<std::string>& names,
                                                const std::vector<std::string>& flow_names,
@@ -12517,6 +12518,559 @@ static int test_radv_aco_set_wave() {
     return 0;
 }
 
+namespace onr {
+int VkTestAccess::run_bind_dedup_tests(const std::string& spv_dir) {
+    Device vk;
+    std::string err;
+    if (!vk.init(err)) {
+        std::fprintf(stderr, "FAIL: VkTestAccess::run_bind_dedup_tests init failed: %s\n", err.c_str());
+        return 1;
+    }
+    if (!std::filesystem::exists(spv_dir + "/clear_range.spv") ||
+        !std::filesystem::exists(spv_dir + "/selftest.spv")) {
+        std::printf("[SKIP] Vk bind dedup test: missing clear_range.spv or selftest.spv in %s\n", spv_dir.c_str());
+        return 0;
+    }
+    auto k_clr = vk.load(spv_dir + "/clear_range.spv");
+    auto k_lane = vk.load(spv_dir + "/selftest.spv");
+    auto b_clr = vk.create(4096);
+    auto b_lane = vk.create(128 * 4);
+    struct { uint64_t dst; uint32_t bytes, value; } cp1{b_clr.addr, 2048, 0x11223344u}, cp2{b_clr.addr + 2048, 2048, 0x55667788u};
+    struct { uint64_t dst; uint32_t k, mid[57], last; } pc{};
+    pc.dst = b_lane.addr;
+    pc.k = 17;
+    pc.last = 0x9876;
+    for (unsigned i = 0; i < 57; ++i) pc.mid[i] = i * 31;
+
+    vk.set_stamps(false);
+    vk.vk_pipe_binds_ = 0;
+    vk.vk_set_binds_ = 0;
+    vk.begin();
+    vk.dispatch(k_clr, &cp1, sizeof cp1, 2);
+    vk.dispatch(k_clr, &cp2, sizeof cp2, 2);
+    if (vk.vk_pipe_binds_ != 1 || vk.vk_set_binds_ != 1) {
+        std::fprintf(stderr, "FAIL: Vk dedup same kernel expected (1,1), got (%llu,%llu)\n",
+                     (unsigned long long)vk.vk_pipe_binds_, (unsigned long long)vk.vk_set_binds_);
+        return 1;
+    }
+    vk.dispatch(k_lane, &pc, 244, 2);
+    vk.dispatch(k_lane, &pc, 244, 2);
+    if (vk.vk_pipe_binds_ != 2 || vk.vk_set_binds_ != 1) {
+        std::fprintf(stderr, "FAIL: Vk dedup switch kernel same set expected (2,1), got (%llu,%llu)\n",
+                     (unsigned long long)vk.vk_pipe_binds_, (unsigned long long)vk.vk_set_binds_);
+        return 1;
+    }
+    vk.dispatch(k_clr, &cp2, sizeof cp2, 2);
+    if (vk.vk_pipe_binds_ != 3 || vk.vk_set_binds_ != 1) {
+        std::fprintf(stderr, "FAIL: Vk dedup switch back expected (3,1), got (%llu,%llu)\n",
+                     (unsigned long long)vk.vk_pipe_binds_, (unsigned long long)vk.vk_set_binds_);
+        return 1;
+    }
+    vk.submit();
+
+    std::vector<uint32_t> got_clr(1024);
+    vk.download(b_clr, got_clr.data(), 4096);
+    for (unsigned i = 0; i < 512; ++i) {
+        if (got_clr[i] != cp1.value || got_clr[512 + i] != cp2.value) {
+            std::fprintf(stderr, "FAIL: Vk dedup clear_range mismatch at %u\n", i);
+            return 1;
+        }
+    }
+    uint32_t got_lane[128]{};
+    vk.download(b_lane, got_lane, sizeof got_lane);
+    for (unsigned i = 0; i < 128; ++i) {
+        if (got_lane[i] != 17 * i + pc.mid[i % 57] + pc.last + 2 * 65536) {
+            std::fprintf(stderr, "FAIL: Vk dedup selftest mismatch at %u\n", i);
+            return 1;
+        }
+    }
+
+    // Second begin() must invalidate cached pipeline/layout/set
+    vk.begin();
+    vk.dispatch(k_clr, &cp1, sizeof cp1, 2);
+    if (vk.vk_pipe_binds_ != 4 || vk.vk_set_binds_ != 2) {
+        std::fprintf(stderr, "FAIL: Vk dedup begin() reset expected (4,2), got (%llu,%llu)\n",
+                     (unsigned long long)vk.vk_pipe_binds_, (unsigned long long)vk.vk_set_binds_);
+        return 1;
+    }
+    vk.submit();
+
+    // Verify k.views vs !k.views descriptor set + layout rebind
+    if (std::filesystem::exists(spv_dir + "/d3d_ae.spv")) {
+        auto k_ae = vk.load(spv_dir + "/d3d_ae.spv");
+        k_ae.views = true;
+        vk.use_views(0);
+        vk.begin();
+        vk.dispatch(k_clr, &cp1, sizeof cp1, 2);
+        const uint64_t pb1 = vk.vk_pipe_binds_, sb1 = vk.vk_set_binds_;
+        vk.dispatch(k_ae, &pc, sizeof(onr::AePC), 1);
+        const uint64_t pb2 = vk.vk_pipe_binds_, sb2 = vk.vk_set_binds_;
+        if (pb2 != pb1 + 1 || sb2 != sb1 + 1) {
+            std::fprintf(stderr, "FAIL: Vk dedup layout/views switch expected +1/+1, got %llu->%llu / %llu->%llu\n",
+                         (unsigned long long)pb1, (unsigned long long)pb2, (unsigned long long)sb1, (unsigned long long)sb2);
+            return 1;
+        }
+        // Reset command buffer without submitting dummy d3d_ae addresses
+        vkResetCommandBuffer(vk.cmd_, 0);
+        vk.bound_pipe_ = VK_NULL_HANDLE;
+        vk.bound_layout_ = VK_NULL_HANDLE;
+        vk.bound_set_ = VK_NULL_HANDLE;
+        vk.destroy(k_ae);
+    }
+
+    // Quick CPU recording timing check (200 steady-state dispatches alternating k_clr/k_lane)
+    LARGE_INTEGER freq{}, t0{}, t1{};
+    QueryPerformanceFrequency(&freq);
+    vk.vk_pipe_binds_ = 0;
+    vk.vk_set_binds_ = 0;
+    QueryPerformanceCounter(&t0);
+    vk.begin();
+    for (int i = 0; i < 100; ++i) {
+        vk.dispatch(k_clr, &cp1, sizeof cp1, 2);
+        vk.dispatch(k_clr, &cp2, sizeof cp2, 2);
+    }
+    vk.submit();
+    QueryPerformanceCounter(&t1);
+    const double us = double(t1.QuadPart - t0.QuadPart) * 1e6 / double(freq.QuadPart);
+    std::printf("[PASS] Opt #6 Vulkan bind dedup: pipe_binds=%llu set_binds=%llu (200 dispatches, 0-ULP, %.1f us total incl. submit)\n",
+                (unsigned long long)vk.vk_pipe_binds_, (unsigned long long)vk.vk_set_binds_, us);
+
+    vk.destroy(k_clr);
+    vk.destroy(k_lane);
+    vk.destroy(b_clr);
+    vk.destroy(b_lane);
+    return 0;
+}
+}  // namespace onr
+
+static int test_six_lossless_optimizations() try {
+    // Opt #1, #2, #5: mock GPU verification of post_pass, flow_ fill_async, and merged prm_+gtab_
+    {
+        struct Ev { uint64_t seq; std::string kind; std::string name; uint64_t addr; VkDeviceSize off; VkDeviceSize size; uint32_t value; std::vector<uint8_t> data; };
+        struct OptMockGpu : public onr::Gpu {
+            uint64_t next_addr = 0x300000000ull;
+            uint64_t next_seq = 1;
+            std::vector<Ev> evs;
+            onr::Buffer create(VkDeviceSize sz) override {
+                onr::Buffer b{}; b.addr = next_addr; b.size = sz; next_addr += ((sz + 4095ull) & ~4095ull); return b;
+            }
+            onr::Buffer create_unzeroed(VkDeviceSize sz) override { return create(sz); }
+            void destroy(onr::Buffer& b) override { b = {}; }
+            onr::Buffer create_readback(VkDeviceSize, void**) override { return {}; }
+            void destroy_readback(onr::Buffer& b) override { b = {}; }
+            void upload(const onr::Buffer&, const void*, VkDeviceSize, VkDeviceSize) override {}
+            void download(const onr::Buffer&, void*, VkDeviceSize, VkDeviceSize) override {}
+            void fill(const onr::Buffer&, uint32_t) override {}
+            void fill(const onr::Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) override {
+                evs.push_back({next_seq++, "fill", "", b.addr, off, size, value, {}});
+            }
+            void fill_async(const onr::Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) override {
+                evs.push_back({next_seq++, "fill_async", "", b.addr, off, size, value, {}});
+            }
+            onr::Kernel load(const std::string&, uint32_t) override { return {}; }
+            void destroy(onr::Kernel&) override {}
+            void dispatch(const onr::Kernel& k, const void* push, uint32_t push_size, uint32_t, uint32_t, uint32_t) override {
+                std::vector<uint8_t> pc(push_size);
+                if (push && push_size) std::memcpy(pc.data(), push, push_size);
+                evs.push_back({next_seq++, "dispatch", k.name, 0, 0, push_size, 0, std::move(pc)});
+            }
+            void dispatch_indirect(const onr::Kernel& k, const void* push, uint32_t push_size, const onr::Buffer& args, VkDeviceSize off) override {
+                std::vector<uint8_t> pc(push_size);
+                if (push && push_size) std::memcpy(pc.data(), push, push_size);
+                evs.push_back({next_seq++, "dispatch_indirect", k.name, args.addr, off, push_size, 0, std::move(pc)});
+            }
+            void update(const onr::Buffer& b, VkDeviceSize off, VkDeviceSize size, const void* data) override {
+                std::vector<uint8_t> bytes(static_cast<size_t>(size));
+                if (data && size) std::memcpy(bytes.data(), data, static_cast<size_t>(size));
+                evs.push_back({next_seq++, "update", "", b.addr, off, size, 0, std::move(bytes)});
+            }
+            void copy_recorded(const onr::Buffer&, VkDeviceSize, const onr::Buffer&, VkDeviceSize, VkDeviceSize) override {}
+            void barrier() override { evs.push_back({next_seq++, "barrier", "", 0, 0, 0, 0, {}}); }
+            void barrier_wide() override { evs.push_back({next_seq++, "barrier_wide", "", 0, 0, 0, 0, {}}); }
+            void stamp() override {}
+            uint32_t queries() const override { return 0; }
+            onr::Image alias_image(const onr::Buffer&, uint32_t, uint32_t, VkFormat, uint32_t) override { return {}; }
+            void destroy(onr::Image& i) override { i = {}; }
+            VkSampler sampler(bool, bool) override { return VK_NULL_HANDLE; }
+            void destroy(VkSampler) override {}
+            void set_texture(uint32_t, const onr::Image&, VkSampler) override {}
+        };
+
+        OptMockGpu gpu;
+        // Opt #1: post / post_dlt fast=false
+        {
+            onr::Kernels kp;
+            for (const char* n : {"post", "post_fixup", "post_dlt", "post_fixup_dlt"})
+                onr::EngineTestAccess::insert_named(kp, n);
+            const onr::Buffer fix = gpu.create(64);
+            onr::PostPC p{};
+            p.origin = {0, 0};
+            p.end = {64, 64};
+            gpu.evs.clear();
+            kp.post(gpu, p, fix, false);
+            if (gpu.evs.size() != 3 || gpu.evs[0].kind != "update" || gpu.evs[0].addr != fix.addr ||
+                gpu.evs[0].off != 0 || gpu.evs[0].size != 16 ||
+                gpu.evs[1].kind != "dispatch" || gpu.evs[1].name != "post" ||
+                gpu.evs[2].kind != "dispatch_indirect" || gpu.evs[2].name != "post_fixup") {
+                std::fprintf(stderr, "FAIL: Opt #1 post(fast=false) event sequence mismatch (count=%zu)\n", gpu.evs.size());
+                return 1;
+            }
+            uint32_t init[4]{};
+            std::memcpy(init, gpu.evs[0].data.data(), sizeof init);
+            if (init[0] != 0 || init[1] != 1 || init[2] != 1 || init[3] != 0) {
+                std::fprintf(stderr, "FAIL: Opt #1 post init words mismatch: {%u,%u,%u,%u}\n", init[0], init[1], init[2], init[3]);
+                return 1;
+            }
+            onr::PostDltPC pd{};
+            pd.p = p;
+            gpu.evs.clear();
+            kp.post_dlt(gpu, pd, fix, false);
+            if (gpu.evs.size() != 3 || gpu.evs[0].kind != "update" ||
+                gpu.evs[1].kind != "dispatch" || gpu.evs[1].name != "post_dlt" ||
+                gpu.evs[2].kind != "dispatch_indirect" || gpu.evs[2].name != "post_fixup_dlt") {
+                std::fprintf(stderr, "FAIL: Opt #1 post_dlt(fast=false) event sequence mismatch (count=%zu)\n", gpu.evs.size());
+                return 1;
+            }
+            std::printf("[PASS] Opt #1 post_pass(fast=false): 1 update({0,1,1,0}), 0 fills, 0 redundant barriers\n");
+        }
+
+        // Opt #2 (flow_ fill_async) & Opt #5 (merged prm_ + gtab_)
+        {
+            constexpr int widths[] = {32, 64, 96, 128, 160, 160};
+            constexpr int attention[] = {64, 64, 128, 128, 256, 256};
+            onr::Weights w{};
+            auto fill_stage = [](onr::StageWeights& st, int c, int x, int co, int cp, bool has_dfn) {
+                st.b.C = c; st.b.X = x; st.Co = co; st.Cp = cp;
+                st.b.in_a.assign(size_t(c) * x, 0); st.b.in_b.assign(size_t(c) * x, 0);
+                st.b.out.assign(size_t(c) * x, 0); st.b.out_b.assign(size_t(c), 0);
+                st.b.fc1.assign(4 * size_t(c) * c, 0); st.b.fc1_b.assign(4 * size_t(c), 0);
+                st.b.fc2.assign(4 * size_t(c) * c, 0); st.b.fc2_b.assign(size_t(c), 0);
+                st.b.bias.assign(size_t(x / 32) * 4096, 0);
+                if (has_dfn) { st.dfn_w.assign(16 * size_t(c), 0); st.dfn_b.assign(16, 0); }
+                if (co) { st.mrg_w.assign(size_t(co) * 4 * c + (c == 64 ? 8192 : 0), 0); st.mrg_b.assign(size_t(co) + (c == 64 ? 64 : 0), 0); }
+                if (cp) { st.up_w.assign(4 * size_t(c) * cp, 0); st.up_b.assign(4 * size_t(c), 0); }
+            };
+            for (int s = 0; s < 6; ++s) {
+                fill_stage(w.enc[s], widths[s], attention[s], (s >= 1 && s <= 4) ? widths[s + 1] : 0, 0, true);
+                if (s == 0 || s == 5) { w.enc[s].mrg_w.assign(16, 0); w.enc[s].mrg_b.assign(16, 0); }
+            }
+            for (int l = 0; l < 5; ++l) {
+                fill_stage(w.dec0[l], widths[l], attention[l], 0, widths[l + 1], false);
+                fill_stage(w.dec1[l], widths[l], attention[l], 0, 0, l > 0);
+            }
+            w.embed_w.assign(6144, 0); w.embed_b.assign(96, 0); w.lut.assign(2048, 0);
+            for (int i = 0; i < 4; ++i) w.enc0_scalars[i] = 1.0f;
+
+            onr::Kernels k;
+            for (const auto& n : onr::Engine::kernel_names(w, true)) onr::EngineTestAccess::insert_named(k, n);
+            for (const auto& n : onr::Engine::flow_kernel_names()) onr::EngineTestAccess::insert_named(k, n);
+            onr::EngineTestAccess::insert_named(k, "d3d_ae");
+            onr::EngineTestAccess::insert_named(k, "d3d_enc0_attr_f");
+            onr::EngineTestAccess::insert_named(k, "d3d_enc0_attr_f_w");
+            onr::EngineTestAccess::insert_named(k, "enc0_attr_f_w");
+            onr::EngineTestAccess::insert_named(k, "enc0_stage_32_64_f_w");
+
+            onr::Engine eng;
+            if (!eng.init(gpu, k, w, false)) {
+                std::fprintf(stderr, "FAIL: OptMockGpu Engine::init failed: %s\n", eng.last_init_error().c_str());
+                return 1;
+            }
+            eng.set_fast(true);
+            eng.set_flow(true);
+            eng.resize({64, 64}, {96, 96});
+
+            const uint64_t prm_addr = onr::EngineTestAccess::prm_buffer(eng).addr;
+            const uint64_t flow_addr = onr::EngineTestAccess::flow_buffer(eng).addr;
+            const uint64_t expected_gtab = prm_addr + 1088 + 64;
+
+            onr::GuideTable gt{};
+            for (int i = 0; i < 8; ++i) {
+                for (int j = 0; j < 4; ++j) gt.g[i][j] = uint32_t(0xA0000000u + i * 16 + j);
+                gt.buf[i] = 0x5500000000000000ull + i * 0x1000ull;
+            }
+            gt.proj[0] = 1.25f; gt.proj[1] = -2.5f; gt.proj[2] = 3.75f; gt.proj[3] = 0.5f;
+            gt.depth_sign = -1.0f; gt.pad = 0x12345678u;
+
+            onr::Guides g{0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, &gt};
+            onr::EngineFrame ef{};
+            ef.render = {64, 64}; ef.output = {96, 96};
+
+            auto check_frame = [&](bool expect_opt, int expect_flow_fills, const char* label) -> bool {
+                gpu.evs.clear();
+                eng.record_net(ef, g);
+                int prm_upds = 0, flow_sync = 0, flow_async = 0;
+                uint64_t first_flow_seq = 0, ae_seq = 0;
+                onr::AePC ae_pc{};
+                onr::Enc0AttrPC attr_pc{};
+                bool got_ae = false, got_attr = false;
+                for (const auto& ev : gpu.evs) {
+                    if (ev.kind == "update" && ev.addr == prm_addr) {
+                        ++prm_upds;
+                        const size_t want_sz = 1088 + 64 + sizeof(onr::GuideTable);
+                        if (ev.off != 0 || ev.size != want_sz) {
+                            std::fprintf(stderr, "FAIL: Opt #5 (%s) prm_ update off=%llu size=%llu want=%zu\n",
+                                         label, (unsigned long long)ev.off, (unsigned long long)ev.size, want_sz);
+                            return false;
+                        }
+                        uint64_t opt_got[8]{};
+                        std::memcpy(opt_got, ev.data.data() + 1088, sizeof opt_got);
+                        if (!expect_opt) {
+                            for (auto v : opt_got) if (v != 0) { std::fprintf(stderr, "FAIL: Opt #5 (%s) expected zero opt_tab\n", label); return false; }
+                        } else if (opt_got[0] != 0x44440000ull || opt_got[4] != 1ull) {
+                            std::fprintf(stderr, "FAIL: Opt #5 (%s) opt_tab payload mismatch\n", label);
+                            return false;
+                        }
+                        onr::GuideTable got_gt{};
+                        std::memcpy(&got_gt, ev.data.data() + 1152, sizeof got_gt);
+                        if (std::memcmp(&got_gt, &gt, sizeof gt) != 0) {
+                            std::fprintf(stderr, "FAIL: Opt #5 (%s) GuideTable payload mismatch\n", label);
+                            return false;
+                        }
+                    }
+                    if (ev.kind == "fill" && ev.addr == flow_addr) ++flow_sync;
+                    if (ev.kind == "fill_async" && ev.addr == flow_addr) {
+                        if (!first_flow_seq) first_flow_seq = ev.seq;
+                        ++flow_async;
+                    }
+                    if (ev.kind == "dispatch" && ev.name == "d3d_ae" && ev.data.size() == sizeof(ae_pc)) {
+                        ae_seq = ev.seq;
+                        std::memcpy(&ae_pc, ev.data.data(), sizeof ae_pc);
+                        got_ae = true;
+                    }
+                    if (ev.kind == "dispatch" && (ev.name == "d3d_enc0_attr_f" || ev.name == "d3d_enc0_attr_f_w") && ev.data.size() == sizeof(attr_pc)) {
+                        std::memcpy(&attr_pc, ev.data.data(), sizeof attr_pc);
+                        got_attr = true;
+                    }
+                }
+                if (prm_upds != 1 || !got_ae || !got_attr || ae_pc.color != expected_gtab || attr_pc.spec != expected_gtab ||
+                    attr_pc.color != 0 || attr_pc.albedo != 0 || attr_pc.normals != 0 || attr_pc.rough != 0 ||
+                    attr_pc.depth != 0 || attr_pc.mv != 0 || attr_pc.hit != 0) {
+                    std::fprintf(stderr, "FAIL: Opt #5 (%s) upds=%d ae=%d(0x%llx) attr=%d(0x%llx) want=0x%llx\n",
+                                 label, prm_upds, int(got_ae), (unsigned long long)ae_pc.color,
+                                 int(got_attr), (unsigned long long)attr_pc.spec, (unsigned long long)expected_gtab);
+                    return false;
+                }
+                if (flow_sync != 0 || flow_async != expect_flow_fills) {
+                    std::fprintf(stderr, "FAIL: Opt #2 (%s) flow sync=%d async=%d (want 0, %d)\n",
+                                 label, flow_sync, flow_async, expect_flow_fills);
+                    return false;
+                }
+                for (const auto& ev : gpu.evs) {
+                    if ((ev.kind == "barrier" || ev.kind == "barrier_wide") && ev.seq > first_flow_seq && ev.seq < ae_seq) {
+                        std::fprintf(stderr, "FAIL: Opt #2 (%s) unexpected barrier between flow fill_async and d3d_ae\n", label);
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            if (!check_frame(false, 1, "dg_no_opt")) return 1;
+            ef.responsivity = 0x44440000ull;
+            ef.no_hit = true;
+            if (!check_frame(true, 1, "dg_with_opt")) return 1;
+
+            // Exercise flow && reuse (3 non-overlapping fill_async calls, 0 barriers before d3d_ae)
+            eng.set_lite(&k);
+            eng.set_lite_on(true);
+            onr::EngineTestAccess::set_deep_reuse_for_test(eng, true, 1, 4, 2, 0);
+            ef.responsivity = 0; ef.no_hit = false;
+            if (!check_frame(false, 1, "reuse_prime")) return 1;
+            onr::EngineTestAccess::advance_frame_for_test(eng);
+            if (!check_frame(false, 3, "reuse_skip")) return 1;
+
+            eng.destroy();
+            std::printf("[PASS] Opt #2 flow_ fill_async (1 & 3 fills, 0 barriers before ae) & Opt #5 merged prm_+gtab_ (1368 B)\n");
+        }
+    }
+
+    // Opt #3, #4, #6 on live AMD GPU
+    std::filesystem::path bdir = "build/asi";
+    wchar_t self_exe[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
+        const auto exe_dir = std::filesystem::path(self_exe).parent_path();
+        if (std::filesystem::exists(exe_dir / "stage" / "OtterRR" / "shaders")) bdir = exe_dir;
+    }
+    const std::string spv_dir = onr::path_to_u8(bdir / "stage" / "OtterRR" / "shaders");
+
+    // Opt #6: live Vulkan bind deduplication
+    if (onr::VkTestAccess::run_bind_dedup_tests(spv_dir) != 0) return 1;
+
+    // Opt #3 & #4: live D3D12 unified sampled table + table_gen_ cache + ACO partial root constants
+    if (onr::D3dDevice::kSlotStride != 30) {
+        std::fprintf(stderr, "FAIL: Opt #3 D3dDevice::kSlotStride=%u (expected 30)\n", onr::D3dDevice::kSlotStride);
+        return 1;
+    }
+    ID3D12Device* dev = nullptr;
+    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev))) || !dev) {
+        std::printf("[SKIP] Opt #3/#4 live D3D12 checks: no D3D12 device\n");
+        return 0;
+    }
+    {
+        struct DevGuard { ID3D12Device* d; ~DevGuard() { if (d) d->Release(); } } dg{dev};
+        onr::Device vk;
+        onr::DeviceOptions opt;
+        LUID luid = dev->GetAdapterLuid();
+        opt.luid = reinterpret_cast<const uint8_t*>(&luid);
+        std::string err;
+        if (!vk.init(err, opt)) return 0;
+        onr::D3dDevice d3d;
+        if (!d3d.init(dev, &vk, L"", err)) return 0;
+        if (!d3d.init_sampler(err)) {
+            std::fprintf(stderr, "FAIL: Opt #3 d3d.init_sampler failed: %s\n", err.c_str());
+            return 1;
+        }
+        d3d.set_compiler(true);
+
+        // Opt #3: table_gen_ caching across binds and invalidation on set_texture / destroy(Image)
+        onr::D3dTestAccess::reset_counters(d3d);
+        ID3D12CommandAllocator* ca = nullptr;
+        ID3D12GraphicsCommandList* cl = nullptr;
+        if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca))) ||
+            FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, nullptr, IID_PPV_ARGS(&cl)))) {
+            if (cl) cl->Release();
+            if (ca) ca->Release();
+            return 1;
+        }
+        cl->Close();
+        auto reset_cl = [&]() {
+            ca->Reset();
+            onr::d3d12_note_allocator_reset(ca);
+            cl->Reset(ca, nullptr);
+            onr::d3d12_note_list_reset(cl, ca);
+        };
+        uint32_t slot_mismatch = 0;
+        auto bind_check = [&](uint32_t slot) -> uint64_t {
+            reset_cl();
+            d3d.bind(cl, slot);
+            if (d3d.bound_slot() != slot) {
+                std::fprintf(stderr, "FAIL: Opt #3 bound_slot=%u (expected %u)\n", d3d.bound_slot(), slot);
+                slot_mismatch = 1;
+            }
+            const uint64_t w = onr::D3dTestAccess::sampled_table_writes(d3d);
+            d3d.unbind();
+            cl->Close();
+            return w;
+        };
+
+        const uint64_t w1 = bind_check(0);
+        const uint64_t w2 = bind_check(0);
+        const uint64_t w3 = bind_check(1);
+        const uint64_t w4 = bind_check(1);
+
+        auto rw = d3d.create_rw_image(64, 8, VK_FORMAT_R16G16B16A16_SFLOAT);
+        d3d.set_storage_image(0, rw);
+        const uint64_t w5 = bind_check(0);
+
+        d3d.destroy(rw);
+        const uint64_t w6 = bind_check(1);
+
+        onr::d3d12_note_list_released(cl);
+        onr::d3d12_note_allocator_released(ca);
+        cl->Release();
+        ca->Release();
+        if (slot_mismatch || w1 != 1 || w2 != 1 || w3 != 2 || w4 != 2 || w5 != 3 || w6 != 4) {
+            std::fprintf(stderr, "FAIL: Opt #3 sampled_table_writes sequence=%llu,%llu,%llu,%llu,%llu,%llu (expected 1,1,2,2,3,4)\n",
+                         (unsigned long long)w1, (unsigned long long)w2, (unsigned long long)w3,
+                         (unsigned long long)w4, (unsigned long long)w5, (unsigned long long)w6);
+            return 1;
+        }
+        std::printf("[PASS] Opt #3 D3D12 unified table (kSlotStride=30) & table_gen_ cache (writes: 1,1,2,2,3,4)\n");
+
+        // Opt #4: ACO partial root constants + uses_set0 / bound_rc61_ skip + 0-ULP readback + LLPC switch
+        auto k_clr = d3d.load(spv_dir + "/clear_range.spv");
+        auto k_lane = d3d.load(spv_dir + "/selftest.spv");
+        auto k_tex = d3d.load(spv_dir + "/selftest_tex.spv");
+        d3d.set_compiler(false);
+        auto k_clr_llpc = d3d.load(spv_dir + "/clear_range.spv");
+        d3d.set_compiler(true);
+        if (!k_clr.aco || !k_lane.aco || !k_tex.aco || k_clr.uses_set0 || k_lane.uses_set0 || !k_tex.uses_set0) {
+            std::fprintf(stderr, "FAIL: Opt #4 unexpected ACO kernel metadata (aco=%d/%d/%d uses_set0=%d/%d/%d push_dw=%u/%u/%u)\n",
+                         int(k_clr.aco), int(k_lane.aco), int(k_tex.aco),
+                         int(k_clr.uses_set0), int(k_lane.uses_set0), int(k_tex.uses_set0),
+                         k_clr.push_dwords, k_lane.push_dwords, k_tex.push_dwords);
+            return 1;
+        }
+        auto b_clr = d3d.create(4096);
+        auto b_lane = d3d.create(128 * 4);
+        auto b_src = d3d.create(512 * 8 + 65536);
+        auto b_dst1 = d3d.create(512 * 8);
+        auto b_dst2 = d3d.create(512 * 8);
+        std::vector<uint16_t> pixels(512 * 4);
+        for (unsigned i = 0; i < pixels.size(); ++i) pixels[i] = uint16_t(0x3400 + i);
+        d3d.upload(b_src, pixels.data(), pixels.size() * 2);
+        auto img = d3d.alias_image(b_src, 64, 8, VK_FORMAT_R16G16B16A16_SFLOAT, 8);
+        d3d.set_texture(3, img, d3d.sampler(true, true));
+
+        struct { uint64_t dst; uint32_t bytes, value; } cp{b_clr.addr, 4096, 0xCAFEBABEu};
+        struct { uint64_t dst; uint32_t k, mid[57], last; } pc{};
+        pc.dst = b_lane.addr; pc.k = 17; pc.last = 0x9876;
+        for (unsigned i = 0; i < 57; ++i) pc.mid[i] = i * 31;
+        struct { uint64_t dst; int32_t size[2]; uint32_t slot; } tp1{b_dst1.addr, {64, 8}, 3}, tp2{b_dst2.addr, {64, 8}, 3};
+
+        onr::D3dTestAccess::reset_counters(d3d);
+        d3d.begin_own();
+        d3d.dispatch(k_clr, &cp, sizeof cp, 4);
+        const uint64_t dw_clr = onr::D3dTestAccess::root_const_dwords(d3d);
+        const uint64_t rc61_clr = onr::D3dTestAccess::rc61_writes(d3d);
+        d3d.dispatch(k_lane, &pc, 244, 2);
+        d3d.dispatch(k_tex, &tp1, 20, 8);
+        const uint64_t rc61_tex1 = onr::D3dTestAccess::rc61_writes(d3d);
+        d3d.dispatch(k_tex, &tp2, 20, 8);
+        const uint64_t rc61_tex2 = onr::D3dTestAccess::rc61_writes(d3d);
+        d3d.dispatch(k_clr_llpc, &cp, sizeof cp, 4);
+        const uint64_t rc61_llpc = onr::D3dTestAccess::rc61_writes(d3d);
+        d3d.dispatch(k_tex, &tp2, 20, 8);
+        const uint64_t rc61_after_llpc = onr::D3dTestAccess::rc61_writes(d3d);
+        d3d.submit_own();
+
+        if (dw_clr != std::max<uint32_t>(k_clr.push_dwords, 4u) || rc61_clr != 0 ||
+            rc61_tex1 != 1 || rc61_tex2 != 1 || rc61_llpc != 2 || rc61_after_llpc != 2) {
+            std::fprintf(stderr, "FAIL: Opt #4 root const stats dw_clr=%llu rc61=%llu,%llu,%llu,%llu,%llu\n",
+                         (unsigned long long)dw_clr, (unsigned long long)rc61_clr, (unsigned long long)rc61_tex1,
+                         (unsigned long long)rc61_tex2, (unsigned long long)rc61_llpc, (unsigned long long)rc61_after_llpc);
+            return 1;
+        }
+        std::vector<uint32_t> got_clr(1024);
+        d3d.download(b_clr, got_clr.data(), 4096);
+        for (auto v : got_clr) if (v != cp.value) { std::fprintf(stderr, "FAIL: Opt #4 clear_range mismatch\n"); return 1; }
+        uint32_t got_lane[128]{};
+        d3d.download(b_lane, got_lane, sizeof got_lane);
+        for (unsigned i = 0; i < 128; ++i)
+            if (got_lane[i] != 17 * i + pc.mid[i % 57] + pc.last + 2 * 65536) { std::fprintf(stderr, "FAIL: Opt #4 selftest mismatch\n"); return 1; }
+        std::vector<uint16_t> rb1(pixels.size()), rb2(pixels.size());
+        d3d.download(b_dst1, rb1.data(), rb1.size() * 2);
+        d3d.download(b_dst2, rb2.data(), rb2.size() * 2);
+        if (rb1 != pixels || rb2 != pixels) { std::fprintf(stderr, "FAIL: Opt #4 selftest_tex unified table mismatch\n"); return 1; }
+
+        // Microbenchmark: 200 steady-state ACO clear_range + selftest_tex dispatches CPU record time
+        LARGE_INTEGER freq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&freq);
+        onr::D3dTestAccess::reset_counters(d3d);
+        QueryPerformanceCounter(&t0);
+        d3d.begin_own();
+        for (int i = 0; i < 100; ++i) {
+            d3d.dispatch(k_clr, &cp, sizeof cp, 4);
+            d3d.dispatch(k_tex, &tp1, 20, 8);
+        }
+        QueryPerformanceCounter(&t1);
+        d3d.submit_own();
+        const double rec_us = double(t1.QuadPart - t0.QuadPart) * 1e6 / double(freq.QuadPart);
+        std::printf("[PASS] Opt #4 ACO partial root consts: clear=%u dw (rc61=0), tex=5 dw (rc61 cached across ACO+LLPC), 0-ULP (200 rec: %.1f us, dw=%llu, rc61=%llu)\n",
+                    k_clr.push_dwords, rec_us,
+                    (unsigned long long)onr::D3dTestAccess::root_const_dwords(d3d),
+                    (unsigned long long)onr::D3dTestAccess::rc61_writes(d3d));
+
+        d3d.destroy(img);
+        d3d.destroy(b_src); d3d.destroy(b_dst1); d3d.destroy(b_dst2);
+        d3d.destroy(b_clr); d3d.destroy(b_lane);
+        d3d.destroy(k_clr); d3d.destroy(k_lane); d3d.destroy(k_tex); d3d.destroy(k_clr_llpc);
+    }
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: test_six_lossless_optimizations exception: %s\n", e.what());
+    return 1;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -12713,6 +13267,7 @@ int main() {
     }
     if (test_batch1_perf_audit_fixes() != 0) return 1;
     if (test_batch2_perf_audit_fixes() != 0) return 1;
+    if (test_six_lossless_optimizations() != 0) return 1;
     if (test_wine_radv_spoof_classifier() != 0) return 1;
     if (test_radv_aco_set_wave() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");

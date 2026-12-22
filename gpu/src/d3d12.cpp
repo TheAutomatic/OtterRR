@@ -613,9 +613,16 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
         qrb_ = buffer(dev_, uint64_t(kSlots) * kSlotQueries * 8, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
         // The ELFs read set 0 at the low 32 bits in its user data entry with the high bits of their own code address,
         // 32 bytes a view: the convention the driver's own descriptor tables follow, so a shader-visible heap fits.
-        // Each recording slot owns kSlotViews (18) + kTableViews (12) + kAcoTableViews (16) descriptors so its
+        // Each recording slot owns kSlotViews (18) + kTableViews (12) descriptors so its
         // unified 336 B set 0 table (b0@0, b1@256, b2@320) is snapshotted per recording and never overwritten
         // in place by a later resize(), set_texture(), or set_storage_image().
+        table_gen_ = 1;
+        std::fill_n(slot_table_gen_, kSlots + kOverflowDescSlots, 0ull);
+#ifdef OPENRR_TEST_HOOKS
+        sampled_table_writes_ = 0;
+        root_const_dwords_ = 0;
+        rc61_writes_ = 0;
+#endif
         if (dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) == 32) {
             D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, (kSlots + kOverflowDescSlots) * kSlotStride,
                                           D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -883,13 +890,17 @@ uint64_t D3dDevice::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) try {
         const uint64_t base_desc = uint64_t(desc_slot_) * kSlotStride * 32;
         desc_lo_ = uint32_t(heap_gpu_ + base_desc);
         table_lo_ = desc_lo_ + kSlotViews * 32;
-        aco_table_lo_ = table_lo_ + kTableViews * 32;
         // CPU descriptor handles can be opaque under third-party hooks.
-        if (srd_ok_) write_sampled_tables(base_desc);
+        if (srd_ok_ && slot_table_gen_[desc_slot_] != table_gen_) {
+            write_sampled_tables(base_desc);
+            slot_table_gen_[desc_slot_] = table_gen_;
+        }
     } else {
-        desc_lo_ = table_lo_ = aco_table_lo_ = 0;
+        desc_lo_ = table_lo_ = 0;
     }
     bound_ = nullptr;
+    bound_rc61_valid_ = false;
+    bound_rc61_ = 0;
     dirty_ = false;
     cl_->SetComputeRootSignature(rs_);
     return current_serial_;
@@ -919,6 +930,8 @@ void D3dDevice::unbind() {
     cur_ring_map_ = nullptr;
     cl_ = nullptr;
     bound_ = nullptr;
+    bound_rc61_valid_ = false;
+    bound_rc61_ = 0;
 }
 
 bool D3dDevice::read_stamps(uint32_t slot, std::vector<uint64_t>& ts) {
@@ -1054,14 +1067,14 @@ void D3dDevice::staged(const Buffer& b, uint64_t off, uint64_t size, const void*
     cl_->ResourceBarrier(1, &t);
 }
 
-void D3dDevice::fill(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) {
+void D3dDevice::fill_impl(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value, bool sync) {
     if (!size) return;
     const uint64_t at = (ring_off_ + 255) & ~uint64_t(255);
     if ((!batch_ && size <= 256 && at + size <= ring_end_) || !clear_range_.pso) {
         staged(b, off, size, nullptr, value, true);
         return;
     }
-    if (dirty_) barrier();
+    if (sync && dirty_) barrier();
     constexpr uint64_t kMaxChunk = 65534ull * 256 * 4;
     for (uint64_t done = 0; done < size;) {
         const uint64_t chunk = std::min<uint64_t>(size - done, kMaxChunk);
@@ -1070,7 +1083,15 @@ void D3dDevice::fill(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint3
         dispatch(clear_range_, &pc, sizeof pc, groups);
         done += chunk;
     }
-    barrier();
+    if (sync) barrier();
+}
+
+void D3dDevice::fill(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) {
+    fill_impl(b, off, size, value, true);
+}
+
+void D3dDevice::fill_async(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) {
+    fill_impl(b, off, size, value, false);
 }
 
 void D3dDevice::update(const Buffer& b, VkDeviceSize off, VkDeviceSize size, const void* data) { staged(b, off, size, data, 0, false); }
@@ -1377,6 +1398,8 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
             if (FAILED(hr)) { release(pso); check(hr, "ACO CreateComputePipelineFromElf"); }
             pal::require(pso != nullptr, "ACO import returned no pipeline");
             k.pso = pso; k.aco = true;
+            k.uses_set0 = (record.set0 >= 0);
+            k.push_dwords = uint8_t((record.push_bytes + 3) / 4);
             log_compiler("compiler=ACO record=" + path_to_u8(root / (key + ".nrp")) + " code=" + hex(record.code_hash) +
                          " rsrc1=" + hex(record.rsrc1) + " scratch=" + std::to_string(record.scratch_bytes) +
                          " manifest=" + path_to_u8(root / "manifest.json") +
@@ -1428,14 +1451,44 @@ void D3dDevice::destroy(Kernel& k) {
 void D3dDevice::bind_kernel(const Kernel& k, const void* push, uint32_t push_size) {
     if (!cl_) throw std::runtime_error("D3dDevice: recording outside bind()");
     if (bound_ != &k) cl_->SetPipelineState(static_cast<ID3D12PipelineState*>(k.pso)), bound_ = &k;
-    uint32_t rc[kRootDwords];
+    const uint32_t tbl = k.views ? desc_lo_ : table_lo_;
     if (k.aco) {
         if (push_size > kMaxPushBytes) throw std::runtime_error("ACO push constants past 244 bytes");
-        memset(rc, 0, sizeof rc);
-        if (push_size) memcpy(rc, push, push_size);
-    } else root_constants(push, push_size, rc);
-    rc[61] = k.views ? desc_lo_ : k.aco ? aco_table_lo_ : table_lo_;
+        const uint32_t need = std::max<uint32_t>(k.push_dwords, (push_size + 3u) / 4u);
+        if (need) {
+            if (push && push_size >= need * 4u && (reinterpret_cast<uintptr_t>(push) & 3u) == 0) {
+                cl_->SetComputeRoot32BitConstants(0, need, push, 0);
+            } else {
+                uint32_t rc[kMaxPushBytes / 4];
+                memset(rc, 0, need * 4u);
+                if (push && push_size) memcpy(rc, push, push_size);
+                cl_->SetComputeRoot32BitConstants(0, need, rc, 0);
+            }
+#ifdef OPENRR_TEST_HOOKS
+            root_const_dwords_ += need;
+#endif
+        }
+        if (k.uses_set0 && (!bound_rc61_valid_ || bound_rc61_ != tbl)) {
+            cl_->SetComputeRoot32BitConstant(0, tbl, 61);
+            bound_rc61_ = tbl;
+            bound_rc61_valid_ = true;
+#ifdef OPENRR_TEST_HOOKS
+            ++rc61_writes_;
+            ++root_const_dwords_;
+#endif
+        }
+        return;
+    }
+    uint32_t rc[kRootDwords];
+    root_constants(push, push_size, rc);
+    rc[61] = tbl;
     cl_->SetComputeRoot32BitConstants(0, kRootDwords, rc, 0);
+    bound_rc61_ = tbl;
+    bound_rc61_valid_ = true;
+#ifdef OPENRR_TEST_HOOKS
+    root_const_dwords_ += kRootDwords;
+    ++rc61_writes_;
+#endif
 }
 
 void D3dDevice::dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
@@ -1544,6 +1597,7 @@ bool D3dDevice::init_sampler(std::string& why) {
     }
     memcpy(tex_smp_, d[0] + 32, 16);
     srd_ok_ = true;
+    ++table_gen_;
     return true;
 }
 
@@ -1572,15 +1626,14 @@ void D3dDevice::write_sampled_tables(uint64_t base_desc) {
         }
     };
     // Unified LLPC & RADV/ACO layout: binding 0 (tex[8]) @ 0, binding 1 (uav[2]) @ 256, binding 2 (smp) @ 320
-    auto write_table = [&](uint8_t* dst) {
-        for (unsigned i = 0; i < 8; ++i) write_srv(dst + i * 32, i);
-        for (unsigned i = 0; i < 2; ++i) write_uav(dst + 256 + i * 32, i);
-        memcpy(dst + 320, tex_smp_, 16);
-    };
-    write_table(reinterpret_cast<uint8_t*>(heap_cpu_ + base_desc + kSlotViews * 32));
-    auto* aco = reinterpret_cast<uint8_t*>(heap_cpu_ + base_desc + (kSlotViews + kTableViews) * 32);
-    memset(aco, 0, kAcoTableViews * 32);
-    write_table(aco);
+    auto* dst = reinterpret_cast<uint8_t*>(heap_cpu_ + base_desc + kSlotViews * 32);
+    for (unsigned i = 0; i < 8; ++i) write_srv(dst + i * 32, i);
+    for (unsigned i = 0; i < 2; ++i) write_uav(dst + 256 + i * 32, i);
+    memcpy(dst + 320, tex_smp_, 16);
+    memset(dst + 336, 0, kTableViews * 32 - 336);
+#ifdef OPENRR_TEST_HOOKS
+    ++sampled_table_writes_;
+#endif
 }
 
 static DXGI_FORMAT rw_dxgi_format(VkFormat fmt) {
@@ -1703,8 +1756,10 @@ void D3dDevice::destroy(Image& i) {
     const uint64_t id = uint64_t(reinterpret_cast<uintptr_t>(i.img));
     if (i.res) {
         auto* r = static_cast<ID3D12Resource*>(i.res);
-        for (auto& v : rw_srv_) if (v.res == r) v = {};
-        for (auto& v : rw_uav_) if (v.res == r) v = {};
+        bool changed = false;
+        for (auto& v : rw_srv_) if (v.res == r) { v = {}; changed = true; }
+        for (auto& v : rw_uav_) if (v.res == r) { v = {}; changed = true; }
+        if (changed) ++table_gen_;
         if (i.alloc_bytes) bytes_ -= std::min(bytes_, i.alloc_bytes);
         bury(r);
     } else {
@@ -1733,7 +1788,11 @@ void D3dDevice::set_texture(uint32_t slot, const Image& i, VkSampler s) {
         memcpy(tex_table_[slot], it->second.data(), 48);
         memcpy(tex_smp_, it->second.data() + 32, 16);
     }
-    if (cl_ && heap_) write_sampled_tables(uint64_t(desc_slot_) * kSlotStride * 32);
+    ++table_gen_;
+    if (cl_ && heap_ && srd_ok_) {
+        write_sampled_tables(uint64_t(desc_slot_) * kSlotStride * 32);
+        slot_table_gen_[desc_slot_] = table_gen_;
+    }
 }
 
 void D3dDevice::set_storage_image(uint32_t slot, const Image& i) {
@@ -1741,7 +1800,11 @@ void D3dDevice::set_storage_image(uint32_t slot, const Image& i) {
     auto* r = static_cast<ID3D12Resource*>(i.res);
     if (rw_uav_[slot].res == r && rw_uav_[slot].fmt == i.dxgi_fmt) return;
     rw_uav_[slot] = {r, i.dxgi_fmt};
-    if (cl_ && heap_) write_sampled_tables(uint64_t(desc_slot_) * kSlotStride * 32);
+    ++table_gen_;
+    if (cl_ && heap_ && srd_ok_) {
+        write_sampled_tables(uint64_t(desc_slot_) * kSlotStride * 32);
+        slot_table_gen_[desc_slot_] = table_gen_;
+    }
 }
 
 void D3dDevice::transition_rw_image(Image& i, bool for_write) {
