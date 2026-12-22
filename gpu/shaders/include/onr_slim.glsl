@@ -195,6 +195,10 @@ f16vec3 slim_upsample_below_dfn(uint64_t below_addr, ivec2 p, ivec2 lo_size) {
         (acc_)[2 * k_ + 1] = a1_; \
     } }
 
+#if defined(ONR_GFX11) && ONR_GFX11 && defined(DEC_LF) && DEC_LF
+#error "DEC_LF is not supported on ONR_GFX11 (SLIM_DEC_FUSE_TILE_LF_RO_PRE assumes linear row order)"
+#endif
+
 #define SLIM_DEC_FUSE_TILE_LF_RO_PRE(up_b_, sk_b_, s_skip_f_, lf_addr_, o00_, o01_, o10_, o11_, pstep_, f_, g_, n_, out_b_) { \
     float acc_[8]; \
     [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \

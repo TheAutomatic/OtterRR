@@ -421,6 +421,81 @@ class PackageReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Forbidden test/override strings"):
                     package_release.validate_stage(stage)
 
+    def test_gfx11_shader_allow_and_exclude_rules(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = _build_valid_stage(root, shader_count=94)
+            spv_dir = stage / "OtterRR" / "shaders"
+            gfx_dir = stage / "OtterRR" / "shaders-gfx11"
+
+            allowed_gfx11 = [
+                "dec_up_32_64_64_f_hfa_lt.spv",
+                "enc_slim_1p_4w_shqk_lt.spv",
+                "dec_l2_1p_2w_lt.spv",
+                "enc_stage_160_256_160_f_relu_lt.spv",
+            ]
+            excluded_gfx11 = [
+                "enc0_attr_f_k32steady_lt.spv",
+                "dec_up_32_64_64_f_hfa_relu_lt.spv",
+                "enc0_stage_32_64_f_relu_lt.spv",
+            ]
+
+            extra_records = {}
+            for i, name in enumerate(allowed_gfx11 + excluded_gfx11, start=1000):
+                spv = struct.pack("<5I", 0x07230203, 0x00010300, 0, 10 + i, 0) + struct.pack("<I", i)
+                (spv_dir / name).write_bytes(spv)
+                if name in allowed_gfx11:
+                    (gfx_dir / name).write_bytes(spv)
+                key = f"{fnv(spv):016x}"
+                nrp_body = bytearray(104)
+                struct.pack_into("<8sQQ", nrp_body, 0, b"NRPAL002", int(key, 16), 0x1234 + i)
+                extra_records[key] = (
+                    bytes(nrp_body),
+                    {
+                        "spv": name,
+                        "spv_hash": key,
+                        "code_hash": f"{0x1234 + i:016x}",
+                        "workgroup": [8, 8, 1],
+                        "layout": "sampled",
+                        "record": f"{key}.nrp",
+                        "record_sha256": hashlib.sha256(nrp_body).hexdigest(),
+                    },
+                )
+
+            for tgt in package_release.ACO_TARGETS:
+                pkg = stage / "OtterRR" / "aco" / tgt / "openrr-d3d12-v1"
+                mani = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
+                for key, (nrp_bytes, row) in extra_records.items():
+                    (pkg / row["record"]).write_bytes(nrp_bytes)
+                    mani["records"][key] = row
+                mani_bytes = json.dumps(mani, indent=2).encode("utf-8")
+                (pkg / "manifest.json").write_bytes(mani_bytes)
+                idx_mpk = {k: mani[k] for k in ("schema", "target", "layout_version", "wave_size", "layout_push_bytes", "mesa_commit", "patch_version")}
+                idx_mpk["manifest_hash"] = fnv(mani_bytes)
+                idx_mpk["records"] = {
+                    k: {f: r[f] for f in ("spv_hash", "code_hash", "workgroup", "layout", "record")}
+                    for k, r in mani["records"].items()
+                }
+                (pkg / "manifest.msgpack").write_bytes(msgpack(idx_mpk))
+
+            # Allowed gfx11 shaders present and RDNA4-only shaders excluded -> valid.
+            package_release.validate_stage(stage)
+
+            # Dropping any expected gfx11 shader must fail validation.
+            for name in allowed_gfx11:
+                saved = (gfx_dir / name).read_bytes()
+                (gfx_dir / name).unlink()
+                with self.subTest(missing=name), self.assertRaisesRegex(RuntimeError, "Shader filename set mismatch"):
+                    package_release.validate_stage(stage)
+                (gfx_dir / name).write_bytes(saved)
+
+            # Placing any excluded RDNA4-only shader into shaders-gfx11/ must fail validation.
+            for name in excluded_gfx11:
+                (gfx_dir / name).write_bytes((spv_dir / name).read_bytes())
+                with self.subTest(unexpected=name), self.assertRaisesRegex(RuntimeError, "Shader filename set mismatch"):
+                    package_release.validate_stage(stage)
+                (gfx_dir / name).unlink()
+
     def test_default_archive_name_drops_optiscaler_suffix(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -369,6 +369,8 @@ public:
     static bool v2_k32_steady_env_enabled();
     static bool v2_l1_qk_env_enabled();
     static std::vector<std::string> v2_required_stems(bool direct_guides = false, const std::wstring& bundled_v2_path = L"", bool bundled_a_pp = false, bool gfx11 = false);
+    // Validate and expand a W2 HeadFA probability bias table (8192 halfs: head 0 stores 4096 OCP E4M3FN(256*P) bytes) to FP16 for gfx11.
+    static bool expand_gfx11_headfa_prob_table(const H16& bias, H16& out, float* out_min_sum = nullptr, float* out_max_sum = nullptr);
     void set_diag_log_cb(std::function<void(const char*)> cb) { diag_log_cb_ = std::move(cb); }
 
 private:

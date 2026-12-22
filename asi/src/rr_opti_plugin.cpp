@@ -396,11 +396,12 @@ struct TabState {
             is_existing_file(openrr::u8::text(shader_dir / L"dec_up_64_64_96_f_hfa_lt.spv")) &&
             is_existing_file(openrr::u8::text(shader_dir / L"dec_dfn_64_64_f_hfa_lt.spv"));
         if (!hfa_spvs) {
+            const char* shader_subdir = st.gfx11_shaders ? "OtterRR\\shaders-gfx11" : "OtterRR\\shaders";
             preset_probe.balanced_ok = false;
             preset_probe.performance_ok = false;
             preset_probe.v2_ok = false;
-            preset_probe.reason = "4-Dec HeadFA shaders missing in OtterRR\\shaders";
-            preset_probe.v2_reason = "RDNA4 v2 shaders missing in OtterRR\\shaders";
+            preset_probe.reason = std::string("4-Dec HeadFA shaders missing in ") + shader_subdir;
+            preset_probe.v2_reason = std::string("v2 shaders missing in ") + shader_subdir;
             return;
         }
 

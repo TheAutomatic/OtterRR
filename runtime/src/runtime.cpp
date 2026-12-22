@@ -869,9 +869,12 @@ void build_network(Ctx* c) {
 
                 // Ultra Performance: pair bundled ultra_perf.onrslim1 (or ONR_RR_L1_SLIM_WEIGHTS override)
                 // on top of performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (DL=3).
-                // Enabled by default on RDNA3 when slim SPVs are present; set ONR_RR_GFX11_SLIM=0 to force compat fallback.
+#ifdef OPENRR_TEST_HOOKS
                 const char* slim_opt = std::getenv("ONR_RR_GFX11_SLIM");
                 const bool allow_slim = !c->gfx11_shaders || !slim_opt || std::strcmp(slim_opt, "0") != 0;
+#else
+                const bool allow_slim = true;
+#endif
                 if (req_p == ONR_RR_PRESET_ULTRA_PERFORMANCE && allow_slim &&
                     hfa4_spvs_present(c->shader_dir) && slim_spvs_present(c->shader_dir)) {
                     const bool env_slim = slim_env_requested();
@@ -5070,9 +5073,11 @@ extern "C" int32_t OnrRrGetFp8(void* context) {
     return 1;
 }
 
-// Linked into the ASI only. Share the selected shader family with its menu.
-bool otter_uses_gfx11(void* context) {
-    return context && static_cast<Ctx*>(context)->gfx11_shaders;
+extern "C" int32_t OnrRrUsesGfx11Shaders(void* context) {
+    if (!context) return 0;
+    auto* c = static_cast<Ctx*>(context);
+    std::lock_guard l(c->m);
+    return c->gfx11_shaders ? 1 : 0;
 }
 
 extern "C" int32_t OnrRrGetActivePreset(void* context, uint32_t* active_preset, uint32_t* patch_applied,

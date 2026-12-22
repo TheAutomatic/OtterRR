@@ -404,20 +404,9 @@ void Engine::upload_stage(const StageWeights& s, StageBufs& b, bool pack_fp8) {
     // Head 0 of both W2 decoders stores OCP E4M3FN(256 * P) in the first
     // 4096 bytes of its 8192-byte slot. Keep head 1 and the source immutable.
     if (!pack_fp8 && headfa_4dec_ && (&b == &dec0_[1] || &b == &dec1_[1])) {
-        H16 expanded = s.b.bias;
-        const auto* raw = reinterpret_cast<const uint8_t*>(s.b.bias.data());
-        float min_sum = 64.f, max_sum = 0.f;
-        for (size_t row = 0; row < 64; ++row) {
-            float sum = 0.f;
-            for (size_t i = row * 64; i < (row + 1) * 64; ++i) {
-                const unsigned e = (raw[i] >> 3) & 15, m = raw[i] & 7;
-                const float prob = std::ldexp(float(e ? 8 + m : m), e ? int(e) - 18 : -17);
-                expanded[i] = f2h(prob);
-                sum += prob;
-            }
-            min_sum = std::min(min_sum, sum);
-            max_sum = std::max(max_sum, sum);
-        }
+        H16 expanded;
+        float min_sum = 0.f, max_sum = 0.f;
+        expand_gfx11_headfa_prob_table(s.b.bias, expanded, &min_sum, &max_sum);
         diag_log("gfx11 W2 HeadFA decoder %d row sums %.5f..%.5f", int(&b == &dec1_[1]), min_sum, max_sum);
         U(b.bias, expanded);
     } else U(b.bias, s.b.bias);
@@ -478,10 +467,9 @@ bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w_in, bool pack_fp8
     const Weights& w = *w_ptr;
     w_ = w_ptr;
     if (!pack_fp8 && headfa_4dec_) {
+        H16 probe_out;
         for (const auto* stage : {&w.dec0[1], &w.dec1[1]}) {
-            const auto& bias = stage->b.bias;
-            const auto* raw = reinterpret_cast<const uint8_t*>(bias.data());
-            if (bias.size() != 8192 || std::any_of(raw, raw + 4096, [](uint8_t v){ return v >= 0x7f && v != 0x80; })) {
+            if (!expand_gfx11_headfa_prob_table(stage->b.bias, probe_out)) {
                 last_init_error_ = "Invalid gfx11 W2 HeadFA probability table";
                 return false;
             }
@@ -3318,7 +3306,7 @@ std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std
     if (v2_dec0_half_env_enabled()) {
         add_unique(v2_dec0_hid_env() == 64u ? "dec0_half_1p_4w_h64" : "dec0_half_1p_4w_h96");
     }
-    if (v2_k32_steady_env_enabled()) {
+    if (!gfx11 && v2_k32_steady_env_enabled()) {
         add_unique("enc0_attr_f_k32steady");
         if (direct_guides) add_unique("d3d_enc0_attr_f_k32steady");
     }
@@ -3328,6 +3316,28 @@ std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std
     }
 #endif
     return stems;
+}
+
+bool Engine::expand_gfx11_headfa_prob_table(const H16& bias, H16& out, float* out_min_sum, float* out_max_sum) {
+    if (bias.size() != 8192) return false;
+    const auto* raw = reinterpret_cast<const uint8_t*>(bias.data());
+    if (std::any_of(raw, raw + 4096, [](uint8_t v) { return v >= 0x7f && v != 0x80; })) return false;
+    out = bias;
+    float min_sum = 64.f, max_sum = 0.f;
+    for (size_t row = 0; row < 64; ++row) {
+        float sum = 0.f;
+        for (size_t i = row * 64; i < (row + 1) * 64; ++i) {
+            const unsigned e = (raw[i] >> 3) & 15, m = raw[i] & 7;
+            const float prob = std::ldexp(float(e ? 8 + m : m), e ? int(e) - 18 : -17);
+            out[i] = f2h(prob);
+            sum += prob;
+        }
+        min_sum = std::min(min_sum, sum);
+        max_sum = std::max(max_sum, sum);
+    }
+    if (out_min_sum) *out_min_sum = min_sum;
+    if (out_max_sum) *out_max_sum = max_sum;
+    return true;
 }
 
 bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {

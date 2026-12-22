@@ -168,6 +168,7 @@ EXPORTS
     OnrRrGetGpuTiming
     OnrRrGetDirectStatus
     OnrRrIsCaptureBusy
+    OnrRrUsesGfx11Shaders
     OnrRrDiagnostic
     OnrRrNotifyD3d12ListReset
     OnrRrNotifyD3d12ListReleased
