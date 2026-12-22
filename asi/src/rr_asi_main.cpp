@@ -21,6 +21,7 @@
 #include "rr_pe_watchdog.hpp"
 #include "camera_and_sl.hpp"
 #include "opennr_rr_api.h"
+bool otter_uses_gfx11(void* context);
 #include "opennr_rr/d3d12.hpp"
 #include "opennr_rr/vk.hpp"
 #include "opennr_rr/engine.hpp"
@@ -2409,6 +2410,7 @@ void update_status_from_context(const RrContext& ctx) {
     st.state = info.state;
     st.backend = info.backend;
     st.fast_mode = uint32_t(OnrRrGetFastMode(ctx.runtime_ctx));
+    st.gfx11_shaders = otter_uses_gfx11(ctx.runtime_ctx);
     {
         uint32_t ap = 0, pa = 0, ha = 0;
         char pnote[128]{};

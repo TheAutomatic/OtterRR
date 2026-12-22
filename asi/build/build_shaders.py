@@ -102,6 +102,7 @@ def main():
                       "W2_96UP=1", "LT_ATTR_RCP=1", "LT_POST_EXPO=1", "LT_ATTR_E8=1",
                       "LT_ATTR_K32=1", "LT_EMB_K32=1"}
         lt_defs = {k: [x for x in v if x not in strip_defs] for k, v in lt_defs.items()}
+        hfa_defs = {k: [x for x in v if x not in strip_defs] for k, v in hfa_defs.items()}
         lx_defs = {k: [x for x in v if x not in strip_defs] for k, v in lx_defs.items()}
     plain_runtime, flow_kernels = parse_shader_lists(gpu_dir)
 
@@ -122,21 +123,20 @@ def main():
         name = os.path.splitext(os.path.basename(src))[0]
 
         if name in ("enc_slim_1p_4w", "dec_slim_1p_4w", "dec0_half_1p_4w", "enc_l2_1p", "dec_l2_1p", "enc_l3_1p", "dec_l3_1p"):
-            if not gfx11:
-                if name == "dec_slim_1p_4w":
-                    lite_spv(f"{name}_nolf", src, ["-DDEC_LF=0"])
-                    lite_spv(f"{name}_nolf_shqk", src, ["-DDEC_LF=0", "-DSLIM_SHQK=1"])
-                elif name == "enc_slim_1p_4w":
-                    lite_spv(name, src, [])
-                    lite_spv(f"{name}_shqk", src, ["-DSLIM_SHQK=1"])
-                elif name == "dec0_half_1p_4w":
-                    lite_spv(f"{name}_h96", src, ["-DDEC0_HID=96u"])
-                    lite_spv(f"{name}_h64", src, ["-DDEC0_HID=64u"])
-                elif name in ("enc_l2_1p", "dec_l2_1p"):
-                    lite_spv(f"{name}_1w", src, ["-DWIN_PER_WAVE=1"])
-                    lite_spv(f"{name}_2w", src, ["-DWIN_PER_WAVE=2"])
-                elif name in ("enc_l3_1p", "dec_l3_1p"):
-                    lite_spv(f"{name}_1w", src, [])
+            if name == "dec_slim_1p_4w":
+                lite_spv(f"{name}_nolf", src, ["-DDEC_LF=0"])
+                lite_spv(f"{name}_nolf_shqk", src, ["-DDEC_LF=0", "-DSLIM_SHQK=1"])
+            elif name == "enc_slim_1p_4w":
+                lite_spv(name, src, [])
+                lite_spv(f"{name}_shqk", src, ["-DSLIM_SHQK=1"])
+            elif name == "dec0_half_1p_4w":
+                lite_spv(f"{name}_h96", src, ["-DDEC0_HID=96u"])
+                lite_spv(f"{name}_h64", src, ["-DDEC0_HID=64u"])
+            elif name in ("enc_l2_1p", "dec_l2_1p"):
+                lite_spv(f"{name}_1w", src, ["-DWIN_PER_WAVE=1"])
+                lite_spv(f"{name}_2w", src, ["-DWIN_PER_WAVE=2"])
+            elif name in ("enc_l3_1p", "dec_l3_1p"):
+                lite_spv(f"{name}_1w", src, [])
             continue
 
         if name in lt_defs:
@@ -157,7 +157,7 @@ def main():
                 lite_spv(f"d3d_{name}", src, ["-DD3D_TEX=1", "-DD3D_UAV=1"] + ltd)
             else:
                 lite_spv(f"{name}_f", src, ["-DENC_F32=1"] + ltd)
-                if not gfx11 and name in ("enc_stage_96_128_128", "enc_stage_160_256_160", "enc_stage_160_256_0", "dec_up_160_256_160", "dec_dfn_160_256"):
+                if name in ("enc_stage_96_128_128", "enc_stage_160_256_160", "enc_stage_160_256_0", "dec_up_160_256_160", "dec_dfn_160_256"):
                     lite_spv(f"{name}_f_relu", src, ["-DENC_F32=1", "-DLT_RELU=1"] + ltd)
                 if name == "enc0_stage_32_64":
                     lite_spv(f"{name}_f_w", src, ["-DENC_F32=1", "-DATTR_WIDE=1"] + ltd)
@@ -171,10 +171,10 @@ def main():
                     fw = 1 if slot > 0 else 0
                     lite_spv(f"{name}_fl", src, ["-DENC_F32=1", "-DFLOW=1", f"-DFLOW_SLOT={slot}", f"-DFLOW_WAIT={fw}"] + ltd)
 
-        if not gfx11 and name in hfa_defs:
+        if name in hfa_defs:
             hfad = [f"-D{x}" for x in hfa_defs[name]]
             lite_spv(f"{name}_f_hfa", src, ["-DENC_F32=1"] + hfad)
-            if name in ("dec_up_32_64_64", "dec_head_32_64"):
+            if not gfx11 and name in ("dec_up_32_64_64", "dec_head_32_64"):
                 lite_spv(f"{name}_f_hfa_relu", src, ["-DENC_F32=1", "-DLT_RELU=1"] + hfad)
 
         if name in lx_defs:  # the experimental level: the same kernels again as _lx (as gpu/CMakeLists.txt)
@@ -237,7 +237,7 @@ def main():
 
     def run_job(item):
         name, _, cmd = item
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         if res.returncode != 0:
             raise RuntimeError(f"shader {name} failed:\n{res.stdout}")
 

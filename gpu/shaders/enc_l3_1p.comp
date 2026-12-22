@@ -114,6 +114,7 @@ void main() {
         coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, 96u,  128u, ROW);
         coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, 112u, 128u, ROW);
         MMA(d, dw0, x6) MMA(d, dw1, x7)
+        SLIM_ROWS(d)
 
         f16vec4 o = f16vec4(0.0hf);
         if (hh == 0u && own) {
@@ -188,6 +189,7 @@ void main() {
             MRG_L3_KSTEP(b4, 64u) MRG_L3_KSTEP(b5, 80u)
             MRG_L3_KSTEP(b6, 96u) MRG_L3_KSTEP(b7, 112u)
         }
+        SLIM_ROWS(y0) SLIM_ROWS(y1) SLIM_ROWS(y2)
         ivec2 qp = q0 + ivec2(qx, qy);
         bool own_q = qp.x >= 0 && qp.y >= 0 && qp.x < pc.out_size.x && qp.y < pc.out_size.y;
         if (own_q) {

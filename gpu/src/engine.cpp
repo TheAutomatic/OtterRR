@@ -401,7 +401,26 @@ void Engine::upload_stage(const StageWeights& s, StageBufs& b, bool pack_fp8) {
     U(b.fc1_b, s.b.fc1_b);
     UT8(b.fc2, with_tiles(s.b.fc2, 4 * s.b.C), s.b.fc2);
     U(b.fc2_b, s.b.fc2_b);
-    U(b.bias, s.b.bias);
+    // Head 0 of both W2 decoders stores OCP E4M3FN(256 * P) in the first
+    // 4096 bytes of its 8192-byte slot. Keep head 1 and the source immutable.
+    if (!pack_fp8 && headfa_4dec_ && (&b == &dec0_[1] || &b == &dec1_[1])) {
+        H16 expanded = s.b.bias;
+        const auto* raw = reinterpret_cast<const uint8_t*>(s.b.bias.data());
+        float min_sum = 64.f, max_sum = 0.f;
+        for (size_t row = 0; row < 64; ++row) {
+            float sum = 0.f;
+            for (size_t i = row * 64; i < (row + 1) * 64; ++i) {
+                const unsigned e = (raw[i] >> 3) & 15, m = raw[i] & 7;
+                const float prob = std::ldexp(float(e ? 8 + m : m), e ? int(e) - 18 : -17);
+                expanded[i] = f2h(prob);
+                sum += prob;
+            }
+            min_sum = std::min(min_sum, sum);
+            max_sum = std::max(max_sum, sum);
+        }
+        diag_log("gfx11 W2 HeadFA decoder %d row sums %.5f..%.5f", int(&b == &dec1_[1]), min_sum, max_sum);
+        U(b.bias, expanded);
+    } else U(b.bias, s.b.bias);
     U(b.dfn_w, s.dfn_w);
     U(b.dfn_b, s.dfn_b);
     // the enc1 buffer (its input merge after the merge) and up_w at C <= 64: their e4m3 codes after the fp16 values, for the
@@ -458,6 +477,16 @@ bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w_in, bool pack_fp8
 #endif
     const Weights& w = *w_ptr;
     w_ = w_ptr;
+    if (!pack_fp8 && headfa_4dec_) {
+        for (const auto* stage : {&w.dec0[1], &w.dec1[1]}) {
+            const auto& bias = stage->b.bias;
+            const auto* raw = reinterpret_cast<const uint8_t*>(bias.data());
+            if (bias.size() != 8192 || std::any_of(raw, raw + 4096, [](uint8_t v){ return v >= 0x7f && v != 0x80; })) {
+                last_init_error_ = "Invalid gfx11 W2 HeadFA probability table";
+                return false;
+            }
+        }
+    }
     std::vector<uint8_t> blob;
     std::vector<Buffer*> refs;
     blob.reserve(24ull << 20);
@@ -529,7 +558,7 @@ bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w_in, bool pack_fp8
     v2_scales_.s_skip_dec0 = w.dec0[0].s98;
     v2_scales_.head_k_scale = w.head_k_scale;
     v2_scales_.head_k_tanh = w.head_k_tanh;
-    if (!slim_init_weights()) {
+    if (!slim_init_weights(pack_fp8)) {
         destroy();
         return false;
     }
@@ -2818,7 +2847,7 @@ std::vector<std::string> Engine::slim_required_stems() {
     return {"enc_slim_1p_4w", "dec_slim_1p_4w_nolf"};
 }
 
-bool Engine::slim_init_weights() {
+bool Engine::slim_init_weights(bool pack_fp8) {
     slim_ = {};
     slim_w_ = {};
     slim_wb_ = {};
@@ -2853,9 +2882,39 @@ bool Engine::slim_init_weights() {
         return false;
     }
 
-    std::vector<uint8_t> upload_buf(payload_bytes + 64, 0);
-    if (payload_bytes > 0) {
+    // Preserve the validated disk layout. On gfx11 each tensor starts at
+    // twice its file offset; only matrix weights change element size.
+    const size_t stride = pack_fp8 ? 1 : 2;
+    std::vector<uint8_t> upload_buf(payload_bytes * stride + 64, 0);
+    if (pack_fp8) {
         std::memcpy(upload_buf.data(), sw.payload.data(), payload_bytes);
+    } else {
+        for (const auto& e : sw.entries) {
+            if (e.offset_rel > payload_bytes || e.byte_size > payload_bytes - e.offset_rel) {
+                last_init_error_ = "gfx11 slim tensor outside payload";
+                return false;
+            }
+            auto* dst = upload_buf.data() + e.offset_rel * stride;
+            const auto* src = sw.payload.data() + e.offset_rel;
+            if (e.dtype == kSlimDtypeFP16) {
+                std::memcpy(dst, src, e.byte_size);
+                continue;
+            }
+            if (e.dtype != kSlimDtypeE4M3FN) {
+                last_init_error_ = "Unsupported gfx11 slim tensor type";
+                return false;
+            }
+            for (size_t i = 0; i < e.byte_size; ++i) {
+                const unsigned v = src[i], exp = (v >> 3) & 15, m = v & 7;
+                if ((v & 127) == 127) {
+                    last_init_error_ = "Non-finite gfx11 slim weight";
+                    return false;
+                }
+                const float value = std::ldexp(float(exp ? 8 + m : m), exp ? int(exp) - 10 : -9);
+                const uint16_t h = f2h((v & 128) ? -value : value);
+                std::memcpy(dst + 2 * i, &h, sizeof(h));
+            }
+        }
     }
     slim_wb_ = dev_->create(upload_buf.size());
     dev_->upload(slim_wb_, upload_buf.data(), upload_buf.size());
@@ -2873,7 +2932,7 @@ bool Engine::slim_init_weights() {
             diag_log("%s", last_init_error_.c_str());
             return false;
         }
-        dst = slim_wb_.addr + e->offset_rel;
+        dst = slim_wb_.addr + e->offset_rel * stride;
         return true;
     };
 
@@ -3160,7 +3219,7 @@ bool Engine::v2_k32_steady_env_enabled() { return false; }
 bool Engine::v2_l1_qk_env_enabled() { return false; }
 #endif
 
-std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std::wstring& bundled_v2_path, bool bundled_a_pp) {
+std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std::wstring& bundled_v2_path, bool bundled_a_pp, bool gfx11) {
     std::vector<std::string> stems;
     auto add_unique = [&](const std::string& s) {
         if (std::find(stems.begin(), stems.end(), s) == stems.end()) stems.push_back(s);
@@ -3212,8 +3271,10 @@ std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std
         add_unique("dec_up_160_256_160_f_relu");
         add_unique("dec_dfn_160_256_f_relu");
         add_unique(dec0_hid == 64u ? "dec0_half_1p_4w_h64" : "dec0_half_1p_4w_h96");
-        add_unique("enc0_attr_f_k32steady");
-        if (direct_guides) add_unique("d3d_enc0_attr_f_k32steady");
+        if (!gfx11) {
+            add_unique("enc0_attr_f_k32steady");
+            if (direct_guides) add_unique("d3d_enc0_attr_f_k32steady");
+        }
         add_unique("enc_slim_1p_4w_shqk");
         add_unique("dec_slim_1p_4w_nolf_shqk");
         if (want_hfa_dec0) {
@@ -3393,6 +3454,7 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
         v2_scales_.head_k_scale = hdr.head_k_scale;
         v2_scales_.head_k_tanh = hdr.head_k_tanh;
 
+        const size_t stride = pack_fp8 ? 1u : 2u;
         auto upload_sec = [&](uint64_t off, uint64_t len) -> Buffer {
             std::vector<uint8_t> tmp(size_t(len) + 64u, 0u);
             std::memcpy(tmp.data(), v2w.payload.data() + off, size_t(len));
@@ -3401,13 +3463,56 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
             fixed_.push_back(b);
             return b;
         };
+        auto upload_v2_sec = [&](uint64_t sec_off, uint64_t sec_len, Buffer& out_buf) -> bool {
+            std::vector<uint8_t> tmp(size_t(sec_len) * stride + 64u, 0u);
+            if (pack_fp8) {
+                std::memcpy(tmp.data(), v2w.payload.data() + sec_off, size_t(sec_len));
+            } else {
+                for (const auto& e : v2w.entries) {
+                    if (e.offset_rel < sec_off || e.offset_rel >= sec_off + sec_len) continue;
+                    if (e.byte_size > (sec_off + sec_len) - e.offset_rel) {
+                        last_init_error_ = "[openrr v2] ERROR: gfx11 v2 tensor exceeds section bounds";
+                        diag_log("%s", last_init_error_.c_str());
+                        return false;
+                    }
+                    auto* dst = tmp.data() + (e.offset_rel - sec_off) * stride;
+                    const auto* src = v2w.payload.data() + e.offset_rel;
+                    if (e.dtype == kSlimDtypeFP16) {
+                        std::memcpy(dst, src, size_t(e.byte_size));
+                        continue;
+                    }
+                    if (e.dtype != kSlimDtypeE4M3FN) {
+                        last_init_error_ = "[openrr v2] ERROR: unsupported gfx11 v2 tensor dtype";
+                        diag_log("%s", last_init_error_.c_str());
+                        return false;
+                    }
+                    for (size_t i = 0; i < size_t(e.byte_size); ++i) {
+                        const unsigned v = src[i], exp = (v >> 3) & 15u, m = v & 7u;
+                        if ((v & 127u) == 127u) {
+                            last_init_error_ = "[openrr v2] ERROR: non-finite gfx11 v2 weight";
+                            diag_log("%s", last_init_error_.c_str());
+                            return false;
+                        }
+                        const float value = std::ldexp(float(exp ? 8u + m : m), exp ? int(exp) - 10 : -9);
+                        const uint16_t h = f2h((v & 128u) ? -value : value);
+                        std::memcpy(dst + 2u * i, &h, sizeof(h));
+                    }
+                }
+            }
+            out_buf = dev_->create(tmp.size());
+            dev_->upload(out_buf, tmp.data(), tmp.size());
+            fixed_.push_back(out_buf);
+            return true;
+        };
 
-        // Section 1: K32_STEADY embed weights + independent embed_b_k32steady_
-        embed_w_k32steady_ = upload_sec(kV2SecOffK32Embed, kV2SecBytesK32Embed);
-        embed_b_k32steady_ = upload_sec(kV2SecOffK32EmbedB, kV2SecBytesK32EmbedB);
+        // Section 1: K32_STEADY embed weights + independent embed_b_k32steady_ (FP8 path only)
+        if (pack_fp8) {
+            embed_w_k32steady_ = upload_sec(kV2SecOffK32Embed, kV2SecBytesK32Embed);
+            embed_b_k32steady_ = upload_sec(kV2SecOffK32EmbedB, kV2SecBytesK32EmbedB);
+        }
 
         // Section 2: L1 L1 slim SHQK (28 canonical tensors enc1.*/dec1.*)
-        slim_wb_ = upload_sec(kV2SecOffL1Slim, kV2SecBytesL1Slim);
+        if (!upload_v2_sec(kV2SecOffL1Slim, kV2SecBytesL1Slim, slim_wb_)) return false;
         auto bind_v2_l1 = [&](const char* key, uint64_t& dst) -> bool {
             const OnrSlimDirEntry* e = v2w.find(key);
             if (!e || e->offset_rel < kV2SecOffL1Slim ||
@@ -3416,7 +3521,7 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
                 diag_log("%s", last_init_error_.c_str());
                 return false;
             }
-            dst = slim_wb_.addr + (e->offset_rel - kV2SecOffL1Slim);
+            dst = slim_wb_.addr + (e->offset_rel - kV2SecOffL1Slim) * stride;
             return true;
         };
         bool l1_ok = true;
@@ -3458,18 +3563,18 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
         slim_.profile_tag = v2w.profile_tag;
 
         // Section 3: L2-1P (266,752 B = 133,120 l2e + 133,632 l2d)
-        v2_l2_wb_ = upload_sec(kV2SecOffL21p, kV2SecBytesL21p);
+        if (!upload_v2_sec(kV2SecOffL21p, kV2SecBytesL21p, v2_l2_wb_)) return false;
         v2_l2e_addr_ = v2_l2_wb_.addr;
-        v2_l2d_addr_ = v2_l2_wb_.addr + kSizeL2eBlob;
+        v2_l2d_addr_ = v2_l2_wb_.addr + kSizeL2eBlob * stride;
 
         // Section 4: L3-1P (456,704 B = 228,096 l3e + 228,608 l3d)
-        v2_l3_wb_ = upload_sec(kV2SecOffL31p, kV2SecBytesL31p);
+        if (!upload_v2_sec(kV2SecOffL31p, kV2SecBytesL31p, v2_l3_wb_)) return false;
         v2_l3e_addr_ = v2_l3_wb_.addr;
-        v2_l3d_addr_ = v2_l3_wb_.addr + kSizeL3eBlob;
+        v2_l3d_addr_ = v2_l3_wb_.addr + kSizeL3eBlob * stride;
 
         // Section 5: Dec0-Half-1P (51,456 B H96 / 45,056 B H64)
         const uint64_t dec0_bytes = (v2_dec0_hid_ == 64u) ? kV2SecBytesDec0H64 : kV2SecBytesDec0H96;
-        v2_dec0_wb_ = upload_sec(kV2SecOffDec0Half, dec0_bytes);
+        if (!upload_v2_sec(kV2SecOffDec0Half, dec0_bytes, v2_dec0_wb_)) return false;
 
         v2_loaded_ = true;
         v2_profile_tag_ = v2w.profile_tag;

@@ -10,24 +10,39 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_subgroup_extended_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
+#if !ONR_GFX11
 #extension GL_EXT_float_e4m3 : require
+#endif
 #extension GL_EXT_shared_memory_block : require
 
+#if ONR_GFX11
+#include "onr_slim_gfx11.glsl"
+#else
 #define QA8 coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define QB8 coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define SLIM_A_ACT QA8
+#define SLIM_B_WEIGHT QB8
+#define SLIM_WEIGHT_BYTES 1u
+#define SLIM_ROWS(x)
+#define SLIM_MM_BOTH MMA
+#define SLIM_MM_LEFT MMA
 #define QC8 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MH  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define ROW gl_CooperativeMatrixLayoutRowMajor
 #define COL gl_CooperativeMatrixLayoutColumnMajor
 
 #define MMA(acc, a, b) acc = coopMatMulAdd(a, b, acc);
+#endif
 #define WG_SYNC() controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)
 #define WG_SYNC_BUF() controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer | gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)
 
+#if !ONR_GFX11
 layout(buffer_reference, scalar, buffer_reference_align = 1) buffer E4View { floate4m3_t v[]; };
+#endif
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U32x4View { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer U32x4RO { uvec4 v[]; };
 
+#if !ONR_GFX11
 // Mode-4 hardware-saturating paired fp32 -> OCP e4m3fn converter (v_cvt_pk_fp8_f32).
 // Explicit clamp(-448, 448) guarantees +/-Inf saturates to +/-448 instead of NaN.
 fe4m3vec2 slim_qe4_pair32(vec2 x) {
@@ -38,6 +53,7 @@ fe4m3vec2 slim_qe4_pair32(vec2 x) {
     return r;
 }
 
+#endif
 uint slim_qe4_pack2(fe4m3vec2 a, fe4m3vec2 b) {
     return pack32(u8vec4(floate4m3BitsToUintEXT(a.x), floate4m3BitsToUintEXT(a.y),
                          floate4m3BitsToUintEXT(b.x), floate4m3BitsToUintEXT(b.y)));
@@ -67,6 +83,7 @@ QC8 slim_bias_row(uint64_t b_addr, uint n0) {
 }
 
 // Unpack 16-byte planar-32 half-record (OCP E4M3FN) into two QB8 tiles (ya = tile 2*pl, yb = tile 2*pl+1).
+#if !ONR_GFX11
 #define SLIM_UNPACK_PLANE(ya, yb, w_) { \
     u16vec2 p0_ = unpack16((w_)[0]), p1_ = unpack16((w_)[1]), \
             p2_ = unpack16((w_)[2]), p3_ = unpack16((w_)[3]); \
@@ -81,16 +98,19 @@ QC8 slim_bias_row(uint64_t b_addr, uint n0) {
     (yb)[4] = uintBitsToFloate4m3EXT(b1_.x); (yb)[5] = uintBitsToFloate4m3EXT(b1_.y); \
     (yb)[6] = uintBitsToFloate4m3EXT(b1_.z); (yb)[7] = uintBitsToFloate4m3EXT(b1_.w); }
 
+#endif
 #define SLIM_PACK_PLANE_F32(w_, qa_, qb_) { \
     [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
         (w_)[k_] = slim_qe4_pack2(slim_qe4_pair32(vec2((qa_)[2 * k_], (qa_)[2 * k_ + 1])), \
                                   slim_qe4_pair32(vec2((qb_)[2 * k_], (qb_)[2 * k_ + 1]))); } }
 
+#if !ONR_GFX11
 #define SLIM_PACK_PLANE_B8(w_, ba_, bb_) { \
     [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
         (w_)[k_] = pack32(u8vec4(floate4m3BitsToUintEXT((ba_)[2 * k_]), floate4m3BitsToUintEXT((ba_)[2 * k_ + 1]), \
                                  floate4m3BitsToUintEXT((bb_)[2 * k_]), floate4m3BitsToUintEXT((bb_)[2 * k_ + 1]))); } }
 
+#endif
 #define SLIM_Q8_TO_B(qb_, qc_) { \
     [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
         fe4m3vec2 q_ = slim_qe4_pair32(vec2((qc_)[i_], (qc_)[i_ + 1])); \
@@ -239,13 +259,13 @@ f16vec3 slim_upsample_below_dfn(uint64_t below_addr, ivec2 p, ivec2 lo_size) {
             SLIM_Q8_TO_B(qa0_, fqa0_) SLIM_Q8_TO_B(qa1_, fqa1_) \
             SLIM_Q8_TO_B(qb0_, fqb0_) SLIM_Q8_TO_B(qb1_, fqb1_) \
         } \
-        QA8 ka0_, ka1_, kb0_, kb1_; \
+        SLIM_A_ACT ka0_, ka1_, kb0_, kb1_; \
         SLIM_ATTN_4X4_2T_LOAD_K(xa0_, xa1_, xa2_, xa3_, xb0_, xb1_, xb2_, xb3_, w_qkv_, b_qkv_, hd_, qa0_, qa1_, qb0_, qb1_, ka0_, ka1_, kb0_, kb1_) \
         QB8 asca_, ascb_; \
         { \
             QC8 sta_ = QC8(0.0), stb_ = QC8(0.0); \
-            MMA(sta_, ka0_, qa0_) MMA(stb_, kb0_, qb0_) \
-            MMA(sta_, ka1_, qa1_) MMA(stb_, kb1_, qb1_) \
+            SLIM_MM_BOTH(sta_, ka0_, qa0_) SLIM_MM_BOTH(stb_, kb0_, qb0_) \
+            SLIM_MM_BOTH(sta_, ka1_, qa1_) SLIM_MM_BOTH(stb_, kb1_, qb1_) \
             MH rpb_h_; \
             coopMatLoad(rpb_h_, F16Buf(rpb_).v, hd_ * 256u, 16u, COL); \
             const float inv_s32_ = 0.1767766952966369; \
@@ -282,32 +302,32 @@ f16vec3 slim_upsample_below_dfn(uint64_t below_addr, ivec2 p, ivec2 lo_size) {
                 } \
             } \
         } \
-        QA8 va0_, va1_, vb0_, vb1_; \
+        SLIM_A_ACT va0_, va1_, vb0_, vb1_; \
         { \
             QC8 fva0_ = slim_bias_row((b_qkv_), 128u + hd_ * 32u), fva1_ = slim_bias_row((b_qkv_), 128u + hd_ * 32u + 16u); \
             QC8 fvb0_ = fva0_, fvb1_ = fva1_; \
             uint ov_ = (128u + hd_ * 32u) * 64u; \
-            QA8 xta_, xtb_; QB8 b0_, b1_; \
+            SLIM_A_ACT xta_, xtb_; SLIM_B_WEIGHT b0_, b1_; \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa0_)[i_]; xtb_[i_] = (xb0_)[i_]; } \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 0u,  64u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 64u + 0u,  64u, COL); \
-            MMA(fva0_, xta_, b0_) MMA(fvb0_, xtb_, b0_) MMA(fva1_, xta_, b1_) MMA(fvb1_, xtb_, b1_) \
+            SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa1_)[i_]; xtb_[i_] = (xb1_)[i_]; } \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 16u, 64u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 64u + 16u, 64u, COL); \
-            MMA(fva0_, xta_, b0_) MMA(fvb0_, xtb_, b0_) MMA(fva1_, xta_, b1_) MMA(fvb1_, xtb_, b1_) \
+            SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa2_)[i_]; xtb_[i_] = (xb2_)[i_]; } \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 32u, 64u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 64u + 32u, 64u, COL); \
-            MMA(fva0_, xta_, b0_) MMA(fvb0_, xtb_, b0_) MMA(fva1_, xta_, b1_) MMA(fvb1_, xtb_, b1_) \
+            SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa3_)[i_]; xtb_[i_] = (xb3_)[i_]; } \
             coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 48u, 64u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 64u + 48u, 64u, COL); \
-            MMA(fva0_, xta_, b0_) MMA(fvb0_, xtb_, b0_) MMA(fva1_, xta_, b1_) MMA(fvb1_, xtb_, b1_) \
+            SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             SLIM_Q8_TO_A(va0_, fva0_) SLIM_Q8_TO_A(va1_, fva1_) \
             SLIM_Q8_TO_A(vb0_, fvb0_) SLIM_Q8_TO_A(vb1_, fvb1_) \
         } \
         QB8 oqa0_, oqa1_, oqb0_, oqb1_; \
         { \
             QC8 oa0_ = QC8(0.0), oa1_ = QC8(0.0), ob0_ = QC8(0.0), ob1_ = QC8(0.0); \
-            MMA(oa0_, va0_, asca_) MMA(ob0_, vb0_, ascb_) \
-            MMA(oa1_, va1_, asca_) MMA(ob1_, vb1_, ascb_) \
+            SLIM_MM_BOTH(oa0_, va0_, asca_) SLIM_MM_BOTH(ob0_, vb0_, ascb_) \
+            SLIM_MM_BOTH(oa1_, va1_, asca_) SLIM_MM_BOTH(ob1_, vb1_, ascb_) \
             [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
                 fe4m3vec2 r0_ = slim_qe4_pair32(vec2(oa0_[i_], oa0_[i_ + 1]) * (1.0 / 32.0)); \
                 fe4m3vec2 r1_ = slim_qe4_pair32(vec2(oa1_[i_], oa1_[i_ + 1]) * (1.0 / 32.0)); \
@@ -378,7 +398,7 @@ f16vec3 slim_upsample_below_dfn(uint64_t below_addr, ivec2 p, ivec2 lo_size) {
 
 #define SLIM_1P_MLP_2T_LOOP(HID_C_, xma0_, xma1_, xma2_, xma3_, xmb0_, xmb1_, xmb2_, xmb3_, w_fc1_, b_fc1_, w_fc2_, ma0_, ma1_, ma2_, ma3_, mb0_, mb1_, mb2_, mb3_) { \
     uint64_t wu_b_ = (w_fc1_); \
-    uint64_t wv_b_ = (w_fc1_) + uint64_t((HID_C_) * 64u); \
+    uint64_t wv_b_ = (w_fc1_) + uint64_t((HID_C_) * 64u * SLIM_WEIGHT_BYTES); \
     uint64_t bu_b_ = (b_fc1_); \
     uint64_t bv_b_ = (b_fc1_) + uint64_t((HID_C_) * 2u); \
     [[dont_unroll]] for (uint j_ = 0u; j_ < (HID_C_); j_ += 16u) { \
