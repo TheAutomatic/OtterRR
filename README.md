@@ -5,6 +5,7 @@
   <p>
     <a href="https://github.com/TheAutomatic/OtterRR/releases"><img src="https://img.shields.io/github/v/release/TheAutomatic/OtterRR?include_prereleases&label=Release&color=007ec6" alt="Release" /></a>
     <a href="https://github.com/TheAutomatic/OtterRR/releases"><img src="https://img.shields.io/github/downloads/TheAutomatic/OtterRR/total?label=Downloads&color=4c1" alt="Downloads" /></a>
+    <a href="https://github.com/TheAutomatic/OtterRR/graphs/contributors"><img src="https://img.shields.io/github/contributors/TheAutomatic/OtterRR?label=Contributors&color=007ec6" alt="Contributors" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20Linux-555555" alt="Platform: Windows x64 | Linux" />
     <img src="https://img.shields.io/badge/GPU-AMD%20RDNA%204%20%2F%203.5%20%2F%203-ED1C24" alt="GPU: AMD RDNA 4 / 3.5 / 3" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial-007ec6" alt="License: PolyForm Noncommercial" /></a>
@@ -216,9 +217,18 @@ bash asi/build/build_asi.sh
 
 ---
 
-## 致谢
+## 贡献者与致谢
 
-感谢 Bloodvenus、米卡欣、没义务回答任何问题、一位路过的OW玩家、DovahKiinXII、哎哟不错噢丶、[@sbliuyongxin](https://github.com/sbliuyongxin) 为 v2.0 版本作出的贡献，如有遗漏请及时与我联系。
+### 代码贡献者
+
+<a href="https://github.com/TheAutomatic/OtterRR/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=TheAutomatic/OtterRR&max=12&columns=12" height="36" alt="Contributors" />
+</a>
+
+### 社区致谢
+
+- 感谢 [mochizuki0323](https://gitlab.com/mochizuki0323)、[@lmxxf](https://github.com/lmxxf) 对本项目基础建设的贡献。
+- 感谢 Bloodvenus、[@mikaxin](https://github.com/mikaxin)、没义务回答任何问题、一位路过的OW玩家、DovahKiinXII、哎哟不错噢丶、[@sbliuyongxin](https://github.com/sbliuyongxin) 为 v2.0 版本作出的贡献，如有遗漏请及时与我联系。
 
 ---
 
@@ -233,7 +243,7 @@ bash asi/build/build_asi.sh
 
 ### 许可范围与上游归属
 - **[本项目 (TheAutomatic / OtterRR，原 OpenRR-ASI)](https://github.com/TheAutomatic/OtterRR)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)**（见 [NOTICE](NOTICE)）：**深度重构与新增定制的 GPU 计算内核及底层算子调优、RDNA 4 离线 ACO 编译/加载管线、RDNA 4 原生 FP8 协作矩阵与 Wave64 / 后处理 / 显存压缩着色器、v2.0 高速推理架构与零原厂权重数据包（`.onrwdiff` / `.onrslim1` / `.onrv2c1`）**、D3D12 Direct / 命令切分 / 原生 Vulkan / Linux Mesa RADV 运行时硬化、面向 OptiScaler 的原生 `.asi` 插件与游戏内交互面板、抓包自检与构建打包工具链及全部编译发行产物（注：上游 OpenRR 自 `v0.1.8` 起包含 `TheAutomatic` 共同作者署名的插件、ACO 管线与生命周期相关工作，系源自本项目早期研发并经单向书面授权供上游集成，详见 [NOTICE](NOTICE) 第 7 条）。
-- **[上游 OpenRR (OpenNeuralRendering/OpenRR，`v0.1.0–v0.1.7` MIT 基线)](https://github.com/OpenNeuralRendering/OpenRR)** — **MIT License**（© 2026 OpenNR，Matheus Ferreira）：原始光线重建网络 Clean-room 重实现、初代基础 FP16 着色器（含实验性 `shaders-gfx11` 基础布局）、`nvngx_dlssd.dll` 初始权重偏移表以及早期基础引擎、运行时与验证测试框架（完整上游 MIT 许可正文保留于 [THIRD_PARTY.md](THIRD_PARTY.md)；离线 ACO 构建脚本中的 `address32` 捕获思路改编自 Matheus Ferreira 的记录生成工具并获直接授权，仅用于离线构建，详见 [NOTICE](NOTICE) 第 4 条）。
+- **[上游 OpenRR (OpenNeuralRendering/OpenRR)](https://github.com/OpenNeuralRendering/OpenRR)** — **MIT License**（© 2026 Matheus Ferreira de Souza / OpenNR；OpenNR 已通过上游专项授权文件 **[MIT-PERMISSION.md](https://github.com/OpenNeuralRendering/OpenRR/blob/main/MIT-PERMISSION.md)** 将其自有代码跨版本授予本项目按 MIT 许可使用）：原始光线重建网络 Clean-room 重实现、初代基础 FP16 着色器（含实验性 `shaders-gfx11` 基础布局）、`nvngx_dlssd.dll` 初始权重偏移表以及早期基础引擎、运行时与验证测试框架（完整上游 MIT 许可及授权正文保留于 [THIRD_PARTY.md](THIRD_PARTY.md)；离线 ACO 构建脚本中的 `address32` 捕获思路改编自 Matheus Ferreira 的记录生成工具并获直接授权，仅用于离线构建，详见 [NOTICE](NOTICE) 第 4 条）。
 - **其他上游与第三方组件**（`mochizuki0323/DLSSNR-AMD` ASI 外壳与 PAL 二进制解析器、OptiScaler Plugin SDK、MinHook、Vulkan-Headers、Mesa RADV/ACO、Noto Sans CJK SC 等）各自保留原有开源许可，详见 [NOTICE](NOTICE) 与 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 > 本仓库与发布包（含 `.onrwdiff`、`.onrslim1` 与 `.onrv2c1` 纯自研零原厂权重数据包）**不包含**任何 NVIDIA 专有二进制文件（如 `nvngx_dlssd.dll`）、提取的原厂模型权重或 OptiScaler 二进制文件。用户需自行提供合法持有的正版 `nvngx_dlssd.dll`（`310.9.1.0` 或 `310.9.16.0`）。

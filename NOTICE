@@ -16,8 +16,11 @@ License Scope & Upstream / Third-Party Attributions
 
 2. Upstream OpenRR (core GPU kernels, engine, runtime & validators under gpu/, runtime/)
    Source: https://github.com/OpenNeuralRendering/OpenRR (Matheus Ferreira / OpenNR)
-   Copyright (c) 2026 OpenNR
-   License: MIT License (full upstream text preserved in THIRD_PARTY.md)
+   Copyright (c) 2026 Matheus Ferreira de Souza (OpenNR)
+   License: MIT License (including OpenNR's direct MIT permission grant for
+   TheAutomatic / OtterRR covering OpenNR's own code across releases, see
+   https://github.com/OpenNeuralRendering/OpenRR/blob/main/MIT-PERMISSION.md;
+   full upstream license & permission text preserved in THIRD_PARTY.md)
 
 3. DLSSNR-AMD ASI Shell & PAL Binary Parser (asi/src/rr_*.cpp, asi/src/rr_*.hpp,
    asi/build/, gpu/src/rr_pal_binary.hpp)

@@ -5,6 +5,7 @@
   <p>
     <a href="https://github.com/TheAutomatic/OtterRR/releases"><img src="https://img.shields.io/github/v/release/TheAutomatic/OtterRR?include_prereleases&label=Release&color=007ec6" alt="Release" /></a>
     <a href="https://github.com/TheAutomatic/OtterRR/releases"><img src="https://img.shields.io/github/downloads/TheAutomatic/OtterRR/total?label=Downloads&color=4c1" alt="Downloads" /></a>
+    <a href="https://github.com/TheAutomatic/OtterRR/graphs/contributors"><img src="https://img.shields.io/github/contributors/TheAutomatic/OtterRR?label=Contributors&color=007ec6" alt="Contributors" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20Linux-555555" alt="Platform: Windows x64 | Linux" />
     <img src="https://img.shields.io/badge/GPU-AMD%20RDNA%204%20%2F%203.5%20%2F%203-ED1C24" alt="GPU: AMD RDNA 4 / 3.5 / 3" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial-007ec6" alt="License: PolyForm Noncommercial" /></a>
@@ -216,9 +217,18 @@ Historical hardware unit test logs (`test_asi_units.exe`), D3D12 Direct / Split 
 
 ---
 
-## Acknowledgements
+## Contributors & Acknowledgements
 
-Special thanks to Bloodvenus, 米卡欣, 没义务回答任何问题, 一位路过的OW玩家, DovahKiinXII, 哎哟不错噢丶, and [@sbliuyongxin](https://github.com/sbliuyongxin) for their contributions to v2.0. If anyone was inadvertently left out, please feel free to reach out.
+### Code Contributors
+
+<a href="https://github.com/TheAutomatic/OtterRR/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=TheAutomatic/OtterRR&max=12&columns=12" height="36" alt="Contributors" />
+</a>
+
+### Community Acknowledgements
+
+- Special thanks to [mochizuki0323](https://gitlab.com/mochizuki0323) and [@lmxxf](https://github.com/lmxxf) for their foundational contributions to the project's infrastructure.
+- Special thanks to Bloodvenus, [@mikaxin](https://github.com/mikaxin), 没义务回答任何问题, 一位路过的OW玩家, DovahKiinXII, 哎哟不错噢丶, and [@sbliuyongxin](https://github.com/sbliuyongxin) for their contributions to v2.0. If anyone was inadvertently left out, please feel free to reach out.
 
 ---
 
@@ -233,7 +243,7 @@ This project **does not welcome or license** Anthropic, PBC, its affiliates, emp
 
 ### License Scope & Upstream Attributions
 - **[This Repository (TheAutomatic / OtterRR, formerly OpenRR-ASI)](https://github.com/TheAutomatic/OtterRR)** — **[PolyForm Noncommercial License 1.0.0](LICENSE)** (see [NOTICE](NOTICE)): **Extensively rewritten and custom-built GPU compute kernels & low-level operator tuning, RDNA 4 offline ACO build/runtime pipeline, native RDNA 4 FP8 cooperative-matrix & Wave64 / post-processing / memory-compression shaders, the v2.0 high-speed inference architecture and zero-stock-weight packages (`.onrwdiff` / `.onrslim1` / `.onrv2c1`)**, D3D12 Direct / command-list splitting / native Vulkan / Linux Mesa RADV runtime hardening, native `.asi` plugin & in-game UI for OptiScaler, capture self-check & packaging tooling, and all compiled release binaries (note: `TheAutomatic` co-authored commits in upstream OpenRR `v0.1.8+` covering the OptiScaler plugin, ACO runtime pipeline, and lifecycle fixes originated from earlier work in this project under a one-way written grant for upstream integration; see [NOTICE](NOTICE) Section 7).
-- **[Upstream OpenRR (OpenNeuralRendering/OpenRR，`v0.1.0–v0.1.7` MIT Baseline)](https://github.com/OpenNeuralRendering/OpenRR)** — **MIT License** (Copyright (c) 2026 OpenNR, Matheus Ferreira): Original clean-room Ray Reconstruction network reimplementation, baseline FP16 shaders (including experimental baseline `shaders-gfx11` layout), initial `nvngx_dlssd.dll` weight offset table, and foundational GPU engine, runtime, and validation test harnesses (full upstream MIT text preserved in [THIRD_PARTY.md](THIRD_PARTY.md); the offline `address32` ACO capture approach in the build scripts is adapted from Matheus Ferreira's record producer under direct authorization for offline build use only—see [NOTICE](NOTICE) Section 4).
+- **[Upstream OpenRR (OpenNeuralRendering/OpenRR)](https://github.com/OpenNeuralRendering/OpenRR)** — **MIT License** (Copyright (c) 2026 Matheus Ferreira de Souza / OpenNR; covered across releases for OpenNR's own code under upstream's explicit MIT grant in **[MIT-PERMISSION.md](https://github.com/OpenNeuralRendering/OpenRR/blob/main/MIT-PERMISSION.md)**): Original clean-room Ray Reconstruction network reimplementation, baseline FP16 shaders (including experimental baseline `shaders-gfx11` layout), initial `nvngx_dlssd.dll` weight offset table, and foundational GPU engine, runtime, and validation test harnesses (full upstream MIT license and permission notice preserved in [THIRD_PARTY.md](THIRD_PARTY.md); the offline `address32` ACO capture approach in the build scripts is adapted from Matheus Ferreira's record producer under direct authorization for offline build use only—see [NOTICE](NOTICE) Section 4).
 - **Other Upstream & Third-Party Components** (`mochizuki0323/DLSSNR-AMD` ASI shell & PAL binary parser, OptiScaler Plugin SDK, MinHook, Vulkan-Headers, Mesa RADV/ACO, Noto Sans CJK SC, etc.) retain their respective open-source licenses; see [NOTICE](NOTICE) and [THIRD_PARTY.md](THIRD_PARTY.md).
 
 > This repository and its release packages (`.onrwdiff`, `.onrslim1`, and `.onrv2c1` self-developed zero-stock-weight packages) contain **no** proprietary NVIDIA binaries (such as `nvngx_dlssd.dll`), extracted proprietary neural network weights, or OptiScaler binaries. Users supply their own legitimate `nvngx_dlssd.dll` (`310.9.1.0` or `310.9.16.0`).
