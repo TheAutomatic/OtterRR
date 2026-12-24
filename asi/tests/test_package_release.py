@@ -240,6 +240,9 @@ class PackageReleaseTests(unittest.TestCase):
             stage = _build_valid_stage(Path(td))
             gfx11_spv = stage / "OtterRR" / "shaders-gfx11" / "kernel_000.spv"
             orig = gfx11_spv.read_bytes()
+            gfx11_spv.write_bytes(orig + b"\0SPV_EXT_float8\0")
+            with self.assertRaisesRegex(RuntimeError, "SPV_EXT_float8"):
+                package_release.validate_stage(stage)
             gfx11_spv.write_bytes(orig + b"\0SPV_EXT_shader_float8\0")
             with self.assertRaisesRegex(RuntimeError, "SPV_EXT_shader_float8"):
                 package_release.validate_stage(stage)

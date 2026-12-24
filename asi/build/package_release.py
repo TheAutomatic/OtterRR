@@ -236,8 +236,9 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
         raw = p.read_bytes()
         if not raw:
             raise RuntimeError(f"Empty gfx11 shader binary: {p}")
-        if b"SPV_EXT_shader_float8" in raw:
-            raise RuntimeError(f"gfx11 shader unexpectedly uses SPV_EXT_shader_float8: {p}")
+        for ext in (b"SPV_EXT_float8", b"SPV_EXT_shader_float8"):
+            if ext in raw:
+                raise RuntimeError(f"gfx11 shader unexpectedly uses {ext.decode('ascii')}: {p}")
         return raw
 
     def _check_nrp(item: tuple[Path, str]) -> bytes:

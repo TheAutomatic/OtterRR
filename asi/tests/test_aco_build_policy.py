@@ -450,7 +450,9 @@ class BuildPolicyTests(unittest.TestCase):
                 self.assertTrue((out_g12/f'{lx_stem}_lx.spv').is_file(), f'missing gfx12 {lx_stem}_lx.spv')
                 g11_spv = out_g11/f'{lx_stem}_lx.spv'
                 self.assertTrue(g11_spv.is_file(), f'missing gfx11 {lx_stem}_lx.spv')
-                self.assertNotIn(b'SPV_EXT_shader_float8', g11_spv.read_bytes(), f'FP8 leaked into gfx11 {lx_stem}_lx.spv')
+                g11_bytes = g11_spv.read_bytes()
+                self.assertNotIn(b'SPV_EXT_float8', g11_bytes, f'FP8 leaked into gfx11 {lx_stem}_lx.spv')
+                self.assertNotIn(b'SPV_EXT_shader_float8', g11_bytes, f'FP8 leaked into gfx11 {lx_stem}_lx.spv')
 
     def test_gfx1200_target_and_mach_consistency(self):
         cfg = json.loads(self.cfg.read_text())

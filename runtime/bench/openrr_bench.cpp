@@ -19,6 +19,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <numeric>
 #include <optional>
 #include <regex>
@@ -355,7 +356,7 @@ std::string VerifyAndParseCompilerRoute(const fs::path& logPath, const CompilerS
 
 struct Stats
 {
-    double mean = 0.0, median = 0.0, p95 = 0.0, max = 0.0;
+    double mean = 0.0, median = 0.0, p95 = 0.0, min = 0.0, max = 0.0, stddev = 0.0;
 };
 
 Stats ComputeStats(std::vector<double> v)
@@ -363,13 +364,18 @@ Stats ComputeStats(std::vector<double> v)
     if (v.empty())
         return {};
     std::sort(v.begin(), v.end());
-    double sum = std::accumulate(v.begin(), v.end(), 0.0);
-    size_t n = v.size();
+    const size_t n = v.size();
+    const double mean = std::accumulate(v.begin(), v.end(), 0.0) / double(n);
+    double sqSum = 0.0;
+    for (double x : v) { const double d = x - mean; sqSum += d * d; }
+    const double stddev = n > 1 ? std::sqrt(sqSum / double(n - 1)) : 0.0;
     return {
-        sum / double(n),
+        mean,
         v[n / 2],
         v[std::min(n - 1, size_t(double(n) * 0.95))],
-        v.back()
+        v.front(),
+        v.back(),
+        stddev
     };
 }
 
@@ -572,6 +578,7 @@ BenchResult RunRuntimeBench(const std::string& label, const fs::path& dllPath, c
     Check(cl2->Close(), "Close initial 2");
 
     std::ofstream states(outDir / (label+"-frame-state.csv"));
+    Require(bool(states), "Cannot open frame-state CSV");
     states<<"call,phase,phase_index,engine_before,engine_after,render_w,render_h,reset,trace\n";
     std::string phaseName="building";uint32_t phaseIndex=0,call=0;int32_t traceIndex=-1;
     auto runOneFrame = [&](uint32_t rw, uint32_t rh, bool reset) -> double {
@@ -797,6 +804,19 @@ BenchResult RunRuntimeBench(const std::string& label, const fs::path& dllPath, c
     }
 
     api4.v3.v2.v1.Destroy(ctx);
+    // Export raw per-frame GPU timestamps and flush frame-state CSV after Destroy so I/O failures never skip cleanup.
+    states.close();
+    Require(bool(states), "Cannot write frame-state CSV");
+    {
+        std::ofstream gpuCsv(outDir / (label + "-gpu-times.csv"));
+        gpuCsv << "phase,frame,gpu_ms\n" << std::fixed << std::setprecision(6);
+        for (size_t i = 0; i < steadySamples.size(); ++i)
+            gpuCsv << "steady," << i << "," << steadySamples[i] << "\n";
+        for (size_t i = 0; i < drsSamples.size(); ++i)
+            gpuCsv << "drs," << i << "," << drsSamples[i] << "\n";
+        gpuCsv.close();
+        Require(bool(gpuCsv), "Cannot write per-frame GPU timing CSV");
+    }
     res.compilerRequested = compilerSpec.name;
     res.compilerPassed = passedCompiler;
     res.compilerActualRoute = VerifyAndParseCompilerRoute(logPath, compilerSpec);
@@ -1040,6 +1060,7 @@ try
     const auto& base = baseRes.activePreset;
     const auto& cand = candRes.activePreset;
     std::ofstream summary(outDir / "summary.json");
+    Require(bool(summary), "Cannot open summary.json");
     summary << "{\n"
             << "  \"resolution\": \"" << rw << "x" << rh << "->" << ow << "x" << oh << "\",\n"
             << "  \"baseline_compiler\": \"" << baseRes.compilerRequested << "\",\n"
@@ -1062,21 +1083,32 @@ try
             << "  \"parity_coverage\": \"" << (parityAllFrames?"all_measured_frames":"phase_last_frame") << "\",\n"
             << "  \"warmup\": " << warmup << ", \"frames\": " << steady << ", \"drs_frames\": " << drs << ",\n"
             << "  \"parity_passed\": " << (hasBase && !presetVerified && parityPassed ? "null" : jsonBool(parityPassed)) << ",\n"
-            << "  \"parity\": {\n" << parityJson.str() << "\n  },\n"
-            << "  \"baseline\": {\"steady_median_ms\": " << baseRes.steadyGpuMs.median
-            << ", \"steady_p95_ms\": " << baseRes.steadyGpuMs.p95 << ", \"drs_median_ms\": " << baseRes.drsGpuMs.median << "},\n"
-            << "  \"candidate\": {\n"
-            << "    \"steady_mean_ms\": " << candRes.steadyGpuMs.mean << ",\n"
-            << "    \"steady_median_ms\": " << candRes.steadyGpuMs.median << ",\n"
-            << "    \"steady_p95_ms\": " << candRes.steadyGpuMs.p95 << ",\n"
-            << "    \"drs_mean_ms\": " << candRes.drsGpuMs.mean << ",\n"
-            << "    \"drs_median_ms\": " << candRes.drsGpuMs.median << ",\n"
-            << "    \"drs_p95_ms\": " << candRes.drsGpuMs.p95 << ",\n"
-            << "    \"drs_max_ms\": " << candRes.drsGpuMs.max << ",\n"
-            << "    \"feature_vram_mb\": " << candRes.featureSelfMbSteady << ",\n"
-            << "    \"process_vram_delta_mb\": " << candRes.processVramDeltaMbSteady << "\n"
-            << "  }\n"
+            << "  \"parity\": {\n" << parityJson.str() << "\n  },\n";
+    auto writeSideStats = [&](const BenchResult& r) {
+        summary << "    \"steady_mean_ms\": " << r.steadyGpuMs.mean << ",\n"
+                << "    \"steady_median_ms\": " << r.steadyGpuMs.median << ",\n"
+                << "    \"steady_p95_ms\": " << r.steadyGpuMs.p95 << ",\n"
+                << "    \"steady_min_ms\": " << r.steadyGpuMs.min << ",\n"
+                << "    \"steady_max_ms\": " << r.steadyGpuMs.max << ",\n"
+                << "    \"steady_stddev_ms\": " << r.steadyGpuMs.stddev << ",\n"
+                << "    \"drs_mean_ms\": " << r.drsGpuMs.mean << ",\n"
+                << "    \"drs_median_ms\": " << r.drsGpuMs.median << ",\n"
+                << "    \"drs_p95_ms\": " << r.drsGpuMs.p95 << ",\n"
+                << "    \"drs_min_ms\": " << r.drsGpuMs.min << ",\n"
+                << "    \"drs_max_ms\": " << r.drsGpuMs.max << ",\n"
+                << "    \"drs_stddev_ms\": " << r.drsGpuMs.stddev << ",\n"
+                << "    \"feature_vram_mb\": " << r.featureSelfMbSteady << ",\n"
+                << "    \"process_vram_delta_mb\": " << r.processVramDeltaMbSteady << "\n";
+    };
+    summary << "  \"baseline\": {\n";
+    writeSideStats(baseRes);
+    summary << "  },\n"
+            << "  \"candidate\": {\n";
+    writeSideStats(candRes);
+    summary << "  }\n"
             << "}\n";
+    summary.close();
+    Require(bool(summary), "Cannot write summary.json");
     Require(parityPassed, parityFailure);
     return 0;
 }
