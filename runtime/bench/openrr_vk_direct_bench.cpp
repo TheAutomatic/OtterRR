@@ -1236,9 +1236,9 @@ void run_stress_for_mode(const VkHostEnv& env, const RuntimeProcs& rt, const Con
         fr.depth = OnrRrTexture{&d32_img.desc, uint32_t(d32_img.layout), 0, 0};
         run_case("depth_D32_SFLOAT", fr, 1, 1);
 
-        // DOF wide-path gate (gates both direct_in and direct_out)
+        // DOF wide-path direct (both direct_in and direct_out active)
         fill_frame_common(fr, rw, rh, 6, false, tex, out, &dof_img);
-        run_case("wide_DOF_gated", fr, 0, 0);
+        run_case("wide_DOF_direct", fr, 1, 1);
 
         // Negative cases: illegal input subrect exceeding image bounds or 16-bit origin must be rejected cleanly
         // without corrupting runtime state or triggering OOB copy/ingest.
@@ -1333,6 +1333,10 @@ void run_stress_for_mode(const VkHostEnv& env, const RuntimeProcs& rt, const Con
             std::atomic<int> made{0};
             std::string made_err;
             std::thread maker([&] { make_ctx2_async(sw2, sh2, &ctx2, made, made_err); });
+            struct JoinGuard {
+                std::thread& t;
+                ~JoinGuard() { if (t.joinable()) t.join(); }
+            } maker_guard{maker};
 
             // Run concurrent primary (with DOF!) + secondary (on async compute queue) until both run >= 16 network frames
             uint32_t f1_base = 0, f2_base = 0;

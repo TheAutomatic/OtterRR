@@ -12827,11 +12827,16 @@ static int test_batch2_perf_audit_fixes() try {
         float dm_scale = 0.0f;
         bool with_dof = false;
         bool with_resp = false;
+        bool disable_vk_direct = false;
         uint16_t out_sentinel_h = 0;
         OnrTestFrameDiag diag{};
         std::vector<uint8_t> pixels;
     };
     auto run_vk_case = [&](VkFrameCase& tc) -> bool {
+        const char* prev_dir_raw = std::getenv("ONR_RR_DIRECT");
+        const bool had_prev_dir = prev_dir_raw != nullptr;
+        const std::string prev_dir = had_prev_dir ? prev_dir_raw : "";
+        _putenv_s("ONR_RR_DIRECT", tc.disable_vk_direct ? "0" : "");
         _putenv_s("ONR_RR_SMALL_VIEWS", tc.small_views ? "1" : "");
         onr_test_set_no_direct_guides(tc.direct_guides_enabled ? 0 : 1);
         onr_test_set_force_pack_out16(tc.force_pack ? 1 : 0);
@@ -12846,10 +12851,18 @@ static int test_batch2_perf_audit_fixes() try {
         ci.backend = ONR_RR_BACKEND_CHOICE_AUTO;
         ci.vk_device = &vkd;
         void* ctx = nullptr;
+        struct EnvGuard {
+            bool had; std::string val;
+            ~EnvGuard() {
+                _putenv_s("ONR_RR_DIRECT", had ? val.c_str() : "");
+                onr_test_set_no_direct_guides(0);
+                onr_test_set_force_pack_out16(0);
+            }
+        } eg{had_prev_dir, prev_dir};
         if (api.Create(&ci, &ctx) != ONR_RR_OK || !ctx) return false;
         struct Guard {
             OnrRrApi& a; void* c; std::wstring l;
-            ~Guard() { a.Destroy(c); onr_test_set_no_direct_guides(0); onr_test_set_force_pack_out16(0); std::error_code ec; std::filesystem::remove(l, ec); }
+            ~Guard() { a.Destroy(c); std::error_code ec; std::filesystem::remove(l, ec); }
         } gd{api, ctx, log_p};
 
         std::unique_ptr<VkTestImg> im_col, im_mv, im_out, im_tl, im_sss, im_dm, im_dof, im_resp;
@@ -12942,8 +12955,8 @@ static int test_batch2_perf_audit_fixes() try {
             vkEndCommandBuffer(cb);
             if (rc != ONR_RR_OK) return false;
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-            vkQueueSubmit(vkfx.queue, 1, &si, vkfx.fence);
-            vkWaitForFences(vkfx.dev, 1, &vkfx.fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+            if (vkQueueSubmit(vkfx.queue, 1, &si, vkfx.fence) != VK_SUCCESS) return false;
+            if (vkWaitForFences(vkfx.dev, 1, &vkfx.fence, VK_TRUE, 10ull * 1000 * 1000 * 1000) != VK_SUCCESS) return false;
             vkResetFences(vkfx.dev, 1, &vkfx.fence);
             vkResetCommandBuffer(cb, 0);
             OnrRrNotifyVkCommandBufferReset(cb);
@@ -13200,7 +13213,7 @@ static int test_batch2_perf_audit_fixes() try {
         std::printf("[PASS] Audit #1: tight RGBA16F output (normal, TL, offset, D3D12 RecordPost) matches pack bit-for-bit & fallbacks hold\n");
     }
 
-    // 3. Audit #4: native Vulkan narrow-path sss_view / dm_view / tl_view pixel equivalence & DOF/RESP wide gate preserved
+    // 3. Audit #4: native Vulkan sss_view / dm_view / tl_view & wide DOF/RESP direct pixel equivalence
     {
         const VkImageUsageFlags dir_out_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         VkFrameCase base_vk{}; base_vk.out_usage = dir_out_usage;
@@ -13214,15 +13227,18 @@ static int test_batch2_perf_audit_fixes() try {
         VkFrameCase dm_scl{}; dm_scl.out_usage = dir_out_usage; dm_scl.with_dm = true; dm_scl.dm_scale = 2.0f;
         VkFrameCase tl_dir{}; tl_dir.out_usage = dir_out_usage; tl_dir.with_tl = true; tl_dir.tl_w = 80; tl_dir.tl_h = 80; tl_dir.tl_x = 8; tl_dir.tl_y = 4; tl_dir.tl_has_nan = true; tl_dir.direct_guides_enabled = true;
         VkFrameCase tl_cpy{}; tl_cpy.out_usage = dir_out_usage; tl_cpy.with_tl = true; tl_cpy.tl_w = 80; tl_cpy.tl_h = 80; tl_cpy.tl_x = 8; tl_cpy.tl_y = 4; tl_cpy.tl_has_nan = true; tl_cpy.direct_guides_enabled = false;
-        VkFrameCase w_dof{}; w_dof.out_usage = dir_out_usage; w_dof.with_dof = true;
-        VkFrameCase w_resp{}; w_resp.out_usage = dir_out_usage; w_resp.with_resp = true;
+        VkFrameCase w_dof{}; w_dof.out_usage = dir_out_usage; w_dof.with_dof = true; w_dof.direct_guides_enabled = true;
+        VkFrameCase w_dof_cpy{}; w_dof_cpy.out_usage = dir_out_usage; w_dof_cpy.with_dof = true; w_dof_cpy.direct_guides_enabled = false; w_dof_cpy.disable_vk_direct = true;
+        VkFrameCase w_resp{}; w_resp.out_usage = dir_out_usage; w_resp.with_resp = true; w_resp.direct_guides_enabled = true;
+        VkFrameCase w_resp_cpy{}; w_resp_cpy.out_usage = dir_out_usage; w_resp_cpy.with_resp = true; w_resp_cpy.direct_guides_enabled = false; w_resp_cpy.disable_vk_direct = true;
 
         if (!run_vk_case(base_vk) || !run_vk_case(sss_dir) || !run_vk_case(sss_cpy) ||
             !run_vk_case(dm_uncl_dir) || !run_vk_case(dm_uncl_cpy) ||
             !run_vk_case(dm_cl_dir) || !run_vk_case(dm_cl_cpy) ||
             !run_vk_case(dm_inv) || !run_vk_case(dm_scl) ||
             !run_vk_case(tl_dir) || !run_vk_case(tl_cpy) ||
-            !run_vk_case(w_dof) || !run_vk_case(w_resp)) {
+            !run_vk_case(w_dof) || !run_vk_case(w_dof_cpy) ||
+            !run_vk_case(w_resp) || !run_vk_case(w_resp_cpy)) {
             std::fprintf(stderr, "FAIL: Audit #4 RecordVk execution failed\n"); return 1;
         }
         if (!sss_dir.diag.direct_in || !sss_dir.diag.direct_out || !sss_dir.diag.sss_view || sss_dir.diag.ran_ingest ||
@@ -13257,14 +13273,20 @@ static int test_batch2_perf_audit_fixes() try {
                          int(tl_dir.pixels != base_vk.pixels));
             return 1;
         }
-        if (w_dof.diag.direct_in || w_dof.diag.direct_out || !w_dof.diag.ran_ingest ||
-            w_resp.diag.direct_in || w_resp.diag.direct_out || !w_resp.diag.ran_ingest) {
-            std::fprintf(stderr, "FAIL: Audit #4 DOF/RESP wide gate unexpectedly opened (dof=%d/%d/%d resp=%d/%d/%d)\n",
+        if (!w_dof.diag.direct_in || !w_dof.diag.direct_out || !w_dof.diag.ran_ingest ||
+            w_dof_cpy.diag.direct_in || w_dof_cpy.diag.direct_out || !w_dof_cpy.diag.ran_ingest || w_dof.pixels != w_dof_cpy.pixels ||
+            !w_resp.diag.direct_in || !w_resp.diag.direct_out || !w_resp.diag.ran_ingest ||
+            w_resp_cpy.diag.direct_in || w_resp_cpy.diag.direct_out || !w_resp_cpy.diag.ran_ingest || w_resp.pixels != w_resp_cpy.pixels) {
+            std::fprintf(stderr, "FAIL: Audit #4 DOF/RESP wide direct vs copy mismatch (dof=%d/%d/%d cpy=%d/%d/%d eq=%d resp=%d/%d/%d cpy=%d/%d/%d eq=%d)\n",
                          w_dof.diag.direct_in, w_dof.diag.direct_out, w_dof.diag.ran_ingest,
-                         w_resp.diag.direct_in, w_resp.diag.direct_out, w_resp.diag.ran_ingest);
+                         w_dof_cpy.diag.direct_in, w_dof_cpy.diag.direct_out, w_dof_cpy.diag.ran_ingest,
+                         int(w_dof.pixels == w_dof_cpy.pixels),
+                         w_resp.diag.direct_in, w_resp.diag.direct_out, w_resp.diag.ran_ingest,
+                         w_resp_cpy.diag.direct_in, w_resp_cpy.diag.direct_out, w_resp_cpy.diag.ran_ingest,
+                         int(w_resp.pixels == w_resp_cpy.pixels));
             return 1;
         }
-        std::printf("[PASS] Audit #4: Vulkan narrow SSS/DM/TL direct views match copy bit-for-bit; DM invert/scale & DOF/RESP gated\n");
+        std::printf("[PASS] Audit #4: Vulkan SSS/DM/TL & wide DOF/RESP direct views match copy bit-for-bit; DM invert/scale gated\n");
     }
 
     // 3. OpenRR 0.2.1 ports: synthetic recording_view (view==0), required-guide format refusal, and tiny <= 16px bypass

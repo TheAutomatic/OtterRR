@@ -92,3 +92,38 @@
     - S1（全 5 模式）：64 槽耗尽 `ONR_RR_BUSY` + 乱序延迟提交 + **DRS/DOF 跨 CB 延迟提交 `grave_` 自压缩存活** + 丢弃重录 + pool reset 恢复；
     - S2（`both-direct`）：`wide_DOF_gated` 命中 **`direct_in=0, direct_out=0`**；新增非法矩形负例 `in_subrect_oob`（`x=64`）与 `in_subrect_origin16`（`y=70000`）均返回 `rc=-1`（`ONR_RR_INVALID_ARGUMENT`），随后 `post_reject_recovery` 立即恢复 `direct_in=1, direct_out=1` 正常出图；
     - S3（DRS 12 帧切换）与 S4（`SECOND+CHURN+DOF` 3/3 轮 destroy-before-submit + recreate）全 5 模式全绿。
+
+---
+
+## 4. 宽路径（`DOF` / `RESP`）直通双架构实测解锁与剩余保守点不优化记录（2026-12-24，`9bd7ff2`）
+
+### 4.1 解锁背景与改动
+- 在 `ONR_RR_DIRECT` 已默认开启 `both-direct` 的基础上，经复验历史注释中“Vulkan Host 宽路径 `d3d_enc0_attr_f_w` 在 `SECOND + CHURN + DOF` 下挂起”属于早期底层缺陷留下的保守门控，现已不再复现。
+- **`9bd7ff2` 最小改动**：
+  - `gpu/include/opennr_rr/engine.hpp`：新增 `direct_wide_guides_ok()`（`direct_guides_ok() && k_->has("d3d_enc0_attr_f_w")`）；
+  - `runtime/src/runtime.cpp`：移除 `record_frame()`、`vk_plan_direct()`、`vk_direct_output()` 3 处 `vulkan-host` 宽路径强制拷贝门控，仅当 `d3d_enc0_attr_f_w` 未加载时回退拷贝；
+  - `runtime/bench/openrr_vk_direct_bench.cpp`：S2 由 `wide_DOF_gated (0, 0)` 更新为 `wide_DOF_direct (1, 1)`；
+  - `asi/tests/test_asi_units.cpp`：`Audit #4` 改为校验 `DOF` / `RESP` 宽路径直通与拷贝逐比特一致。
+
+### 4.2 双架构实机验证汇总（AMD 驱动 `26.12.1`，Validation + SyncVal `sync_val=1`）
+- **验证覆盖**：均覆盖 `New Full`、`Legacy 64B (attr_wide_)`、`v2 Experimental` 三套路径，每组均跑满 **6/6 轮双队列 `SECOND+CHURN+DOF+RESP`（`sec=narrow/wide` 交替、destroy-before-submit + recreate）**。
+- **RX 9070 XT（`gfx1201` / RDNA4 / ACO strict）**：
+  - Phase 1（`1280×720 → 1920×1080`，Validation + SyncVal ON）：三组全部 **`validation_errors=0`**、`0-ULP`、`0 scratch`（5600 / 994 / 3080 次管线均走 ACO）；
+  - Phase 2（`2560×1440 → 3840×2160` 4K Quality 宽路径 `2×ABBA`）：New Full `10.269 → 9.089 ms`（**`−1,179.9 µs / −11.49%`**）、v2 `8.255 → 7.069 ms`（**`−1,185.6 µs / −14.36%`**），`live` 显存 `−400.7 MB`（`proc_delta −529.7 MB`）。
+- **Radeon 780M（`gfx1103` / RDNA3 / `shaders-gfx11` / LLPC）**：
+  - Phase 1（`1280×720 → 1920×1080`，`gfx_fam=0 comp_fam=1`，Validation + SyncVal ON）：三组全部 **`validation_errors=0`**、`0-ULP`（5600 / 994 / 3038 次管线均走 LLPC）；
+  - Phase 2（`1280×720 → 1920×1080` 1080p Quality 宽路径 `2×ABBA`）：New Full `40.281 → 37.836 ms`（**`−2,444.6 µs / −6.07%`**）、v2 `35.594 → 33.526 ms`（**`−2,068.6 µs / −5.81%`**），`live` 显存 `−100.2 MB`（`proc_delta −131.8 MB`）。
+- **默认包回归**：`test_asi_units.exe` Probe `75 PASS / 0 FAIL`、Full `81 PASS / 0 FAIL`（含新版 `Audit #4`），Python 单测 `66/66 OK`，`openrr_vk_direct_bench.exe`（Validation + SyncVal ON）`validation_errors=0`、`ALL CHECKS PASSED`。
+- **边界声明**：本次为双架构无头实机验证，尚未启动 *Indiana Jones* 游戏本体复核。
+
+### 4.3 经评估明确“不做优化”的两处保守点及原因
+1. **可选 guide（`DOF` / `RESP` / `CBT` / `SMV` / `TLO`）保留一次轻量 `d3d_ingest` 进 BDA 缓冲，不改入 `enc0_attr.comp` 直接 `texelFetch`**：
+   - 核心 8 张 guide 与输出图直通已拿下绝大部分收益（4KQ `−1.18 ms` / `−400.7 MB`）；剩余 2 张 `R32_SFLOAT` 可选 guide 的 `d3d_ingest` 仅占约 `28.1 MB`（1440p）、数十 µs 级。
+   - 若强行合入 `enc0_attr.comp` 直接采样，会新增纹理槽位/宏分支组合、抬升 VGPR 压力并扩大 ACO/LLPC/gfx11 跨架构回归面，收益与复杂度不成比例。
+2. **Vulkan Host 输出图带 `STORAGE_BIT` 但布局非 `GENERAL` 时维持回退拷贝，不引入临时布局切换直写（`oldLayout → GENERAL → oldLayout`）**：
+   - 主流原生 Vulkan 光追游戏（RTX Remix、idTech 等）常态均以 `VK_IMAGE_LAYOUT_GENERAL` 提供输出图。
+   - 为极罕见的非 `GENERAL` 输出图增加双向 `VkImageMemoryBarrier2` 状态切换与异常回滚路径，会扩大同步/Validation 风险面且暂无真实游戏触发证据；后续若遇真实游戏命中该场景再按需评估。
+
+### 4.4 明确不可放宽的硬安全 / 规范门控（备忘）
+- `ONR_RR_FLOW`（默认关闭）：多上下文并发时行标志自旋可能占满 CU 导致挂起；
+- 输入/输出同子资源别名、缺失 `SAMPLED_BIT` / `STORAGE_BIT`、格式不支持无格式存储写、输入子矩形越界、`DM_INVERT` / `dm_scale != 1`：均属 Vulkan 规范硬限制或算子语义必需。

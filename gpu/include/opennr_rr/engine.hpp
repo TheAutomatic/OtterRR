@@ -278,6 +278,7 @@ public:
     bool output_image_ok() const { return k_ && k_->has("d3d_downsample") && k_->has("d3d_downsample_tl"); }
     // D3D12: the exposure and enc0_attr read the guides from the game's textures (Guides::direct)
     bool direct_guides_ok() const { return k_ && fast_ && k_->has("d3d_enc0_attr_f") && k_->has("d3d_ae"); }
+    bool direct_wide_guides_ok() const { return direct_guides_ok() && k_->has("d3d_enc0_attr_f_w") && k_->has("enc0_stage_32_64_f_w"); }
     // the 64-byte record kernels, for attributes 32 / 33 (a depth of field guide, a responsivity mask)
     bool wide_attr_ok() const { return k_ && fast_ && k_->has("enc0_attr_f_w") && k_->has("enc0_stage_32_64_f_w"); }
     void record(const EngineFrame& f, const Guides& g, uint64_t out);

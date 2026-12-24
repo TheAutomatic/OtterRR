@@ -1655,11 +1655,9 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
     // D3D12: the network reads the guides given as views (and the absent ones) itself, the same words through a table;
     // the ingest runs only for the copied ones
     GuideTable gt{};
-    // Vulkan host: with a depth of field guide or a responsivity mask (the 64-byte record) the network's direct reads
-    // (d3d_enc0_attr_f_w) hung the GPU beside another feature's work (validator: SECOND + CHURN + DOF); the ingest's
-    // copies give the same bits
     const bool wide = j.in[G_DOF].present || j.in[G_RESP].present;
-    const bool direct = network && !strcmp(r.ingest, "d3d_ingest") && c->engine.direct_guides_ok() && !no_direct_guides() && !(c->vk_host && wide);
+    const bool direct_ok_for_frame = wide ? c->engine.direct_wide_guides_ok() : c->engine.direct_guides_ok();
+    const bool direct = network && !strcmp(r.ingest, "d3d_ingest") && direct_ok_for_frame && !no_direct_guides();
     bool ingest = true;
     if (direct) {
         memcpy(gt.g, ip.g, sizeof gt.g);
@@ -1801,8 +1799,7 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
             // fully direct core guides
         } else if (!direct && c->vk_host && c->last_fallback_in.empty()) {
             if (no_direct_guides()) c->last_fallback_in = "ONR_RR_DIRECT_GUIDES=0";
-            else if (wide) c->last_fallback_in = "wide path (DOF/RESP) gated to copy";
-            else if (!c->engine.direct_guides_ok()) c->last_fallback_in = "d3d_enc0_attr_f/d3d_ae unavailable";
+            else if (!direct_ok_for_frame) c->last_fallback_in = wide ? "d3d_enc0_attr_f_w unavailable" : "d3d_enc0_attr_f/d3d_ae unavailable";
             else c->last_fallback_in = "ingest kernel is copy path";
         }
         const bool actual_sampler = EngineRuntimeTraceAccess::sampled(c->engine);
@@ -4660,11 +4657,6 @@ uint32_t vk_plan_direct(Ctx* c, Job& j, bool allow_direct_in, std::string& fallb
         fallback_reason = c->vk_direct_in_req ? "direct input self-test unavailable" : "disabled (mode)";
         return 0;
     }
-    // Narrow-path gate: wide guides (DOF / Responsivity) stay on safe copy path until separately proven.
-    if (j.in[G_DOF].present || j.in[G_RESP].present) {
-        fallback_reason = "wide path (DOF/RESP) gated to copy";
-        return 0;
-    }
     const OnrRrTexture* tex[G_COUNT];
     frame_textures(j.f, tex);
     bool ok[G_COUNT] = {};
@@ -4761,11 +4753,6 @@ bool vk_direct_output(Ctx* c, const Job& j, Rec& r, bool allow_direct_out, std::
     fallback_reason.clear();
     if (!allow_direct_out) {
         fallback_reason = c->vk_direct_out_req ? "direct output self-test unavailable" : "disabled (mode)";
-        return false;
-    }
-    // Narrow-path gate: wide guides (DOF / Responsivity) stay on safe copy path for both input and output.
-    if (j.in[G_DOF].present || j.in[G_RESP].present) {
-        fallback_reason = "wide path (DOF/RESP) gated to copy";
         return false;
     }
     auto& im = *static_cast<const OnrRrVkImage*>(j.f.output.resource);
