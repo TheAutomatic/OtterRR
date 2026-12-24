@@ -61,6 +61,10 @@ layout(push_constant, scalar) uniform P {
 #endif
 } pc;
 
+#if defined(ENC_F32) && ENC_F32 && !ONR_GFX11 && defined(LT_POST_PAIR) && defined(LT_POST_BPAIR) && defined(LT_POST_HW) && defined(LT_POST_SEC1) && !defined(POST_FIXUP) && !defined(POST_DELTA)
+#define LT_POST_PAIR_SCHED 1
+#endif
+
 #define EPS10 uintBitsToFloat(0x2edbe6ffu)
 
 #if defined(ENC_F32) && ENC_F32
@@ -152,23 +156,42 @@ void bicubic_hist_pair(float px, float py, uint tex_idx, out vec3 r0, out vec3 r
 #endif
     vec4 tx = bicubic_row(ix);
     PP float xm = pc.inv_size.x * (bx + tx.w);
+#ifndef LT_POST_PAIR_SCHED
     int i = int(bx - 0.5);
+#endif
     float xq = float(fixed8_coord(xm, pc.size.x)) * (1.0 / 256.0) + 0.5;
+#ifdef LT_POST_PAIR_SCHED
+    // The base is already a half-integer in the bounded history grid.
+    float xl = bx - 1.0, xr = bx + 2.0;
+#else
     float xl = float(i - 1) + 0.5, xr = float(i + 2) + 0.5;
+#endif
 
     vec4 ty0 = bicubic_row(iy0);
     vec4 ty1 = ty0;
     if (iy1 != iy0) ty1 = bicubic_row(iy1);
 
     PP float ym0 = pc.inv_size.y * (by0 + ty0.w);
+#ifndef LT_POST_PAIR_SCHED
     int j0 = int(by0 - 0.5);
+#endif
     float yq0 = float(fixed8_coord(ym0, pc.size.y)) * (1.0 / 256.0) + 0.5;
+#ifdef LT_POST_PAIR_SCHED
+    float yt0 = by0 - 1.0, yb0 = by0 + 2.0;
+#else
     float yt0 = float(j0 - 1) + 0.5, yb0 = float(j0 + 2) + 0.5;
+#endif
 
     PP float ym1 = pc.inv_size.y * (by1 + ty1.w);
+#ifndef LT_POST_PAIR_SCHED
     int j1 = int(by1 - 0.5);
+#endif
     float yq1 = float(fixed8_coord(ym1, pc.size.y)) * (1.0 / 256.0) + 0.5;
+#ifdef LT_POST_PAIR_SCHED
+    float yt1 = by1 - 1.0, yb1 = by1 + 2.0;
+#else
     float yt1 = float(j1 - 1) + 0.5, yb1 = float(j1 + 2) + 0.5;
+#endif
 
     r0 = bicubic_sum(tx, ty0,
         vec3(f16vec3(textureLod(sampler2D(tex[tex_idx], tex_smp), vec2(xl, yq0), 0.0).xyz)),
@@ -356,6 +379,11 @@ shared f16vec2 ls_n[416];
 #endif
 #endif
 ivec2 ls_o;
+#ifdef LT_POST_PAIR_SCHED
+#define LS_TILE_INDEX(x, r) (clamp(ls_o.y + (r), 0, pc.lr_size.y - 1) * pc.lr_size.x + clamp(ls_o.x + (x), 0, pc.lr_size.x - 1))
+#else
+#define LS_TILE_INDEX(x, r) ((ls_o.y + (r)) * pc.lr_size.x + ls_o.x + (x))
+#endif
 void ls_fill(ivec2 g) {
     uint li = gl_LocalInvocationIndex;
     // the group's first and last pair, with main()'s own expressions for their positions (the same roundings)
@@ -363,15 +391,22 @@ void ls_fill(ivec2 g) {
     PP float bx = fma(float(g.x + 15) + 0.5, pc.scale.x, pc.offset.x), by = fma(pc.scale.y, float(g.y + 30) + 0.5, pc.offset.y);
     ivec2 a = ivec2(int(floor(ax - 0.5)), int(floor(ay - 0.5))) - 1;
     ivec2 b = ivec2(int(floor(bx - 0.5)), int(floor(by - 0.5))) + 2;
+#ifdef LT_POST_PAIR_SCHED
+    // Keep the full footprint in LDS, including repeated edge texels.
+    // The same 16 x 25 bound holds before clamping for scale <= 2/3.
+    ls_o = a;
+    ivec2 e = b - a;
+#else
     ls_o = clamp(a, ivec2(0), pc.lr_size - 1);
     ivec2 e = clamp(b, ivec2(0), pc.lr_size - 1) - ls_o;
+#endif
     int x = int(li & 15u);
     if (x <= e.x) {
 #if defined(LT_POST_BPAIR) && !defined(POST_DELTA) && defined(LT_TILE16)
         if ((pc.reset & 64u) != 0u) {
             for (int r = int(li >> 4); r <= e.y; r += 16) {
                 uint q = uint(r * 16 + x);
-                uvec4 pk = AT32(RoU32x4Buf, pc.tile, (ls_o.y + r) * pc.lr_size.x + ls_o.x + x, 16u).v[0];
+                uvec4 pk = AT32(RoU32x4Buf, pc.tile, LS_TILE_INDEX(x, r), 16u).v[0];
                 f16vec2 p0 = unpackFloat2x16(pk.x);
                 f16vec2 p1 = unpackFloat2x16(pk.y);
                 f16vec2 p2 = unpackFloat2x16(pk.z);
@@ -385,7 +420,7 @@ void ls_fill(ivec2 g) {
         for (int r = int(li >> 4); r <= e.y; r += 16) {
             uint q = uint(r * 16 + x);
 #if defined(LT_POST_BPAIR) && !defined(POST_DELTA)
-            uint64_t taddr = uint64_t(pc.tile) + uint64_t(uint((ls_o.y + r) * pc.lr_size.x + ls_o.x + x) * 24u);
+            uint64_t taddr = uint64_t(pc.tile) + uint64_t(uint(LS_TILE_INDEX(x, r)) * 24u);
             F16x4Buf tb = F16x4Buf(taddr);
             ls_t[2u * q] = tb.v[0], ls_t[2u * q + 1u] = tb.v[1];
             ls_n[q] = unpackFloat2x16(RoU32Buf(taddr + 16ul).v[0]);
@@ -407,6 +442,7 @@ void ls_fill(ivec2 g) {
 #endif
     barrier();
 }
+#undef LS_TILE_INDEX
 #endif
 
 void splat_pair(int X, float fx, float fy0, float fy1, out Splat s0, out Splat s1) {
@@ -431,14 +467,24 @@ void splat_pair(int X, float fx, float fy0, float fy1, out Splat s0, out Splat s
     for (int k = -1; k <= 2; ++k) {
         PP float16_t dxk = dx0 + float16_t(k);
         PP float16_t dx2 = dxk * dxk;
+#if !defined(LT_POST_PAIR_SCHED) || !defined(LT_POST_LDS)
         int cx = clamp(r8 + k, 0, pc.lr_size.x - 1);
+#endif
         for (int j = -1; j <= 2; ++j) {
 #ifdef LT_POST_NOCORNER
             if ((k == -1 || k == 2) && (j == -1 || j == 2)) continue;
 #endif
+#if defined(LT_POST_PAIR_SCHED) && defined(LT_POST_LDS)
+            // One LDS base for the 4x4 footprint plus constant tap offsets.
+            uint q = uint((base - 1 - ls_o.y) * 16 + (r8 - 1 - ls_o.x))
+                   + uint((j + 1) * 16 + k + 1);
+#else
             int cy = clamp(base + j, 0, pc.lr_size.y - 1);
 #ifdef LT_POST_LDS
             uint q = uint((cy - ls_o.y) * 16 + cx - ls_o.x);
+#endif
+#endif
+#ifdef LT_POST_LDS
             f16vec4 c = ls_t[2u * q], a = ls_t[2u * q + 1u];
 #ifdef POST_DELTA
             f16vec4 t2 = ls_n[q];
@@ -751,7 +797,17 @@ void pixel(int X, int Y, float fx, float fy, Splat sp, out vec3 out1, out vec3 o
     [[unroll]] for (int i = 0; i < 4; ++i) {
         if (uint(i) >= nl) break;
         int k = int((rsl >> uint(i * 3)) & 7u) - 1;
+#ifdef LT_POST_PAIR_SCHED
+        // New slots are allocated in candidate order. Candidate i can only
+        // reuse a previous slot or allocate a slot numbered at most i.
+        vec3 smp = sm0;
+        if (i >= 1 && k == 1) smp = sm1;
+        if (i >= 2 && k == 2) smp = sm2;
+        if (i >= 3 && k == 3) smp = sm3;
+        if (k < 0) smp = net_h;
+#else
         vec3 smp = k < 0 ? net_h : k == 0 ? sm0 : k == 1 ? sm1 : k == 2 ? sm2 : sm3;
+#endif
         PP float w = g_wc[i];
         if (i == 0) accu = w * smp;
         else accu = fma(vec3(w), smp, accu);
@@ -889,17 +945,29 @@ void main() {
     ls_fill(pc.origin + tile);
 #endif
     Splat s0, s1;
+#ifndef LT_POST_PAIR_SCHED
     if (v0) splat_pair(X, fx, fy0, fy1, s0, s1);
+#endif
 #ifdef LT_POST_PAIR
     bool split_y = (fy0 < 0.0) || (fy1 >= float(pc.lr_size.y));
     PP vec3 col = vec3(0.0);
 #else
     vec3 o1t = vec3(0.0), o1b = vec3(0.0);
 #endif
-    [[dont_unroll]] for (int p = 0; p < 2; ++p) {
+#ifdef LT_POST_PAIR_SCHED
+    [[unroll]]
+#else
+    [[dont_unroll]]
+#endif
+    for (int p = 0; p < 2; ++p) {
         if (!(p == 0 ? v0 : v1)) continue;
 #ifdef LT_POST_PAIR
         if (p == 0 || split_y) pair_fetch(X, Y0, fx, p == 0 ? (split_y ? fy0 : 0.5 * (fy0 + fy1)) : fy1);
+#endif
+#ifdef LT_POST_PAIR_SCHED
+        // Start history sampling before the independent 4x4 splat.
+        // A valid second row implies the first row was also valid.
+        if (p == 0) splat_pair(X, fx, fy0, fy1, s0, s1);
 #endif
         int Y = Y0 + p;
         vec3 o1, o2;

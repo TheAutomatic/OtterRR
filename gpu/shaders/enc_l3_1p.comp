@@ -102,17 +102,17 @@ void main() {
     {
         QC8 d = slim_bias_col(wb + OFF_L3E_B_DFN, 0u);
         QA8 dw0, dw1;
-        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, 0u,   128u, ROW);
-        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, 16u,  128u, ROW);
+        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, SLIM_K(0u),   SLIM_LD(128u), ROW);
+        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, SLIM_K(16u),  SLIM_LD(128u), ROW);
         MMA(d, dw0, x0) MMA(d, dw1, x1)
-        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, 32u,  128u, ROW);
-        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, 48u,  128u, ROW);
+        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, SLIM_K(32u),  SLIM_LD(128u), ROW);
+        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, SLIM_K(48u),  SLIM_LD(128u), ROW);
         MMA(d, dw0, x2) MMA(d, dw1, x3)
-        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, 64u,  128u, ROW);
-        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, 80u,  128u, ROW);
+        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, SLIM_K(64u),  SLIM_LD(128u), ROW);
+        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, SLIM_K(80u),  SLIM_LD(128u), ROW);
         MMA(d, dw0, x4) MMA(d, dw1, x5)
-        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, 96u,  128u, ROW);
-        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, 112u, 128u, ROW);
+        coopMatLoad(dw0, E4View(wb + OFF_L3E_W_DFN).v, SLIM_K(96u),  SLIM_LD(128u), ROW);
+        coopMatLoad(dw1, E4View(wb + OFF_L3E_W_DFN).v, SLIM_K(112u), SLIM_LD(128u), ROW);
         MMA(d, dw0, x6) MMA(d, dw1, x7)
         SLIM_ROWS(d)
 
@@ -176,12 +176,12 @@ void main() {
             uint k0 = s * 128u;
             #define MRG_L3_KSTEP(bk_, koff_) { \
                 QA8 m0_, m1_; \
-                coopMatLoad(m0_, E4View(wb + OFF_L3E_W_MRG_OUT).v, (r0 + 0u)  * 512u + k0 + (koff_), 512u, ROW); \
-                coopMatLoad(m1_, E4View(wb + OFF_L3E_W_MRG_OUT).v, (r0 + 16u) * 512u + k0 + (koff_), 512u, ROW); \
+                coopMatLoad(m0_, E4View(wb + OFF_L3E_W_MRG_OUT).v, (r0 + 0u)  * 512u + SLIM_K(k0) + SLIM_K(koff_), SLIM_LD(512u), ROW); \
+                coopMatLoad(m1_, E4View(wb + OFF_L3E_W_MRG_OUT).v, (r0 + 16u) * 512u + SLIM_K(k0) + SLIM_K(koff_), SLIM_LD(512u), ROW); \
                 MMA(y0, m0_, bk_) MMA(y1, m1_, bk_) \
                 if (sg < 2u) { \
                     QA8 m2_; \
-                    coopMatLoad(m2_, E4View(wb + OFF_L3E_W_MRG_OUT).v, r2 * 512u + k0 + (koff_), 512u, ROW); \
+                    coopMatLoad(m2_, E4View(wb + OFF_L3E_W_MRG_OUT).v, r2 * 512u + SLIM_K(k0) + SLIM_K(koff_), SLIM_LD(512u), ROW); \
                     MMA(y2, m2_, bk_) \
                 } }
             MRG_L3_KSTEP(b0, 0u)  MRG_L3_KSTEP(b1, 16u)

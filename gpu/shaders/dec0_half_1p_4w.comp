@@ -66,11 +66,11 @@ layout(push_constant, scalar) uniform P {
 } pc;
 
 uint dec0_unorm8(float16_t v) {
-    return uint(clamp(float(v), 0.0, 1.0) * 255.0 + 0.5);
+    return floatBitsToUint(fma(clamp(float(v), 0.0, 1.0), 255.0, 12582912.0)) & 255u;
 }
 
 uint dec0_snorm8(float16_t v) {
-    return uint(int(clamp(float(v), -1.0, 1.0) * 127.0 + (v < 0.0hf ? -0.5 : 0.5))) & 0xffu;
+    return floatBitsToUint(fma(clamp(float(v), -1.0, 1.0), 127.0, 12582912.0)) & 255u;
 }
 
 float dec0_tanh_f32(float x) {
@@ -183,23 +183,15 @@ void main() {
             SLIM_UNPACK_PLANE(baa0, baa1, wa)
             SLIM_UNPACK_PLANE(bab0, bab1, wb)
             uint k0 = q * 32u;
-            QA8 m0, m1, m2, m3;
-            coopMatLoad(m0, E4View(w_mrg_in).v, 0u  * 128u + k0, 128u, ROW);
-            coopMatLoad(m1, E4View(w_mrg_in).v, 16u * 128u + k0, 128u, ROW);
-            coopMatLoad(m2, E4View(w_mrg_in).v, 32u * 128u + k0, 128u, ROW);
-            coopMatLoad(m3, E4View(w_mrg_in).v, 48u * 128u + k0, 128u, ROW);
-            MMA(ya0, m0, baa0) MMA(yb0, m0, bab0)
-            MMA(ya1, m1, baa0) MMA(yb1, m1, bab0)
-            MMA(ya2, m2, baa0) MMA(yb2, m2, bab0)
-            MMA(ya3, m3, baa0) MMA(yb3, m3, bab0)
-            coopMatLoad(m0, E4View(w_mrg_in).v, 0u  * 128u + k0 + 16u, 128u, ROW);
-            coopMatLoad(m1, E4View(w_mrg_in).v, 16u * 128u + k0 + 16u, 128u, ROW);
-            coopMatLoad(m2, E4View(w_mrg_in).v, 32u * 128u + k0 + 16u, 128u, ROW);
-            coopMatLoad(m3, E4View(w_mrg_in).v, 48u * 128u + k0 + 16u, 128u, ROW);
-            MMA(ya0, m0, baa1) MMA(yb0, m0, bab1)
-            MMA(ya1, m1, baa1) MMA(yb1, m1, bab1)
-            MMA(ya2, m2, baa1) MMA(yb2, m2, bab1)
-            MMA(ya3, m3, baa1) MMA(yb3, m3, bab1)
+            QA8 m0, m1;
+            SLIM_LOAD_PAIR_ROW(w_mrg_in, 0u,  k0, 128u, m0, m1)
+            MMA(ya0, m0, baa0) MMA(yb0, m0, bab0) MMA(ya0, m1, baa1) MMA(yb0, m1, bab1)
+            SLIM_LOAD_PAIR_ROW(w_mrg_in, 16u, k0, 128u, m0, m1)
+            MMA(ya1, m0, baa0) MMA(yb1, m0, bab0) MMA(ya1, m1, baa1) MMA(yb1, m1, bab1)
+            SLIM_LOAD_PAIR_ROW(w_mrg_in, 32u, k0, 128u, m0, m1)
+            MMA(ya2, m0, baa0) MMA(yb2, m0, bab0) MMA(ya2, m1, baa1) MMA(yb2, m1, bab1)
+            SLIM_LOAD_PAIR_ROW(w_mrg_in, 48u, k0, 128u, m0, m1)
+            MMA(ya3, m0, baa0) MMA(yb3, m0, bab0) MMA(ya3, m1, baa1) MMA(yb3, m1, bab1)
         }
         float s_skip_f = float(uint16BitsToFloat16(uint16_t(pc.s_skip)));
         U32x4RO yv = U32x4RO(pc.y_hi);
@@ -256,11 +248,11 @@ void main() {
         QC8 ta = slim_bias_col(b_tail, 0u);
         QC8 tb = ta;
         QA8 wt0, wt1;
-        coopMatLoad(wt0, E4View(w_tail).v, 0u,  64u, ROW);
-        coopMatLoad(wt1, E4View(w_tail).v, 16u, 64u, ROW);
+        coopMatLoad(wt0, E4View(w_tail).v, SLIM_K(0u),  SLIM_LD(64u), ROW);
+        coopMatLoad(wt1, E4View(w_tail).v, SLIM_K(16u), SLIM_LD(64u), ROW);
         MMA(ta, wt0, ha0) MMA(tb, wt0, hb0) MMA(ta, wt1, ha1) MMA(tb, wt1, hb1)
-        coopMatLoad(wt0, E4View(w_tail).v, 32u, 64u, ROW);
-        coopMatLoad(wt1, E4View(w_tail).v, 48u, 64u, ROW);
+        coopMatLoad(wt0, E4View(w_tail).v, SLIM_K(32u), SLIM_LD(64u), ROW);
+        coopMatLoad(wt1, E4View(w_tail).v, SLIM_K(48u), SLIM_LD(64u), ROW);
         MMA(ta, wt0, ha2) MMA(tb, wt0, hb2) MMA(ta, wt1, ha3) MMA(tb, wt1, hb3)
         SLIM_ROWS(ta) SLIM_ROWS(tb)
         MH hta = MH(ta), htb = MH(tb);
@@ -294,13 +286,10 @@ void main() {
     [[dont_unroll]] for (uint sub = 0u; sub < 4u; ++sub) {
         QC8 ma = slim_bias_col(b_main, sub * 16u);
         QC8 mb = ma;
-        uint wm_off = sub * 16u * 64u;
         QA8 wm0, wm1;
-        coopMatLoad(wm0, E4View(w_main).v, wm_off + 0u,  64u, ROW);
-        coopMatLoad(wm1, E4View(w_main).v, wm_off + 16u, 64u, ROW);
+        SLIM_LOAD_PAIR_ROW(w_main, sub * 16u, 0u,  64u, wm0, wm1)
         MMA(ma, wm0, ha0) MMA(mb, wm0, hb0) MMA(ma, wm1, ha1) MMA(mb, wm1, hb1)
-        coopMatLoad(wm0, E4View(w_main).v, wm_off + 32u, 64u, ROW);
-        coopMatLoad(wm1, E4View(w_main).v, wm_off + 48u, 64u, ROW);
+        SLIM_LOAD_PAIR_ROW(w_main, sub * 16u, 32u, 64u, wm0, wm1)
         MMA(ma, wm0, ha2) MMA(mb, wm0, hb2) MMA(ma, wm1, ha3) MMA(mb, wm1, hb3)
         SLIM_ROWS(ma) SLIM_ROWS(mb)
         MH hma = MH(ma), hmb = MH(mb);

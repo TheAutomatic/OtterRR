@@ -99,17 +99,17 @@
             QC8 fq0_ = slim_bias_col((b_qkv_), hd_ * 32u), fq1_ = slim_bias_col((b_qkv_), hd_ * 32u + 16u); \
             uint oq_ = hd_ * 32u * 96u; \
             QA8 a0_, a1_; \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 0u,  96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 0u,  96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(0u),  SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(0u),  SLIM_LD(96u), ROW); \
             MMA(fq0_, a0_, x0_) MMA(fq1_, a1_, x0_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 16u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 16u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(16u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(16u), SLIM_LD(96u), ROW); \
             MMA(fq0_, a0_, x1_) MMA(fq1_, a1_, x1_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 32u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 32u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(32u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(32u), SLIM_LD(96u), ROW); \
             MMA(fq0_, a0_, x2_) MMA(fq1_, a1_, x2_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 48u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 48u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(48u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(48u), SLIM_LD(96u), ROW); \
             MMA(fq0_, a0_, x3_) MMA(fq1_, a1_, x3_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 64u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 64u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(64u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(64u), SLIM_LD(96u), ROW); \
             MMA(fq0_, a0_, x4_) MMA(fq1_, a1_, x4_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 80u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 80u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(80u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(80u), SLIM_LD(96u), ROW); \
             MMA(fq0_, a0_, x5_) MMA(fq1_, a1_, x5_) \
             SLIM_Q8_TO_B(q0_, fq0_) SLIM_Q8_TO_B(q1_, fq1_) \
         } \
@@ -118,17 +118,17 @@
             QC8 fk0_ = slim_bias_col((b_qkv_), 96u + hd_ * 32u), fk1_ = slim_bias_col((b_qkv_), 96u + hd_ * 32u + 16u); \
             uint ok_ = (96u + hd_ * 32u) * 96u; \
             QA8 a0_, a1_; \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 0u,  96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 0u,  96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(0u),  SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(0u),  SLIM_LD(96u), ROW); \
             MMA(fk0_, a0_, x0_) MMA(fk1_, a1_, x0_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 16u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 16u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(16u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(16u), SLIM_LD(96u), ROW); \
             MMA(fk0_, a0_, x1_) MMA(fk1_, a1_, x1_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 32u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 32u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(32u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(32u), SLIM_LD(96u), ROW); \
             MMA(fk0_, a0_, x2_) MMA(fk1_, a1_, x2_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 48u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 48u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(48u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(48u), SLIM_LD(96u), ROW); \
             MMA(fk0_, a0_, x3_) MMA(fk1_, a1_, x3_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 64u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 64u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(64u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(64u), SLIM_LD(96u), ROW); \
             MMA(fk0_, a0_, x4_) MMA(fk1_, a1_, x4_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 80u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 80u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(80u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(80u), SLIM_LD(96u), ROW); \
             MMA(fk0_, a0_, x5_) MMA(fk1_, a1_, x5_) \
             SLIM_Q8_TO_A(k0_, fk0_) SLIM_Q8_TO_A(k1_, fk1_) \
         } \
@@ -146,22 +146,22 @@
             uint ov_ = (192u + hd_ * 32u) * 96u; \
             SLIM_A_ACT xt_; SLIM_B_WEIGHT b0_, b1_; \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x0_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 0u,  96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 0u,  96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(0u),  SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(0u),  SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x1_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 16u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 16u, 96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(16u), SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(16u), SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x2_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 32u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 32u, 96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(32u), SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(32u), SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x3_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 48u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 48u, 96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(48u), SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(48u), SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x4_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 64u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 64u, 96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(64u), SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(64u), SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x5_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 80u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 80u, 96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(80u), SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(80u), SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             SLIM_Q8_TO_A(v0_, fv0_) SLIM_Q8_TO_A(v1_, fv1_) \
         } \
@@ -178,17 +178,17 @@
         { \
             QA8 wp0_, wp1_; \
             uint oh_ = hd_ * 32u; \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 0u  * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 0u  * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 0u,  oh_, 96u, wp0_, wp1_) \
             MMA(p0_, wp0_, oq0_) MMA(p0_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 16u * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 16u * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 16u, oh_, 96u, wp0_, wp1_) \
             MMA(p1_, wp0_, oq0_) MMA(p1_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 32u * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 32u * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 32u, oh_, 96u, wp0_, wp1_) \
             MMA(p2_, wp0_, oq0_) MMA(p2_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 48u * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 48u * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 48u, oh_, 96u, wp0_, wp1_) \
             MMA(p3_, wp0_, oq0_) MMA(p3_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 64u * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 64u * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 64u, oh_, 96u, wp0_, wp1_) \
             MMA(p4_, wp0_, oq0_) MMA(p4_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 80u * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 80u * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 80u, oh_, 96u, wp0_, wp1_) \
             MMA(p5_, wp0_, oq0_) MMA(p5_, wp1_, oq1_) \
         } \
     } \
@@ -209,19 +209,19 @@
         { \
             QC8 u_ = slim_bias_col(bu_b_, j_); \
             QC8 v_ = slim_bias_col(bv_b_, j_); \
-            QA8 wu_, wv_; \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 0u,  96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 0u,  96u, ROW); \
-            MMA(u_, wu_, x0_) MMA(v_, wv_, x0_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 16u, 96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 16u, 96u, ROW); \
-            MMA(u_, wu_, x1_) MMA(v_, wv_, x1_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 32u, 96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 32u, 96u, ROW); \
-            MMA(u_, wu_, x2_) MMA(v_, wv_, x2_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 48u, 96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 48u, 96u, ROW); \
-            MMA(u_, wu_, x3_) MMA(v_, wv_, x3_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 64u, 96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 64u, 96u, ROW); \
-            MMA(u_, wu_, x4_) MMA(v_, wv_, x4_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 80u, 96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 80u, 96u, ROW); \
-            MMA(u_, wu_, x5_) MMA(v_, wv_, x5_) \
+            QA8 w0_, w1_; \
+            SLIM_LOAD_PAIR_ROW(wu_b_, j_, 0u,  96u, w0_, w1_) \
+            MMA(u_, w0_, x0_) MMA(u_, w1_, x1_) \
+            SLIM_LOAD_PAIR_ROW(wv_b_, j_, 0u,  96u, w0_, w1_) \
+            MMA(v_, w0_, x0_) MMA(v_, w1_, x1_) \
+            SLIM_LOAD_PAIR_ROW(wu_b_, j_, 32u, 96u, w0_, w1_) \
+            MMA(u_, w0_, x2_) MMA(u_, w1_, x3_) \
+            SLIM_LOAD_PAIR_ROW(wv_b_, j_, 32u, 96u, w0_, w1_) \
+            MMA(v_, w0_, x2_) MMA(v_, w1_, x3_) \
+            SLIM_LOAD_PAIR_ROW(wu_b_, j_, 64u, 96u, w0_, w1_) \
+            MMA(u_, w0_, x4_) MMA(u_, w1_, x5_) \
+            SLIM_LOAD_PAIR_ROW(wv_b_, j_, 64u, 96u, w0_, w1_) \
+            MMA(v_, w0_, x4_) MMA(v_, w1_, x5_) \
             [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
                 vec2 r_ = clamp(vec2(v_[i_], v_[i_ + 1]), vec2(0.0), vec2(16.0)); \
                 fe4m3vec2 qg_ = slim_qe4_pair32(vec2(u_[i_], u_[i_ + 1]) * (r_ * r_)); \
@@ -229,15 +229,13 @@
             } \
         } \
         { \
-            QA8 w0_, w1_, w2_; \
-            coopMatLoad(w0_, E4View(w_fc2_).v, 0u  * 144u + j_, 144u, ROW); \
-            coopMatLoad(w1_, E4View(w_fc2_).v, 16u * 144u + j_, 144u, ROW); \
-            coopMatLoad(w2_, E4View(w_fc2_).v, 32u * 144u + j_, 144u, ROW); \
-            MMA(m0_, w0_, g_) MMA(m1_, w1_, g_) MMA(m2_, w2_, g_) \
-            coopMatLoad(w0_, E4View(w_fc2_).v, 48u * 144u + j_, 144u, ROW); \
-            coopMatLoad(w1_, E4View(w_fc2_).v, 64u * 144u + j_, 144u, ROW); \
-            coopMatLoad(w2_, E4View(w_fc2_).v, 80u * 144u + j_, 144u, ROW); \
-            MMA(m3_, w0_, g_) MMA(m4_, w1_, g_) MMA(m5_, w2_, g_) \
+            QA8 w0_, w1_; \
+            SLIM_LOAD_PAIR_FC2((w_fc2_), 0u,  j_, 96u, 144u, w0_, w1_) \
+            MMA(m0_, w0_, g_) MMA(m1_, w1_, g_) \
+            SLIM_LOAD_PAIR_FC2((w_fc2_), 32u, j_, 96u, 144u, w0_, w1_) \
+            MMA(m2_, w0_, g_) MMA(m3_, w1_, g_) \
+            SLIM_LOAD_PAIR_FC2((w_fc2_), 64u, j_, 96u, 144u, w0_, w1_) \
+            MMA(m4_, w0_, g_) MMA(m5_, w1_, g_) \
         } \
     } \
     SLIM_RESID_Q8((x0_), (x0_), m0_) SLIM_RESID_Q8((x1_), (x1_), m1_) \
@@ -259,17 +257,17 @@
             QC8 fqb0_ = fqa0_, fqb1_ = fqa1_; \
             uint oq_ = hd_ * 32u * 96u; \
             QA8 a0_, a1_; \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 0u,  96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 0u,  96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(0u),  SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(0u),  SLIM_LD(96u), ROW); \
             MMA(fqa0_, a0_, xa0_) MMA(fqb0_, a0_, xb0_) MMA(fqa1_, a1_, xa0_) MMA(fqb1_, a1_, xb0_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 16u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 16u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(16u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(16u), SLIM_LD(96u), ROW); \
             MMA(fqa0_, a0_, xa1_) MMA(fqb0_, a0_, xb1_) MMA(fqa1_, a1_, xa1_) MMA(fqb1_, a1_, xb1_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 32u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 32u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(32u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(32u), SLIM_LD(96u), ROW); \
             MMA(fqa0_, a0_, xa2_) MMA(fqb0_, a0_, xb2_) MMA(fqa1_, a1_, xa2_) MMA(fqb1_, a1_, xb2_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 48u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 48u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(48u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(48u), SLIM_LD(96u), ROW); \
             MMA(fqa0_, a0_, xa3_) MMA(fqb0_, a0_, xb3_) MMA(fqa1_, a1_, xa3_) MMA(fqb1_, a1_, xb3_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 64u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 64u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(64u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(64u), SLIM_LD(96u), ROW); \
             MMA(fqa0_, a0_, xa4_) MMA(fqb0_, a0_, xb4_) MMA(fqa1_, a1_, xa4_) MMA(fqb1_, a1_, xb4_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 80u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + 80u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(80u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 96u + SLIM_K(80u), SLIM_LD(96u), ROW); \
             MMA(fqa0_, a0_, xa5_) MMA(fqb0_, a0_, xb5_) MMA(fqa1_, a1_, xa5_) MMA(fqb1_, a1_, xb5_) \
             SLIM_Q8_TO_B(qa0_, fqa0_) SLIM_Q8_TO_B(qa1_, fqa1_) \
             SLIM_Q8_TO_B(qb0_, fqb0_) SLIM_Q8_TO_B(qb1_, fqb1_) \
@@ -280,17 +278,17 @@
             QC8 fkb0_ = fka0_, fkb1_ = fka1_; \
             uint ok_ = (96u + hd_ * 32u) * 96u; \
             QA8 a0_, a1_; \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 0u,  96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 0u,  96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(0u),  SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(0u),  SLIM_LD(96u), ROW); \
             MMA(fka0_, a0_, xa0_) MMA(fkb0_, a0_, xb0_) MMA(fka1_, a1_, xa0_) MMA(fkb1_, a1_, xb0_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 16u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 16u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(16u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(16u), SLIM_LD(96u), ROW); \
             MMA(fka0_, a0_, xa1_) MMA(fkb0_, a0_, xb1_) MMA(fka1_, a1_, xa1_) MMA(fkb1_, a1_, xb1_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 32u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 32u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(32u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(32u), SLIM_LD(96u), ROW); \
             MMA(fka0_, a0_, xa2_) MMA(fkb0_, a0_, xb2_) MMA(fka1_, a1_, xa2_) MMA(fkb1_, a1_, xb2_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 48u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 48u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(48u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(48u), SLIM_LD(96u), ROW); \
             MMA(fka0_, a0_, xa3_) MMA(fkb0_, a0_, xb3_) MMA(fka1_, a1_, xa3_) MMA(fkb1_, a1_, xb3_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 64u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 64u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(64u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(64u), SLIM_LD(96u), ROW); \
             MMA(fka0_, a0_, xa4_) MMA(fkb0_, a0_, xb4_) MMA(fka1_, a1_, xa4_) MMA(fkb1_, a1_, xb4_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 80u, 96u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + 80u, 96u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(80u), SLIM_LD(96u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 96u + SLIM_K(80u), SLIM_LD(96u), ROW); \
             MMA(fka0_, a0_, xa5_) MMA(fkb0_, a0_, xb5_) MMA(fka1_, a1_, xa5_) MMA(fkb1_, a1_, xb5_) \
             SLIM_Q8_TO_A(ka0_, fka0_) SLIM_Q8_TO_A(ka1_, fka1_) \
             SLIM_Q8_TO_A(kb0_, fkb0_) SLIM_Q8_TO_A(kb1_, fkb1_) \
@@ -312,22 +310,22 @@
             uint ov_ = (192u + hd_ * 32u) * 96u; \
             SLIM_A_ACT xta_, xtb_; SLIM_B_WEIGHT b0_, b1_; \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa0_)[i_]; xtb_[i_] = (xb0_)[i_]; } \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 0u,  96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 0u,  96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(0u),  SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(0u),  SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa1_)[i_]; xtb_[i_] = (xb1_)[i_]; } \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 16u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 16u, 96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(16u), SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(16u), SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa2_)[i_]; xtb_[i_] = (xb2_)[i_]; } \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 32u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 32u, 96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(32u), SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(32u), SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa3_)[i_]; xtb_[i_] = (xb3_)[i_]; } \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 48u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 48u, 96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(48u), SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(48u), SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa4_)[i_]; xtb_[i_] = (xb4_)[i_]; } \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 64u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 64u, 96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(64u), SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(64u), SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { xta_[i_] = (xa5_)[i_]; xtb_[i_] = (xb5_)[i_]; } \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 80u, 96u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + 80u, 96u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(80u), SLIM_LD(96u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 96u + SLIM_K(80u), SLIM_LD(96u), COL); \
             SLIM_MM_LEFT(fva0_, xta_, b0_) SLIM_MM_LEFT(fvb0_, xtb_, b0_) SLIM_MM_LEFT(fva1_, xta_, b1_) SLIM_MM_LEFT(fvb1_, xtb_, b1_) \
             SLIM_Q8_TO_A(va0_, fva0_) SLIM_Q8_TO_A(va1_, fva1_) \
             SLIM_Q8_TO_A(vb0_, fvb0_) SLIM_Q8_TO_A(vb1_, fvb1_) \
@@ -349,17 +347,17 @@
         { \
             QA8 wp0_, wp1_; \
             uint oh_ = hd_ * 32u; \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 0u  * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 0u  * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 0u,  oh_, 96u, wp0_, wp1_) \
             MMA(pa0_, wp0_, oqa0_) MMA(pb0_, wp0_, oqb0_) MMA(pa0_, wp1_, oqa1_) MMA(pb0_, wp1_, oqb1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 16u * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 16u * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 16u, oh_, 96u, wp0_, wp1_) \
             MMA(pa1_, wp0_, oqa0_) MMA(pb1_, wp0_, oqb0_) MMA(pa1_, wp1_, oqa1_) MMA(pb1_, wp1_, oqb1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 32u * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 32u * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 32u, oh_, 96u, wp0_, wp1_) \
             MMA(pa2_, wp0_, oqa0_) MMA(pb2_, wp0_, oqb0_) MMA(pa2_, wp1_, oqa1_) MMA(pb2_, wp1_, oqb1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 48u * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 48u * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 48u, oh_, 96u, wp0_, wp1_) \
             MMA(pa3_, wp0_, oqa0_) MMA(pb3_, wp0_, oqb0_) MMA(pa3_, wp1_, oqa1_) MMA(pb3_, wp1_, oqb1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 64u * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 64u * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 64u, oh_, 96u, wp0_, wp1_) \
             MMA(pa4_, wp0_, oqa0_) MMA(pb4_, wp0_, oqb0_) MMA(pa4_, wp1_, oqa1_) MMA(pb4_, wp1_, oqb1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 80u * 96u + oh_, 96u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 80u * 96u + oh_ + 16u, 96u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 80u, oh_, 96u, wp0_, wp1_) \
             MMA(pa5_, wp0_, oqa0_) MMA(pb5_, wp0_, oqb0_) MMA(pa5_, wp1_, oqa1_) MMA(pb5_, wp1_, oqb1_) \
         } \
     } \
@@ -384,19 +382,19 @@
         { \
             QC8 ua_ = slim_bias_col(bu_b_, j_), ub_ = ua_; \
             QC8 va_ = slim_bias_col(bv_b_, j_), vb_ = va_; \
-            QA8 wu_, wv_; \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 0u,  96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 0u,  96u, ROW); \
-            MMA(ua_, wu_, xa0_) MMA(ub_, wu_, xb0_) MMA(va_, wv_, xa0_) MMA(vb_, wv_, xb0_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 16u, 96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 16u, 96u, ROW); \
-            MMA(ua_, wu_, xa1_) MMA(ub_, wu_, xb1_) MMA(va_, wv_, xa1_) MMA(vb_, wv_, xb1_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 32u, 96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 32u, 96u, ROW); \
-            MMA(ua_, wu_, xa2_) MMA(ub_, wu_, xb2_) MMA(va_, wv_, xa2_) MMA(vb_, wv_, xb2_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 48u, 96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 48u, 96u, ROW); \
-            MMA(ua_, wu_, xa3_) MMA(ub_, wu_, xb3_) MMA(va_, wv_, xa3_) MMA(vb_, wv_, xb3_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 64u, 96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 64u, 96u, ROW); \
-            MMA(ua_, wu_, xa4_) MMA(ub_, wu_, xb4_) MMA(va_, wv_, xa4_) MMA(vb_, wv_, xb4_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 96u + 80u, 96u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 96u + 80u, 96u, ROW); \
-            MMA(ua_, wu_, xa5_) MMA(ub_, wu_, xb5_) MMA(va_, wv_, xa5_) MMA(vb_, wv_, xb5_) \
+            QA8 w0_, w1_; \
+            SLIM_LOAD_PAIR_ROW(wu_b_, j_, 0u,  96u, w0_, w1_) \
+            MMA(ua_, w0_, xa0_) MMA(ub_, w0_, xb0_) MMA(ua_, w1_, xa1_) MMA(ub_, w1_, xb1_) \
+            SLIM_LOAD_PAIR_ROW(wv_b_, j_, 0u,  96u, w0_, w1_) \
+            MMA(va_, w0_, xa0_) MMA(vb_, w0_, xb0_) MMA(va_, w1_, xa1_) MMA(vb_, w1_, xb1_) \
+            SLIM_LOAD_PAIR_ROW(wu_b_, j_, 32u, 96u, w0_, w1_) \
+            MMA(ua_, w0_, xa2_) MMA(ub_, w0_, xb2_) MMA(ua_, w1_, xa3_) MMA(ub_, w1_, xb3_) \
+            SLIM_LOAD_PAIR_ROW(wv_b_, j_, 32u, 96u, w0_, w1_) \
+            MMA(va_, w0_, xa2_) MMA(vb_, w0_, xb2_) MMA(va_, w1_, xa3_) MMA(vb_, w1_, xb3_) \
+            SLIM_LOAD_PAIR_ROW(wu_b_, j_, 64u, 96u, w0_, w1_) \
+            MMA(ua_, w0_, xa4_) MMA(ub_, w0_, xb4_) MMA(ua_, w1_, xa5_) MMA(ub_, w1_, xb5_) \
+            SLIM_LOAD_PAIR_ROW(wv_b_, j_, 64u, 96u, w0_, w1_) \
+            MMA(va_, w0_, xa4_) MMA(vb_, w0_, xb4_) MMA(va_, w1_, xa5_) MMA(vb_, w1_, xb5_) \
             [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
                 vec2 ra_ = clamp(vec2(va_[i_], va_[i_ + 1]), vec2(0.0), vec2(16.0)); \
                 fe4m3vec2 qga_ = slim_qe4_pair32(vec2(ua_[i_], ua_[i_ + 1]) * (ra_ * ra_)); \
@@ -408,11 +406,11 @@
         } \
         { \
             QA8 w0_, w1_; \
-            coopMatLoad(w0_, E4View(w_fc2_).v, 0u  * 144u + j_, 144u, ROW); coopMatLoad(w1_, E4View(w_fc2_).v, 16u * 144u + j_, 144u, ROW); \
+            SLIM_LOAD_PAIR_FC2((w_fc2_), 0u,  j_, 96u, 144u, w0_, w1_) \
             MMA(ma0_, w0_, ga_) MMA(mb0_, w0_, gb_) MMA(ma1_, w1_, ga_) MMA(mb1_, w1_, gb_) \
-            coopMatLoad(w0_, E4View(w_fc2_).v, 32u * 144u + j_, 144u, ROW); coopMatLoad(w1_, E4View(w_fc2_).v, 48u * 144u + j_, 144u, ROW); \
+            SLIM_LOAD_PAIR_FC2((w_fc2_), 32u, j_, 96u, 144u, w0_, w1_) \
             MMA(ma2_, w0_, ga_) MMA(mb2_, w0_, gb_) MMA(ma3_, w1_, ga_) MMA(mb3_, w1_, gb_) \
-            coopMatLoad(w0_, E4View(w_fc2_).v, 64u * 144u + j_, 144u, ROW); coopMatLoad(w1_, E4View(w_fc2_).v, 80u * 144u + j_, 144u, ROW); \
+            SLIM_LOAD_PAIR_FC2((w_fc2_), 64u, j_, 96u, 144u, w0_, w1_) \
             MMA(ma4_, w0_, ga_) MMA(mb4_, w0_, gb_) MMA(ma5_, w1_, ga_) MMA(mb5_, w1_, gb_) \
         } \
     } \
@@ -437,21 +435,21 @@
             QC8 fq0_ = slim_bias_col((b_qkv_), hd_ * 32u), fq1_ = slim_bias_col((b_qkv_), hd_ * 32u + 16u); \
             uint oq_ = hd_ * 32u * 128u; \
             QA8 a0_, a1_; \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 0u,   128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + 0u,   128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(0u),   SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + SLIM_K(0u),   SLIM_LD(128u), ROW); \
             MMA(fq0_, a0_, x0_) MMA(fq1_, a1_, x0_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 16u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + 16u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(16u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + SLIM_K(16u),  SLIM_LD(128u), ROW); \
             MMA(fq0_, a0_, x1_) MMA(fq1_, a1_, x1_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 32u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + 32u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(32u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + SLIM_K(32u),  SLIM_LD(128u), ROW); \
             MMA(fq0_, a0_, x2_) MMA(fq1_, a1_, x2_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 48u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + 48u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(48u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + SLIM_K(48u),  SLIM_LD(128u), ROW); \
             MMA(fq0_, a0_, x3_) MMA(fq1_, a1_, x3_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 64u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + 64u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(64u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + SLIM_K(64u),  SLIM_LD(128u), ROW); \
             MMA(fq0_, a0_, x4_) MMA(fq1_, a1_, x4_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 80u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + 80u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(80u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + SLIM_K(80u),  SLIM_LD(128u), ROW); \
             MMA(fq0_, a0_, x5_) MMA(fq1_, a1_, x5_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 96u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + 96u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(96u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + SLIM_K(96u),  SLIM_LD(128u), ROW); \
             MMA(fq0_, a0_, x6_) MMA(fq1_, a1_, x6_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + 112u, 128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + 112u, 128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, oq_ + SLIM_K(112u), SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, oq_ + 16u * 128u + SLIM_K(112u), SLIM_LD(128u), ROW); \
             MMA(fq0_, a0_, x7_) MMA(fq1_, a1_, x7_) \
             SLIM_Q8_TO_B(q0_, fq0_) SLIM_Q8_TO_B(q1_, fq1_) \
         } \
@@ -460,21 +458,21 @@
             QC8 fk0_ = slim_bias_col((b_qkv_), 128u + hd_ * 32u), fk1_ = slim_bias_col((b_qkv_), 128u + hd_ * 32u + 16u); \
             uint ok_ = (128u + hd_ * 32u) * 128u; \
             QA8 a0_, a1_; \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 0u,   128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + 0u,   128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(0u),   SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + SLIM_K(0u),   SLIM_LD(128u), ROW); \
             MMA(fk0_, a0_, x0_) MMA(fk1_, a1_, x0_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 16u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + 16u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(16u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + SLIM_K(16u),  SLIM_LD(128u), ROW); \
             MMA(fk0_, a0_, x1_) MMA(fk1_, a1_, x1_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 32u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + 32u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(32u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + SLIM_K(32u),  SLIM_LD(128u), ROW); \
             MMA(fk0_, a0_, x2_) MMA(fk1_, a1_, x2_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 48u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + 48u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(48u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + SLIM_K(48u),  SLIM_LD(128u), ROW); \
             MMA(fk0_, a0_, x3_) MMA(fk1_, a1_, x3_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 64u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + 64u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(64u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + SLIM_K(64u),  SLIM_LD(128u), ROW); \
             MMA(fk0_, a0_, x4_) MMA(fk1_, a1_, x4_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 80u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + 80u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(80u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + SLIM_K(80u),  SLIM_LD(128u), ROW); \
             MMA(fk0_, a0_, x5_) MMA(fk1_, a1_, x5_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 96u,  128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + 96u,  128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(96u),  SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + SLIM_K(96u),  SLIM_LD(128u), ROW); \
             MMA(fk0_, a0_, x6_) MMA(fk1_, a1_, x6_) \
-            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + 112u, 128u, ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + 112u, 128u, ROW); \
+            coopMatLoad(a0_, E4View(w_qkv_).v, ok_ + SLIM_K(112u), SLIM_LD(128u), ROW); coopMatLoad(a1_, E4View(w_qkv_).v, ok_ + 16u * 128u + SLIM_K(112u), SLIM_LD(128u), ROW); \
             MMA(fk0_, a0_, x7_) MMA(fk1_, a1_, x7_) \
             SLIM_Q8_TO_A(k0_, fk0_) SLIM_Q8_TO_A(k1_, fk1_) \
         } \
@@ -492,28 +490,28 @@
             uint ov_ = (256u + hd_ * 32u) * 128u; \
             SLIM_A_ACT xt_; SLIM_B_WEIGHT b0_, b1_; \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x0_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 0u,   128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 0u,   128u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(0u),   SLIM_LD(128u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + SLIM_K(0u),   SLIM_LD(128u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x1_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 16u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 16u,  128u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(16u),  SLIM_LD(128u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + SLIM_K(16u),  SLIM_LD(128u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x2_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 32u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 32u,  128u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(32u),  SLIM_LD(128u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + SLIM_K(32u),  SLIM_LD(128u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x3_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 48u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 48u,  128u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(48u),  SLIM_LD(128u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + SLIM_K(48u),  SLIM_LD(128u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x4_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 64u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 64u,  128u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(64u),  SLIM_LD(128u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + SLIM_K(64u),  SLIM_LD(128u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x5_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 80u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 80u,  128u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(80u),  SLIM_LD(128u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + SLIM_K(80u),  SLIM_LD(128u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x6_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 96u,  128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 96u,  128u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(96u),  SLIM_LD(128u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + SLIM_K(96u),  SLIM_LD(128u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             [[unroll]] for (int i_ = 0; i_ < 8; ++i_) xt_[i_] = (x7_)[i_]; \
-            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + 112u, 128u, COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + 112u, 128u, COL); \
+            coopMatLoad(b0_, E4View(w_qkv_).v, ov_ + SLIM_K(112u), SLIM_LD(128u), COL); coopMatLoad(b1_, E4View(w_qkv_).v, ov_ + 16u * 128u + SLIM_K(112u), SLIM_LD(128u), COL); \
             SLIM_MM_LEFT(fv0_, xt_, b0_) SLIM_MM_LEFT(fv1_, xt_, b1_) \
             SLIM_Q8_TO_A(v0_, fv0_) SLIM_Q8_TO_A(v1_, fv1_) \
         } \
@@ -530,21 +528,21 @@
         { \
             QA8 wp0_, wp1_; \
             uint oh_ = hd_ * 32u; \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 0u   * 128u + oh_, 128u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 0u   * 128u + oh_ + 16u, 128u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 0u,   oh_, 128u, wp0_, wp1_) \
             MMA(p0_, wp0_, oq0_) MMA(p0_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 16u  * 128u + oh_, 128u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 16u  * 128u + oh_ + 16u, 128u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 16u,  oh_, 128u, wp0_, wp1_) \
             MMA(p1_, wp0_, oq0_) MMA(p1_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 32u  * 128u + oh_, 128u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 32u  * 128u + oh_ + 16u, 128u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 32u,  oh_, 128u, wp0_, wp1_) \
             MMA(p2_, wp0_, oq0_) MMA(p2_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 48u  * 128u + oh_, 128u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 48u  * 128u + oh_ + 16u, 128u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 48u,  oh_, 128u, wp0_, wp1_) \
             MMA(p3_, wp0_, oq0_) MMA(p3_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 64u  * 128u + oh_, 128u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 64u  * 128u + oh_ + 16u, 128u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 64u,  oh_, 128u, wp0_, wp1_) \
             MMA(p4_, wp0_, oq0_) MMA(p4_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 80u  * 128u + oh_, 128u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 80u  * 128u + oh_ + 16u, 128u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 80u,  oh_, 128u, wp0_, wp1_) \
             MMA(p5_, wp0_, oq0_) MMA(p5_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 96u  * 128u + oh_, 128u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 96u  * 128u + oh_ + 16u, 128u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 96u,  oh_, 128u, wp0_, wp1_) \
             MMA(p6_, wp0_, oq0_) MMA(p6_, wp1_, oq1_) \
-            coopMatLoad(wp0_, E4View(w_proj_).v, 112u * 128u + oh_, 128u, ROW); coopMatLoad(wp1_, E4View(w_proj_).v, 112u * 128u + oh_ + 16u, 128u, ROW); \
+            SLIM_LOAD_PAIR_ROW(w_proj_, 112u, oh_, 128u, wp0_, wp1_) \
             MMA(p7_, wp0_, oq0_) MMA(p7_, wp1_, oq1_) \
         } \
     } \
@@ -567,23 +565,23 @@
         { \
             QC8 u_ = slim_bias_col(bu_b_, j_); \
             QC8 v_ = slim_bias_col(bv_b_, j_); \
-            QA8 wu_, wv_; \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 128u + 0u,   128u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 128u + 0u,   128u, ROW); \
-            MMA(u_, wu_, x0_) MMA(v_, wv_, x0_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 128u + 16u,  128u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 128u + 16u,  128u, ROW); \
-            MMA(u_, wu_, x1_) MMA(v_, wv_, x1_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 128u + 32u,  128u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 128u + 32u,  128u, ROW); \
-            MMA(u_, wu_, x2_) MMA(v_, wv_, x2_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 128u + 48u,  128u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 128u + 48u,  128u, ROW); \
-            MMA(u_, wu_, x3_) MMA(v_, wv_, x3_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 128u + 64u,  128u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 128u + 64u,  128u, ROW); \
-            MMA(u_, wu_, x4_) MMA(v_, wv_, x4_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 128u + 80u,  128u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 128u + 80u,  128u, ROW); \
-            MMA(u_, wu_, x5_) MMA(v_, wv_, x5_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 128u + 96u,  128u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 128u + 96u,  128u, ROW); \
-            MMA(u_, wu_, x6_) MMA(v_, wv_, x6_) \
-            coopMatLoad(wu_, E4View(wu_b_).v, j_ * 128u + 112u, 128u, ROW); coopMatLoad(wv_, E4View(wv_b_).v, j_ * 128u + 112u, 128u, ROW); \
-            MMA(u_, wu_, x7_) MMA(v_, wv_, x7_) \
+            QA8 w0_, w1_; \
+            SLIM_LOAD_PAIR_ROW(wu_b_, j_, 0u,  128u, w0_, w1_) \
+            MMA(u_, w0_, x0_) MMA(u_, w1_, x1_) \
+            SLIM_LOAD_PAIR_ROW(wv_b_, j_, 0u,  128u, w0_, w1_) \
+            MMA(v_, w0_, x0_) MMA(v_, w1_, x1_) \
+            SLIM_LOAD_PAIR_ROW(wu_b_, j_, 32u, 128u, w0_, w1_) \
+            MMA(u_, w0_, x2_) MMA(u_, w1_, x3_) \
+            SLIM_LOAD_PAIR_ROW(wv_b_, j_, 32u, 128u, w0_, w1_) \
+            MMA(v_, w0_, x2_) MMA(v_, w1_, x3_) \
+            SLIM_LOAD_PAIR_ROW(wu_b_, j_, 64u, 128u, w0_, w1_) \
+            MMA(u_, w0_, x4_) MMA(u_, w1_, x5_) \
+            SLIM_LOAD_PAIR_ROW(wv_b_, j_, 64u, 128u, w0_, w1_) \
+            MMA(v_, w0_, x4_) MMA(v_, w1_, x5_) \
+            SLIM_LOAD_PAIR_ROW(wu_b_, j_, 96u, 128u, w0_, w1_) \
+            MMA(u_, w0_, x6_) MMA(u_, w1_, x7_) \
+            SLIM_LOAD_PAIR_ROW(wv_b_, j_, 96u, 128u, w0_, w1_) \
+            MMA(v_, w0_, x6_) MMA(v_, w1_, x7_) \
             [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
                 vec2 r_ = clamp(vec2(v_[i_], v_[i_ + 1]), vec2(0.0), vec2(16.0)); \
                 fe4m3vec2 qg_ = slim_qe4_pair32(vec2(u_[i_], u_[i_ + 1]) * (r_ * r_)); \
@@ -592,15 +590,11 @@
         } \
         { \
             QA8 w0_, w1_, w2_, w3_; \
-            coopMatLoad(w0_, E4View(w_fc2_).v, 0u   * 192u + j_, 192u, ROW); \
-            coopMatLoad(w1_, E4View(w_fc2_).v, 16u  * 192u + j_, 192u, ROW); \
-            coopMatLoad(w2_, E4View(w_fc2_).v, 32u  * 192u + j_, 192u, ROW); \
-            coopMatLoad(w3_, E4View(w_fc2_).v, 48u  * 192u + j_, 192u, ROW); \
+            SLIM_LOAD_PAIR_FC2((w_fc2_), 0u,  j_, 128u, 192u, w0_, w1_) \
+            SLIM_LOAD_PAIR_FC2((w_fc2_), 32u, j_, 128u, 192u, w2_, w3_) \
             MMA(m0_, w0_, g_) MMA(m1_, w1_, g_) MMA(m2_, w2_, g_) MMA(m3_, w3_, g_) \
-            coopMatLoad(w0_, E4View(w_fc2_).v, 64u  * 192u + j_, 192u, ROW); \
-            coopMatLoad(w1_, E4View(w_fc2_).v, 80u  * 192u + j_, 192u, ROW); \
-            coopMatLoad(w2_, E4View(w_fc2_).v, 96u  * 192u + j_, 192u, ROW); \
-            coopMatLoad(w3_, E4View(w_fc2_).v, 112u * 192u + j_, 192u, ROW); \
+            SLIM_LOAD_PAIR_FC2((w_fc2_), 64u, j_, 128u, 192u, w0_, w1_) \
+            SLIM_LOAD_PAIR_FC2((w_fc2_), 96u, j_, 128u, 192u, w2_, w3_) \
             MMA(m4_, w0_, g_) MMA(m5_, w1_, g_) MMA(m6_, w2_, g_) MMA(m7_, w3_, g_) \
         } \
     } \

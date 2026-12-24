@@ -100,7 +100,8 @@ def main():
                       "LT_W2_QK8=1", "LT_W2_SYM=2", "LT_W2_WOUT8=1", "LT_W4_WOUT8=1",
                       "LT_XOUT_F32=1",
                       "W2_96UP=1", "LT_ATTR_RCP=1", "LT_POST_EXPO=1", "LT_ATTR_E8=1",
-                      "LT_ATTR_K32=1", "LT_EMB_K32=1"}
+                      "LT_ATTR_K32=1", "LT_EMB_K32=1", "LT_WT16=1", "LT_GATE_FMA=1",
+                      "LT_FC_SLICE=64", "LT_FC_SLICE=32", "LT_FC_SLICE=16", "LT_FC_EXCHANGE=1"}
         lt_defs = {k: [x for x in v if x not in strip_defs] for k, v in lt_defs.items()}
         hfa_defs = {k: [x for x in v if x not in strip_defs] for k, v in hfa_defs.items()}
         lx_defs = {k: [x for x in v if x not in strip_defs] for k, v in lx_defs.items()}

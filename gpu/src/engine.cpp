@@ -28,6 +28,7 @@
 #include <mutex>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace onr {
@@ -240,9 +241,96 @@ std::vector<uint8_t> qv_bytes(const uint16_t* v, size_t n) {
     return d;
 }
 
+// LT_WT16: copy the existing E4M3 bytes, keeping the old FP16 and FP8 views intact.
+// Each 16x16 tile is row-major. FC2 consumes all output tiles for a K slice together.
+static void append_wt16(std::vector<uint8_t>& d, size_t src, size_t rows, size_t cols, bool k_major = false) {
+    const size_t dst = d.size();
+    if (!rows || !cols || rows % 16 || cols % 16 || src > dst || rows > (dst - src) / cols)
+        throw std::runtime_error("Invalid LT_WT16 matrix");
+    d.resize(dst + rows * cols);
+    for (size_t r = 0; r < rows; r += 16)
+        for (size_t k = 0; k < cols; k += 16) {
+            const size_t tile = k_major ? k * rows + r * 16 : r * cols + k * 16;
+            for (size_t i = 0; i < 16; ++i)
+                std::memcpy(d.data() + dst + tile + i * 16, d.data() + src + (r + i) * cols + k, 16);
+        }
+}
+
+// In-place 16x16 E4M3 weight tiling for Slim/v2 kernels (0 extra VRAM, same byte size).
+// Row-major tile order (k_major=false): tile(r, k) = r * cols + k * 16.
+// K-major tile order (k_major=true, *.w_fc2): tile(r, k) = k * rows + r * 16.
+static void tile_wt16_inplace(uint8_t* data, size_t rows, size_t cols, bool k_major = false, bool pair_16b = false) {
+    if (!rows || !cols || (rows % 16u) != 0 || (cols % 16u) != 0)
+        throw std::runtime_error("Invalid SLIM_WT16 matrix shape");
+    std::vector<uint8_t> tmp(rows * cols);
+    for (size_t r = 0; r < rows; r += 16)
+        for (size_t k = 0; k < cols; k += 16) {
+            const size_t tile = k_major ? k * rows + r * 16 : r * cols + k * 16;
+            for (size_t i = 0; i < 16; ++i)
+                std::memcpy(tmp.data() + tile + i * 16, data + (r + i) * cols + k, 16);
+        }
+    if (!pair_16b) {
+        std::memcpy(data, tmp.data(), tmp.size());
+        return;
+    }
+    if (((k_major ? rows : cols) % 32u) != 0 || (tmp.size() % 512u) != 0)
+        throw std::runtime_error("Invalid SLIM_WT16 paired matrix shape");
+    for (size_t off = 0; off < tmp.size(); off += 512u) {
+        for (size_t lane = 0; lane < 32u; ++lane) {
+            const size_t src = off + 16u * (lane % 16u) + 8u * (lane / 16u);
+            uint8_t* dst = data + off + 16u * lane;
+            std::memcpy(dst,      tmp.data() + src,        8u);
+            std::memcpy(dst + 8u, tmp.data() + src + 256u, 8u);
+        }
+    }
+}
+
+static bool tile_slim_entries_inplace(uint8_t* base,
+                                      const std::vector<OnrSlimDirEntry>& entries,
+                                      uint64_t sec_off, uint64_t sec_len,
+                                      std::string& err_out) {
+    for (const auto& e : entries) {
+        if (e.offset_rel < sec_off || e.offset_rel >= sec_off + sec_len) continue;
+        if (e.dtype != kSlimDtypeE4M3FN) continue;
+        const void* nul = std::memchr(e.name, '\0', sizeof(e.name));
+        const size_t nlen = nul ? size_t(static_cast<const char*>(nul) - e.name) : sizeof(e.name);
+        const std::string_view name(e.name, nlen);
+        if (e.byte_size > (sec_off + sec_len) - e.offset_rel) {
+            err_out = "SLIM_WT16 tensor exceeds section bounds: " + std::string(name);
+            return false;
+        }
+        size_t rows = 0, cols = 0;
+        if (e.rank == 2u) {
+            rows = size_t(e.dims[0]);
+            cols = size_t(e.dims[1]);
+        } else if (e.rank == 3u) {
+            rows = size_t(e.dims[0]) * size_t(e.dims[1]);
+            cols = size_t(e.dims[2]);
+        } else {
+            err_out = "SLIM_WT16 unsupported rank for tensor: " + std::string(name);
+            return false;
+        }
+        if (!rows || !cols || (rows % 16u) != 0 || (cols % 16u) != 0 ||
+            uint64_t(rows) * uint64_t(cols) != e.byte_size) {
+            err_out = "SLIM_WT16 unexpected shape for tensor: " + std::string(name);
+            return false;
+        }
+        auto ends_with = [](std::string_view s, std::string_view suf) {
+            return s.size() >= suf.size() && s.substr(s.size() - suf.size()) == suf;
+        };
+        const bool k_major = ends_with(name, ".w_fc2");
+        const bool pair_16b = ends_with(name, ".w_fc1") || k_major ||
+                              ends_with(name, ".w_proj") ||
+                              ends_with(name, ".w_mrg_in") ||
+                              ends_with(name, ".w_head_main");
+        tile_wt16_inplace(base + (e.offset_rel - sec_off), rows, cols, k_major, pair_16b);
+    }
+    return true;
+}
+
 std::vector<uint16_t> with_tiles(const std::vector<uint16_t>& v, size_t K) {
     size_t n = v.size();
-    if (K % 16 || n % (16 * K)) throw std::runtime_error("weight matrix not in 16x16 tiles");
+    if (!K || K % 16 || n % (16 * K)) throw std::runtime_error("weight matrix not in 16x16 tiles");
     std::vector<uint16_t> d(n * 2);
     std::copy(v.begin(), v.end(), d.begin());
     for (size_t r = 0; r < n / K; ++r)
@@ -359,12 +447,33 @@ void Engine::upload_stage(const StageWeights& s, StageBufs& b, bool pack_fp8) {
     // (zero conversions); Legacy reads only the fp16 prefix. The weights sit far inside +-448 and above the
     // e4m3 subnormal floor, so no per-tensor scaling is applied (a power-of-two scale cannot change the
     // relative quantization error of a floating-point format anyway).
-    auto UT8 = [&](Buffer& dst, const H16& tiled, const H16& orig) {
+    auto UT8 = [&](Buffer& dst, const H16& tiled, const H16& orig, size_t tile_cols, bool k_major = false, bool pair_fc = false) {
         if (orig.empty()) { dst = {}; return; }
         std::vector<uint8_t> d(tiled.size() * 2 + (pack_fp8 ? orig.size() : 0));
         std::memcpy(d.data(), tiled.data(), tiled.size() * 2);
         if (pack_fp8) {
             for (size_t i = 0; i < orig.size(); ++i) d[tiled.size() * 2 + i] = e4m3_rne(orig[i]);
+            if (tile_cols) {
+                if (orig.size() % tile_cols || tiled.size() != 2 * orig.size())
+                    throw std::runtime_error("Unexpected LT_WT16 weight shape");
+                append_wt16(d, 4 * orig.size(), orig.size() / tile_cols, tile_cols, k_major);
+                // Optional FC view at byte 6*N. WT16 already orders FC1 by hidden row
+                // and FC2 by K. Each lane consumes 8 bytes from each adjacent tile.
+                if (pair_fc) {
+                    const size_t n = orig.size();
+                    const size_t rows = n / tile_cols;
+                    if (d.size() != 6 * n || ((k_major ? rows : tile_cols) % 32) != 0 || n % 512)
+                        throw std::runtime_error("Unexpected paired FC tile size");
+                    d.resize(7 * n);
+                    for (size_t off = 0; off < n; off += 512)
+                        for (size_t lane = 0; lane < 32; ++lane) {
+                            const size_t src = 5 * n + off + 16 * (lane % 16) + 8 * (lane / 16);
+                            auto* dst_pair = d.data() + 6 * n + off + 16 * lane;
+                            std::memcpy(dst_pair, d.data() + src, 8);
+                            std::memcpy(dst_pair + 8, d.data() + src + 256, 8);
+                        }
+                }
+            }
         }
         pack_bytes(dev_, fixed_, d.data(), d.size(), &dst);
     };
@@ -397,9 +506,12 @@ void Engine::upload_stage(const StageWeights& s, StageBufs& b, bool pack_fp8) {
     };
     UT8_OUT(b.out, with_tiles(s.b.out, s.b.X), s.b.out, s.b.C, s.b.X);
     U(b.out_b, s.b.out_b);
-    UT8(b.fc1, with_tiles(s.b.fc1, s.b.C), s.b.fc1);
+    const int C = s.b.C;
+    // FC tiles cover all L1 through L3 stages, including the L1 decoder DFN.
+    const bool tile_fc = C == 32 || C == 64 || C == 96 || C == 128;
+    UT8(b.fc1, with_tiles(s.b.fc1, C), s.b.fc1, tile_fc ? C : 0, false, tile_fc);
     U(b.fc1_b, s.b.fc1_b);
-    UT8(b.fc2, with_tiles(s.b.fc2, 4 * s.b.C), s.b.fc2);
+    UT8(b.fc2, with_tiles(s.b.fc2, 4 * C), s.b.fc2, tile_fc ? 4 * C : 0, true, tile_fc);
     U(b.fc2_b, s.b.fc2_b);
     // Head 0 of both W2 decoders stores OCP E4M3FN(256 * P) in the first
     // 4096 bytes of its 8192-byte slot. Keep head 1 and the source immutable.
@@ -417,13 +529,23 @@ void Engine::upload_stage(const StageWeights& s, StageBufs& b, bool pack_fp8) {
     auto U8 = [&](Buffer& dst, const H16& v) {
         if (v.empty()) { dst = {}; return; }
         auto d = qv_bytes(v.data(), v.size());
+        if (pack_fp8 && &dst == &b.up_w && C <= 128) {
+            if (v.size() != size_t(4 * C * s.Cp)) throw std::runtime_error("Unexpected Up weights");
+            append_wt16(d, 2 * v.size(), 4 * C, s.Cp);
+        } else if (pack_fp8 && &dst == &b.mrg_w && C == 64) {
+            // Enc1 stores two matrices in one buffer, output first, then input.
+            constexpr size_t out = 96 * 256, in = 64 * 128;
+            if (v.size() != out + in) throw std::runtime_error("Unexpected Enc1 merge weights");
+            append_wt16(d, 2 * v.size(), 96, 256);
+            append_wt16(d, 2 * v.size() + out, 64, 128);
+        }
         pack_bytes(dev_, fixed_, d.data(), d.size(), &dst);
     };
     // LT_MRG8 (enc2+ output merge): the e4m3 codes of the ORIGINAL (untiled) [Co][4C] follow the
     // fp16 values + tiles (offset tiled.size() * 2 = 16 * Co * C bytes, matching the shader's
-    // MRG_W8); the fp16 prefix stays byte-identical for the regular kernels. Tail bytes = Co*4C
-    // exactly, so every A-tile read stays inside the packed blob by construction.
-    if (s.Co && s.mrg_w.size() == size_t(s.Co) * 4 * s.b.C) UT8(b.mrg_w, with_tiles(s.mrg_w, 4 * s.b.C), s.mrg_w);
+    // MRG_W8). Enc2 and Enc3 append the LT_WT16 view after those codes.
+    if (s.Co && s.mrg_w.size() == size_t(s.Co) * 4 * C)
+        UT8(b.mrg_w, with_tiles(s.mrg_w, 4 * C), s.mrg_w, C == 96 || C == 128 ? 4 * C : 0);
     else if (s.Co) U8(b.mrg_w, s.mrg_w);
     else U(b.mrg_w, s.mrg_w);
     U(b.mrg_b, s.mrg_b);
@@ -489,6 +611,7 @@ bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w_in, bool pack_fp8
         std::vector<uint8_t> d(w.embed_w.size() * (pack_fp8 ? 3 : 2));
         std::memcpy(d.data(), w.embed_w.data(), w.embed_w.size() * 2);
         if (pack_fp8) {
+            if (w.embed_w.size() != 96 * 64) throw std::runtime_error("Unexpected embed weights");
             const size_t e8 = w.embed_w.size() * 2;
             for (size_t i = 0; i < w.embed_w.size(); ++i) d[e8 + i] = e4m3_rne(w.embed_w[i]);
             // P2-5 (K=32 reset): reuse unused fc1 columns 48..63 in the E4M3 tail (+0 B VRAM) to hold
@@ -497,6 +620,8 @@ bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w_in, bool pack_fp8
                 for (size_t j = 0; j < 9; ++j) d[e8 + r * 64 + 48 + j] = d[e8 + r * 64 + 16 + j];
                 for (size_t j = 0; j < 4; ++j) d[e8 + r * 64 + 57 + j] = d[e8 + r * 64 + 34 + j];
             }
+            // Tile the two stacked [64][64] and [32][64] matrices after filling the reset columns.
+            append_wt16(d, e8, 96, 64);
         }
         pack_bytes(dev_, fixed_, d.data(), d.size(), &embed_w_);
     }
@@ -2895,6 +3020,12 @@ bool Engine::slim_init_weights(bool pack_fp8) {
     std::vector<uint8_t> upload_buf(payload_bytes * stride + 64, 0);
     if (pack_fp8) {
         std::memcpy(upload_buf.data(), sw.payload.data(), payload_bytes);
+        std::string wt_err;
+        if (!tile_slim_entries_inplace(upload_buf.data(), sw.entries, 0u, payload_bytes, wt_err)) {
+            last_init_error_ = "[openrr slim] ERROR: " + wt_err;
+            diag_log("%s", last_init_error_.c_str());
+            return false;
+        }
     } else {
         for (const auto& e : sw.entries) {
             if (e.offset_rel > payload_bytes || e.byte_size > payload_bytes - e.offset_rel) {
@@ -3496,6 +3627,12 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
             std::vector<uint8_t> tmp(size_t(sec_len) * stride + 64u, 0u);
             if (pack_fp8) {
                 std::memcpy(tmp.data(), v2w.payload.data() + sec_off, size_t(sec_len));
+                std::string wt_err;
+                if (!tile_slim_entries_inplace(tmp.data(), v2w.entries, sec_off, sec_len, wt_err)) {
+                    last_init_error_ = "[openrr v2] ERROR: " + wt_err;
+                    diag_log("%s", last_init_error_.c_str());
+                    return false;
+                }
             } else {
                 for (const auto& e : v2w.entries) {
                     if (e.offset_rel < sec_off || e.offset_rel >= sec_off + sec_len) continue;
@@ -3668,6 +3805,21 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
         v2_fill_e4m3_gauss(d + kOffL2dWDfn,    4u * 96u,    1.0f / std::sqrt(96.0f),  rng, nz);
         v2_fill_f16_gauss (d + kOffL2dBDfn,    4u,          0.0f, 0.05f,              rng);
 
+        if (pack_fp8) {
+            tile_wt16_inplace(e + kOffL2eWQkv,    288u, 96u);
+            tile_wt16_inplace(e + kOffL2eWProj,   96u,  96u,  false, true);
+            tile_wt16_inplace(e + kOffL2eWFc1,    288u, 96u,  false, true);
+            tile_wt16_inplace(e + kOffL2eWFc2,    96u,  144u, true,  true);
+            tile_wt16_inplace(e + kOffL2eWDfn,    16u,  96u);
+            tile_wt16_inplace(e + kOffL2eWMrgOut, 128u, 384u);
+            tile_wt16_inplace(d + kOffL2dWUp,     384u, 128u);
+            tile_wt16_inplace(d + kOffL2dWQkv,    288u, 96u);
+            tile_wt16_inplace(d + kOffL2dWProj,   96u,  96u,  false, true);
+            tile_wt16_inplace(d + kOffL2dWFc1,    288u, 96u,  false, true);
+            tile_wt16_inplace(d + kOffL2dWFc2,    96u,  144u, true,  true);
+            tile_wt16_inplace(d + kOffL2dWDfn,    16u,  96u);
+        }
+
         v2_l2_wb_ = dev_->create(buf.size());
         dev_->upload(v2_l2_wb_, buf.data(), buf.size());
         fixed_.push_back(v2_l2_wb_);
@@ -3714,6 +3866,21 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
         v2_fill_f16_gauss (d + kOffL3dBFc2,    128u,        0.0f, 0.05f,              rng);
         v2_fill_e4m3_gauss(d + kOffL3dWDfn,    4u * 128u,   1.0f / std::sqrt(128.0f), rng, nz);
         v2_fill_f16_gauss (d + kOffL3dBDfn,    4u,          0.0f, 0.05f,              rng);
+
+        if (pack_fp8) {
+            tile_wt16_inplace(e + kOffL3eWQkv,    384u, 128u);
+            tile_wt16_inplace(e + kOffL3eWProj,   128u, 128u, false, true);
+            tile_wt16_inplace(e + kOffL3eWFc1,    384u, 128u, false, true);
+            tile_wt16_inplace(e + kOffL3eWFc2,    128u, 192u, true,  true);
+            tile_wt16_inplace(e + kOffL3eWDfn,    16u,  128u);
+            tile_wt16_inplace(e + kOffL3eWMrgOut, 160u, 512u);
+            tile_wt16_inplace(d + kOffL3dWUp,     512u, 160u);
+            tile_wt16_inplace(d + kOffL3dWQkv,    384u, 128u);
+            tile_wt16_inplace(d + kOffL3dWProj,   128u, 128u, false, true);
+            tile_wt16_inplace(d + kOffL3dWFc1,    384u, 128u, false, true);
+            tile_wt16_inplace(d + kOffL3dWFc2,    128u, 192u, true,  true);
+            tile_wt16_inplace(d + kOffL3dWDfn,    16u,  128u);
+        }
 
         v2_l3_wb_ = dev_->create(buf.size());
         dev_->upload(v2_l3_wb_, buf.data(), buf.size());
@@ -3784,6 +3951,16 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
         fill_fp16(off_b_head_main, 64, 0.05f);
         fill_e4m3(off_w_head_tail, 16, 64, 8);
         fill_fp16(off_b_head_tail, 8, 0.05f);
+
+        if (pack_fp8) {
+            tile_wt16_inplace(buf.data() + off_w_mrg_in,    64u,              128u, false, true);
+            tile_wt16_inplace(buf.data() + off_w_qkv,       192u,             64u);
+            tile_wt16_inplace(buf.data() + off_w_proj,      64u,              64u,  false, true);
+            tile_wt16_inplace(buf.data() + off_w_fc1,       size_t(2u * hid), 64u,  false, true);
+            tile_wt16_inplace(buf.data() + off_w_fc2,       64u,              hid,  true,  true);
+            tile_wt16_inplace(buf.data() + off_w_head_main, 64u,              64u,  false, true);
+            tile_wt16_inplace(buf.data() + off_w_head_tail, 16u,              64u);
+        }
 
         v2_dec0_wb_ = dev_->create(buf.size());
         dev_->upload(v2_dec0_wb_, buf.data(), buf.size());

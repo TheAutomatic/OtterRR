@@ -85,10 +85,10 @@ void main() {
             QC8 u2 = slim_bias_col(pc.b_up, sb + 32u), u3 = slim_bias_col(pc.b_up, sb + 48u);
             #define UP4W_KSTEP(ak_, koff_) { \
                 QA8 m0_, m1_, m2_, m3_; \
-                coopMatLoad(m0_, E4View(pc.w_up).v, (sb + 0u)  * 96u + (koff_), 96u, ROW); \
-                coopMatLoad(m1_, E4View(pc.w_up).v, (sb + 16u) * 96u + (koff_), 96u, ROW); \
-                coopMatLoad(m2_, E4View(pc.w_up).v, (sb + 32u) * 96u + (koff_), 96u, ROW); \
-                coopMatLoad(m3_, E4View(pc.w_up).v, (sb + 48u) * 96u + (koff_), 96u, ROW); \
+                coopMatLoad(m0_, E4View(pc.w_up).v, (sb + 0u)  * 96u + SLIM_K(koff_), SLIM_LD(96u), ROW); \
+                coopMatLoad(m1_, E4View(pc.w_up).v, (sb + 16u) * 96u + SLIM_K(koff_), SLIM_LD(96u), ROW); \
+                coopMatLoad(m2_, E4View(pc.w_up).v, (sb + 32u) * 96u + SLIM_K(koff_), SLIM_LD(96u), ROW); \
+                coopMatLoad(m3_, E4View(pc.w_up).v, (sb + 48u) * 96u + SLIM_K(koff_), SLIM_LD(96u), ROW); \
                 MMA(u0, m0_, ak_) MMA(u1, m1_, ak_) MMA(u2, m2_, ak_) MMA(u3, m3_, ak_) }
             UP4W_KSTEP(a0, 0u)  UP4W_KSTEP(a1, 16u)
             UP4W_KSTEP(a2, 32u) UP4W_KSTEP(a3, 48u)
@@ -208,11 +208,11 @@ void main() {
         QC8 da = slim_bias_col(pc.b_dfn, 0u);
         QC8 db = da;
         QA8 dw0, dw1;
-        coopMatLoad(dw0, E4View(pc.w_dfn).v, 0u,  64u, ROW);
-        coopMatLoad(dw1, E4View(pc.w_dfn).v, 16u, 64u, ROW);
+        coopMatLoad(dw0, E4View(pc.w_dfn).v, SLIM_K(0u),  SLIM_LD(64u), ROW);
+        coopMatLoad(dw1, E4View(pc.w_dfn).v, SLIM_K(16u), SLIM_LD(64u), ROW);
         MMA(da, dw0, ha0) MMA(db, dw0, hb0) MMA(da, dw1, ha1) MMA(db, dw1, hb1)
-        coopMatLoad(dw0, E4View(pc.w_dfn).v, 32u, 64u, ROW);
-        coopMatLoad(dw1, E4View(pc.w_dfn).v, 48u, 64u, ROW);
+        coopMatLoad(dw0, E4View(pc.w_dfn).v, SLIM_K(32u), SLIM_LD(64u), ROW);
+        coopMatLoad(dw1, E4View(pc.w_dfn).v, SLIM_K(48u), SLIM_LD(64u), ROW);
         MMA(da, dw0, ha2) MMA(db, dw0, hb2) MMA(da, dw1, ha3) MMA(db, dw1, hb3)
         SLIM_ROWS(da) SLIM_ROWS(db)
         if (hh == 0u) {

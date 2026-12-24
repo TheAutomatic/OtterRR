@@ -11,6 +11,24 @@
 // PR per row tile [16][72]: scores / P, then O_h, then the MLP hidden slice and the head scratch; OB (SPLIT 2) O_h.
 // Arena bytes move as u32 (4 arena channels: GPU positions g, g + 1, g + 16, g + 17).
 
+// LT_WT16 pairs with Engine::upload_stage. Original E4M3 spans remain valid for
+// other variants. Base factors count bytes per logical weight before this view.
+// A row tile starts at r * width in either layout. K advances by a whole tile.
+// FC2 instead stores all row tiles for one hidden slice next to each other.
+#if defined(LT_WT16) && !ONR_GFX11 && !FLOW && !defined(LT_EMB_K32) && !defined(ATTR_WIDE) && !defined(LT_RELU)
+#define WT16_ACTIVE 1
+#define WT8_BASE(bytes) ((bytes) + 1u)
+#define WT8_LD(width) 16u
+#define WT8_STEP 256u
+#define WT8_FC2(n, k) ((k) * ENC_C + (n) * 256u)
+#else
+#define WT16_ACTIVE 0
+#define WT8_BASE(bytes) (bytes)
+#define WT8_LD(width) (width)
+#define WT8_STEP 16u
+#define WT8_FC2(n, k) ((n) * 16u * HID + k)
+#endif
+
 // LDS-only synchronisation: a plain barrier() also drains the global loads in flight (LLPC waits on every
 // counter), which serialises the weight fetches with the window's phases
 #ifdef PROF_NOSYNC
@@ -28,6 +46,25 @@
 #define NTH (128u * SPLIT)
 #define NSG (4u * SPLIT)
 #include "onr_frag.glsl"
+
+// Paired FC view is appended to WT16 by upload_stage. The existing WT16
+// and linear addresses remain valid. Do not change the natural K order.
+#if WT16_ACTIVE && defined(LT_FC_SLICE) && defined(LT_MLP8)
+#define FC_PAIR_ACTIVE 1
+#define FC_UNPACK8(b, u0, u1) { \
+        u8vec4 c0_ = unpack8(u0), c1_ = unpack8(u1); \
+        b[0] = uintBitsToFloate4m3EXT(c0_.x); b[1] = uintBitsToFloate4m3EXT(c0_.y); \
+        b[2] = uintBitsToFloate4m3EXT(c0_.z); b[3] = uintBitsToFloate4m3EXT(c0_.w); \
+        b[4] = uintBitsToFloate4m3EXT(c1_.x); b[5] = uintBitsToFloate4m3EXT(c1_.y); \
+        b[6] = uintBitsToFloate4m3EXT(c1_.z); b[7] = uintBitsToFloate4m3EXT(c1_.w); }
+#define FC_LOAD_PAIR(buf, row, delta, tile, a, b) { \
+    uvec4 p_ = U32x4Buf(uint64_t(buf) + uint64_t(6u * HID * ENC_C + (delta) * ENC_C + (tile) * 256u) + \
+                        uint64_t((row) * ENC_C + gl_SubgroupInvocationID * 16u)).v[0]; \
+    FC_UNPACK8(a, p_.x, p_.y) FC_UNPACK8(b, p_.z, p_.w) }
+#else
+#define FC_PAIR_ACTIVE 0
+#endif
+
 // XRB (RX 7000 sets): the x^T tiles are kept as B operands. On RDNA3 every accumulator -> B move costs shuffles, and x was
 // moved once per product it feeds; now once per residual. Same values, same products. Not in the W1 decoder _0 (dec0_0):
 // its token tiles were never tested, so its moves were shared already, and the B tiles (twice an accumulator's registers on
@@ -398,8 +435,14 @@ uint qe4_pack2(fe4m3vec2 a, fe4m3vec2 b) {
 // GELU with gelu2's algebra straight in f32 (gelu2 clamps |x| at 2: same values, no f16
 // round-trip). 4 f32 VALU per element feeding qe4_pair32 directly from the QC8 accumulator.
 float gelu_f32_emb(float x) {
+#ifdef LT_GATE_FMA
+    // Bound the decreasing affine term after FMA so ACO can pair the max operations.
+    const float c = float(float16_t(0.08108));
+    float u = max(fma(-abs(x),c,float(GELU_A)),float(GELU_A)-2.0*c);
+#else
     float m = min(abs(x), 2.0);
     float u = fma(-m, float(float16_t(0.08108)), float(GELU_A));
+#endif
     float g = min(max(fma(x, u, 0.5), 0.0), 1.0);
     return x * g;
 }
@@ -729,8 +772,8 @@ void main() {
     // Native 8-cycle FP8 up (TR body): the W2-body pattern transplanted - each lane holds
     // row (ln & 15) of the 4x4 low-res block straight from the plane's raw e4m3 bytes
     // (channels j*32 + hh*16 .. +16), multiplied by the exact e4m3 tail of up_w
-    // (offset 8*C*Cp bytes = the fp16 prefix). No LDS staging, no inner-K conversions.
-#define UP8_W E4View(uint64_t(pc.up_w) + uint64_t(8u * ENC_C * ENC_CP)).v
+    // (offset 8*C*Cp bytes for linear codes, 12*C*Cp for LT_WT16). No LDS staging, no inner-K conversions.
+#define UP8_W E4View(uint64_t(pc.up_w) + uint64_t(WT8_BASE(2u) * 4u * ENC_C * ENC_CP)).v
     ivec2 uq_ = (8 * win - pc.shift) / 2 + ivec2(ln & 3u, (ln >> 2) & 3u);
     uq_ = ivec2(reflect_i(uq_.x, pc.lo_size.x), reflect_i(uq_.y, pc.lo_size.y));
     U32x4View ulo8_ = U32x4View(uint64_t(pc.xlo));
@@ -741,7 +784,7 @@ void main() {
     uvec4 wp3 = ulo8_.v[plane_index_sz(uq_, int(96u + hh * 16u), pc.lo_size) >> 4];
     QB8 a0, a1, a2, a3, a4, a5, a6, a7;
     REC2Y(a0, a1, wp0) REC2Y(a2, a3, wp1) REC2Y(a4, a5, wp2) REC2Y(a6, a7, wp3)
-#define UP8_STEP(k_) { QA8 w_; coopMatLoad(w_, UP8_W, o_ + (k_) * 16u, ENC_CP, ROW); u = coopMatMulAdd(w_, a##k_, u); }
+#define UP8_STEP(k_) { QA8 w_; coopMatLoad(w_, UP8_W, o_ + (k_) * WT8_STEP, WT8_LD(ENC_CP), ROW); u = coopMatMulAdd(w_, a##k_, u); }
 #elif ENC_CP == 160
     uvec4 wp0 = ulo8_.v[plane_index_sz(uq_, int(hh * 16u), pc.lo_size) >> 4];
     uvec4 wp1 = ulo8_.v[plane_index_sz(uq_, int(32u + hh * 16u), pc.lo_size) >> 4];
@@ -750,7 +793,7 @@ void main() {
     uvec4 wp4 = ulo8_.v[plane_index_sz(uq_, int(128u + hh * 16u), pc.lo_size) >> 4];
     QB8 a0, a1, a2, a3, a4, a5, a6, a7, a8, a9;
     REC2Y(a0, a1, wp0) REC2Y(a2, a3, wp1) REC2Y(a4, a5, wp2) REC2Y(a6, a7, wp3) REC2Y(a8, a9, wp4)
-#define UP8_STEP(k_) { QA8 w_; coopMatLoad(w_, UP8_W, o_ + (k_) * 16u, ENC_CP, ROW); u = coopMatMulAdd(w_, a##k_, u); }
+#define UP8_STEP(k_) { QA8 w_; coopMatLoad(w_, UP8_W, o_ + (k_) * WT8_STEP, WT8_LD(ENC_CP), ROW); u = coopMatMulAdd(w_, a##k_, u); }
 #else
 #error "LT_UP8 in the TR body: ENC_CP 128/160 only (160_256's Cp=256 would cost 64 B-tile VGPRs)"
 #endif
@@ -1354,15 +1397,15 @@ void main() {
 #endif
 #ifdef LT_MLP8
     // Native-FP8 MLP (fc1/fc2): the weights' RNE e4m3 codes follow the fp16 values + tiles in the fc1/fc2
-    // buffers in natural [row][K] order (Engine::upload_stage) and load straight as 1-byte A tiles - zero
+    // buffers in linear or LT_WT16 order (Engine::upload_stage) and load straight as 1-byte A tiles - zero
     // conversions inside the product loops. Activations quantize ONCE outside their reuse scope: the x1
     // tiles before the slice loop (reused by every fc1 tile of every slice) and each GELU pair once per
     // slice (reused by all NT fc2 tiles), both through the paired mode-4 quantizer (qe4_pair32). The fp8
     // WMMA accumulates f32, so the slice accumulators are QC8; each fc1 tile is quantized to its 2-VGPR
     // QB8 the moment it completes (narrow scope, one live f32 tile at a time) and fc2 keeps local QC8
     // tiles folding back into the block's fp16 output accumulators once after the loop.
-#define FC1_W8 E4View(uint64_t(pc.fc1) + uint64_t(4u * HID * ENC_C)).v
-#define FC2_W8 E4View(uint64_t(pc.fc2) + uint64_t(4u * HID * ENC_C)).v
+#define FC1_W8 E4View(uint64_t(pc.fc1) + uint64_t(WT8_BASE(4u) * HID * ENC_C)).v
+#define FC2_W8 E4View(uint64_t(pc.fc2) + uint64_t(WT8_BASE(4u) * HID * ENC_C)).v
 #if defined(LT_XQ_F32)
 // beta: the ls1 residual runs in f32 straight into the paired quantizer (zero f16 rounding on the
 // x8 path, no separate fp16 fma pass); xn narrows from the same f32 value
@@ -1378,9 +1421,38 @@ void main() {
     FOR_NX(XQ8_T)
 #define MQ8_T(cn, xn, n) QC8 m##n = QC8(bias_acc_t(pc.fc2_b, (n) * 16u));
     FOR_NX(MQ8_T)
+#if FC_PAIR_ACTIVE && LT_FC_SLICE == 32 && ENC_C == 128
+#define W4_FC1_PAIR(n, m) { QA8 wa_, wb_; \
+    FC_LOAD_PAIR(pc.fc1, j, fc1r_ - j, n, wa_, wb_) \
+    h_ = coopMatMulAdd(wa_, x8##n, h_); h_ = coopMatMulAdd(wb_, x8##m, h_); }
+#define W4_FC1(g8, row) QB8 g8; { uint fc1r_ = (row); QC8 h_ = QC8(bias_acc_t(pc.fc1_b, row)); \
+    W4_FC1_PAIR(0u, 1u) W4_FC1_PAIR(2u, 3u) W4_FC1_PAIR(4u, 5u) W4_FC1_PAIR(6u, 7u) GELUQ8(h_, g8) }
+#define W4_FC2_PAIR(q, n, hi) { QA8 wa_, wb_; \
+    FC_LOAD_PAIR(pc.fc2, j, (q) * 16u, n, wa_, wb_) \
+    m##n = coopMatMulAdd(wa_, g8##q, m##n); m##hi = coopMatMulAdd(wb_, g8##q, m##hi); }
+#define W4_FC2(q) W4_FC2_PAIR(q, 0u, 1u) W4_FC2_PAIR(q, 2u, 3u) W4_FC2_PAIR(q, 4u, 5u) W4_FC2_PAIR(q, 6u, 7u)
+    MLP_SLICE_LOOP for (uint j = 0u; j < LT_HID; j += 32u) {
+        W4_FC1(g80, j + 0u) W4_FC1(g81, j + 16u)
+        W4_FC2(0) W4_FC2(1)
+    }
+#elif FC_PAIR_ACTIVE && LT_FC_SLICE == 16 && ENC_C == 128
+    // DFN keeps the original WT16 addressing, one hidden tile per iteration.
+#define W4_FC1_ONE(cn, xn, n) { QA8 a8_; \
+    coopMatLoad(a8_, FC1_W8, fc1r_ * ENC_C + (n) * WT8_STEP, WT8_LD(ENC_C), ROW); \
+    h_ = coopMatMulAdd(a8_, x8##n, h_); }
+#define W4_FC2_ONE(cn, xn, n) { QA8 a8_; \
+    coopMatLoad(a8_, FC2_W8, WT8_FC2(n, j + 0u), WT8_LD(HID), ROW); \
+    m##n = coopMatMulAdd(a8_, g80, m##n); }
+    MLP_SLICE_LOOP for (uint j = 0u; j < LT_HID; j += 16u) {
+        QB8 g80;
+        { uint fc1r_ = j + 0u; QC8 h_ = QC8(bias_acc_t(pc.fc1_b, j + 0u));
+          FOR_NX(W4_FC1_ONE) GELUQ8(h_, g80) }
+        FOR_NX(W4_FC2_ONE)
+    }
+#else
     MLP_SLICE_LOOP for (uint j = 0u; j < LT_HID; j += SLICE) {
         // per-tile narrow scope: a fc1 accumulator dies into its QB8 as soon as it is complete
-#define FC1Q_STEP(cn, xn, n) { QA8 a8_; coopMatLoad(a8_, FC1_W8, fc1r_ * ENC_C + (n) * 16u, ENC_C, ROW); h_ = coopMatMulAdd(a8_, x8##n, h_); }
+#define FC1Q_STEP(cn, xn, n) { QA8 a8_; coopMatLoad(a8_, FC1_W8, fc1r_ * ENC_C + (n) * WT8_STEP, WT8_LD(ENC_C), ROW); h_ = coopMatMulAdd(a8_, x8##n, h_); }
 #define FC1Q_T(g8, jrow) QB8 g8; { uint fc1r_ = (jrow); QC8 h_ = QC8(bias_acc_t(pc.fc1_b, jrow)); FOR_NX(FC1Q_STEP) GELUQ8(h_, g8) }
         FC1Q_T(g80, j) FC1Q_T(g81, j + 16u)
 #if MLP64
@@ -1388,17 +1460,18 @@ void main() {
 #endif
 #if MLP64
 #define FC2_T(cn, xn, n) { QA8 a8_; \
-            coopMatLoad(a8_, FC2_W8, (n) * 16u * HID + j, HID, ROW); m##n = coopMatMulAdd(a8_, g80, m##n); \
-            coopMatLoad(a8_, FC2_W8, (n) * 16u * HID + j + 16u, HID, ROW); m##n = coopMatMulAdd(a8_, g81, m##n); \
-            coopMatLoad(a8_, FC2_W8, (n) * 16u * HID + j + 32u, HID, ROW); m##n = coopMatMulAdd(a8_, g82, m##n); \
-            coopMatLoad(a8_, FC2_W8, (n) * 16u * HID + j + 48u, HID, ROW); m##n = coopMatMulAdd(a8_, g83, m##n); }
+            coopMatLoad(a8_, FC2_W8, WT8_FC2(n, j), WT8_LD(HID), ROW); m##n = coopMatMulAdd(a8_, g80, m##n); \
+            coopMatLoad(a8_, FC2_W8, WT8_FC2(n, j + 16u), WT8_LD(HID), ROW); m##n = coopMatMulAdd(a8_, g81, m##n); \
+            coopMatLoad(a8_, FC2_W8, WT8_FC2(n, j + 32u), WT8_LD(HID), ROW); m##n = coopMatMulAdd(a8_, g82, m##n); \
+            coopMatLoad(a8_, FC2_W8, WT8_FC2(n, j + 48u), WT8_LD(HID), ROW); m##n = coopMatMulAdd(a8_, g83, m##n); }
 #else
 #define FC2_T(cn, xn, n) { QA8 a8_; \
-            coopMatLoad(a8_, FC2_W8, (n) * 16u * HID + j, HID, ROW); m##n = coopMatMulAdd(a8_, g80, m##n); \
-            coopMatLoad(a8_, FC2_W8, (n) * 16u * HID + j + 16u, HID, ROW); m##n = coopMatMulAdd(a8_, g81, m##n); }
+            coopMatLoad(a8_, FC2_W8, WT8_FC2(n, j), WT8_LD(HID), ROW); m##n = coopMatMulAdd(a8_, g80, m##n); \
+            coopMatLoad(a8_, FC2_W8, WT8_FC2(n, j + 16u), WT8_LD(HID), ROW); m##n = coopMatMulAdd(a8_, g81, m##n); }
 #endif
         FOR_NX(FC2_T)
     }
+#endif
 #if TR_WOUT8
 #define X2M_T(cn, xn, n) cn = m##n;
 #else
@@ -2003,11 +2076,11 @@ void main() {
 #endif
 #ifdef LT_MRG8
     // MRG8: pooled (16 x Co) = A(mrg codes) x B(x2 code mirror) + b. The weight A tiles load
-    // from the natural-order e4m3 tail after the tiled fp16 + tiles (Engine::upload_stage UT8:
-    // tail offset 4 * (Co * 4C) = 16 * Co * C bytes); the B fragments come from the XOUT LDS
+    // from the linear or tiled e4m3 view following the two fp16 copies (Engine::upload_stage
+    // UT8). The B fragments come from the XOUT LDS
     // code mirror, built per lane exactly like the W2 body's LT_MI8 reads the enc0 planes
     // (REC2Y of the own token's 16 record bytes per quarter and channel block).
-#define MRG_W8 E4View(uint64_t(pc.mrg_w) + uint64_t(16u * ENC_CO * ENC_C)).v
+#define MRG_W8 E4View(uint64_t(pc.mrg_w) + uint64_t(WT8_BASE(4u) * 4u * ENC_CO * ENC_C)).v
     for (uint nt = s; nt < ENC_CO / 16u; nt += NSG) {
         QC8 m_ = QC8(bias_acc_t(pc.mrg_b, nt * 16u));
 #ifdef MRG8_UNROLL
@@ -2025,9 +2098,9 @@ void main() {
                 REC2Y(ba0, ba1, w_)
                 const uint kt = q * (ENC_C / 16u) + cb * 2u;
                 QA8 a_;
-                coopMatLoad(a_, MRG_W8, nt * 16u * 4u * ENC_C + kt * 16u, 4u * ENC_C, ROW);
+                coopMatLoad(a_, MRG_W8, nt * 16u * 4u * ENC_C + kt * WT8_STEP, WT8_LD(4u * ENC_C), ROW);
                 m_ = coopMatMulAdd(a_, ba0, m_);
-                coopMatLoad(a_, MRG_W8, nt * 16u * 4u * ENC_C + (kt + 1u) * 16u, 4u * ENC_C, ROW);
+                coopMatLoad(a_, MRG_W8, nt * 16u * 4u * ENC_C + (kt + 1u) * WT8_STEP, WT8_LD(4u * ENC_C), ROW);
                 m_ = coopMatMulAdd(a_, ba1, m_);
             }
         }

@@ -78,6 +78,19 @@
 #endif
 // the runtime path (onr_block_fast.glsl): k8 with every product on WMMA
 #define ONR_FAST (ENC_K8 != 0 && ENC_PVX == 0 && ENC_EXACT == 0 && ENC_K8H == 0)
+// RDNA4 Full C160, four Wave32s per window. One wave handles all output
+// channels for its own 16 tokens. Two Q/V buffers overlap successive heads.
+// Leave custom widths, tuning overrides and flow kernels alone.
+#if ONR_FAST && ENC_F32 && ENC_C == 160 && ENC_X == 256 && defined(LT_MLP8) && defined(LT_E8RAW)
+#if !FLOW && !ONR_GFX11 && !defined(LT_HID) && !defined(LT_HEADS)
+#if !defined(SPLIT_C) && !defined(SPLIT) && !defined(XS_TRIM) && !defined(QV_BUFS) && !defined(MLP64)
+#define SPLIT_C 192
+#define XS_TRIM 1
+#define QV_BUFS 2
+#define MLP64 1
+#endif
+#endif
+#endif
 // low-resolution levels (few windows): two subgroups per row tile, 256 lanes per window
 #ifndef SPLIT_C
 #define SPLIT_C 160
@@ -655,7 +668,9 @@ f16vec3 upsample_below(ivec2 p) {
 // surface stores of the reference: value cut to 12 (unorm8) / 11 (snorm8) fraction bits, then nearest code
 uint unorm8_code(float16_t v) {
 #ifdef LT_HM
-    return uint(clamp(float(v), 0.0, 1.0) * 255.0 + 0.5);
+    // RNE with unit spacing. For clamped half inputs the only tie magnitude
+    // is 0.5; both 127 and 255 round that tie away from zero.
+    return floatBitsToUint(fma(clamp(float(v), 0.0, 1.0), 255.0, 12582912.0)) & 255u;
 #endif
     uint t = uint(floor(clamp(float(v), 0.0, 1.0) * 4096.0));
     return (t * 255u + 2048u) >> 12;
@@ -663,7 +678,9 @@ uint unorm8_code(float16_t v) {
 
 uint snorm8_code(float16_t v) {
 #ifdef LT_HM
-    return uint(int(clamp(float(v), -1.0, 1.0) * 127.0 + (v < 0.0hf ? -0.5 : 0.5))) & 0xffu;
+    // RNE with unit spacing. For clamped half inputs the only tie magnitude
+    // is 0.5; both 127 and 255 round that tie away from zero.
+    return floatBitsToUint(fma(clamp(float(v), -1.0, 1.0), 127.0, 12582912.0)) & 255u;
 #endif
     uint t = uint(floor(min(abs(float(v)), 1.0) * 2048.0));
     int a = int((t * 127u + 1024u) >> 11);

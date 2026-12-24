@@ -906,8 +906,8 @@ void main() {
     uint dd[16];
     [[unroll]] for (uint q = 0u; q < 16u; ++q) {
         uint w = attr_pair(2u * q, 2u * q + 1u);
-        if ((w & 0x7fffu) == 0u) w &= 0xffff0000u;
-        if ((w & 0x7fff0000u) == 0u) w &= 0x0000ffffu;
+        // Set each sign mask only for a nonzero magnitude. Each sum is at most 0xfffe.
+        w &= ((w & 0x7fff7fffu) + 0x7fff7fffu) | 0x7fff7fffu;
         uint m = w & 0xfc00fc00u;
         AP f16vec2 tt = unpackFloat2x16(w) + unpackFloat2x16(m | nn);
         AP f16vec2 r = tt - unpackFloat2x16(m);
@@ -930,8 +930,8 @@ void main() {
     uint dd[24];
     [[unroll]] for (uint q = 0u; q < 16u; ++q) {
         uint w = attr_pair(2u * q, 2u * q + 1u);
-        if ((w & 0x7fffu) == 0u) w &= 0xffff0000u;
-        if ((w & 0x7fff0000u) == 0u) w &= 0x0000ffffu;
+        // Set each sign mask only for a nonzero magnitude. Each sum is at most 0xfffe.
+        w &= ((w & 0x7fff7fffu) + 0x7fff7fffu) | 0x7fff7fffu;
         uint m = w & 0xfc00fc00u;
         AP f16vec2 tt = unpackFloat2x16(w) + unpackFloat2x16(m | nn);
         AP f16vec2 r = tt - unpackFloat2x16(m);
@@ -962,8 +962,8 @@ void main() {
             if (q == 16u) { dd[q] = 0u; continue; }
 #endif
             uint w = attr_pair(2u * q, 2u * q + 1u);
-            if ((w & 0x7fffu) == 0u) w &= 0xffff0000u;
-            if ((w & 0x7fff0000u) == 0u) w &= 0x0000ffffu;
+            // Set each sign mask only for a nonzero magnitude. Each sum is at most 0xfffe.
+            w &= ((w & 0x7fff7fffu) + 0x7fff7fffu) | 0x7fff7fffu;
             if (q == 21u) w &= 0x0000ffffu;
             uint m = w & 0xfc00fc00u;
             AP f16vec2 tt = unpackFloat2x16(w) + unpackFloat2x16(m | nn);

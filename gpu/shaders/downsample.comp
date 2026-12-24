@@ -68,6 +68,33 @@ f16vec3 hpass(int row, int cx, int px, int lo, int hi) {
 #endif
 }
 
+f16vec3 hpass_in(int row, int x0, int px) {
+    bool p = px == 1;
+    uint b0 = uint(row * pc.slice.x + x0);
+#if defined(LT_DS_LOAD) && defined(LT_DS_FAST)
+    F16x2Buf rgp = AT32(F16x2Buf, pc.rg, b0, 4u);
+    F16Buf bp = AT32(F16Buf, pc.b, b0, 2u);
+#define DS_HLOAD(k_) f16vec3(rgp.v[k_], bp.v[k_])
+#elif defined(LT_DS_LOAD)
+#define DS_HLOAD(k_) f16vec3(AT32(F16x2Buf, pc.rg, b0 + uint(k_), 4u).v[0], pc.b.v[b0 + uint(k_)])
+#else
+#define DS_HLOAD(k_) f16vec3(pc.rg.v[2u * (b0 + uint(k_))], pc.rg.v[2u * (b0 + uint(k_)) + 1u], pc.b.v[b0 + uint(k_)])
+#endif
+    precise f16vec3 acc = f16vec3(0.0hf);
+    f16vec3 x, mn, mx;
+    x = DS_HLOAD(0); acc = fma(f16vec3(p ? hbits(0xa8e7u) : hbits(0xa94bu)), x, acc); mn = x; mx = x;
+    x = DS_HLOAD(1); acc = fma(f16vec3(p ? hbits(0x35f4u) : hbits(0x2d96u)), x, acc); mn = min(mn, x); mx = max(mx, x);
+    x = DS_HLOAD(2); acc = fma(f16vec3(hbits(0x38f6u)), x, acc);                      mn = min(mn, x); mx = max(mx, x);
+    x = DS_HLOAD(3); acc = fma(f16vec3(p ? hbits(0x2d96u) : hbits(0x35f4u)), x, acc); mn = min(mn, x); mx = max(mx, x);
+    x = DS_HLOAD(4); acc = fma(f16vec3(p ? hbits(0xa94bu) : hbits(0xa8e7u)), x, acc); mn = min(mn, x); mx = max(mx, x);
+#undef DS_HLOAD
+#ifdef LT_DS_NOCLAMP
+    return acc;
+#else
+    return min(max(acc, mn), mx);
+#endif
+}
+
 // horizontal passes of the workgroup's rows, shared by the 16 output rows (each was computed 5 times before)
 shared f16vec4 hrow[29][16];
 
@@ -77,20 +104,48 @@ void main() {
     int hi = min(min(pc.slice_x.y, lo + pc.slice.x), pc.in_size.x);
     int cx = int(floor((float(o.x) + 0.5) * 1.5));
     int cy = int(floor((float(o.y) + 0.5) * 1.5));
+    int ox0 = pc.out_origin.x + int(gl_WorkGroupID.x) * 16;
+    int c0x = int(floor((float(ox0) + 0.5) * 1.5)) - 2;
+    int c1x = int(floor((float(ox0 + 15) + 0.5) * 1.5)) + 2;
+    bool x_in_wg = (c0x >= lo) && (c1x < hi);
     int oy0 = pc.out_origin.y + int(gl_WorkGroupID.y) * 16;
-    int r0 = clamp(int(floor((float(oy0) + 0.5) * 1.5)) - 2, 0, pc.in_size.y - 1);
-    int r1 = clamp(int(floor((float(oy0 + 15) + 0.5) * 1.5)) + 2, 0, pc.in_size.y - 1);
+    int y0_raw = int(floor((float(oy0) + 0.5) * 1.5)) - 2;
+    int y1_raw = int(floor((float(oy0 + 15) + 0.5) * 1.5)) + 2;
+    int r0 = clamp(y0_raw, 0, pc.in_size.y - 1);
+    int r1 = clamp(y1_raw, 0, pc.in_size.y - 1);
+    bool y_in_wg = (y0_raw >= 0) && (y1_raw < pc.in_size.y);
     uint lx = gl_LocalInvocationID.x;
-    for (int i = int(gl_LocalInvocationID.y); i <= r1 - r0; i += 16) hrow[i][lx] = f16vec4(hpass(r0 + i, cx, o.x & 1, lo, hi), 0.0hf);
+    int ly = int(gl_LocalInvocationID.y);
+    int nr = r1 - r0;
+    int px = o.x & 1;
+    if (x_in_wg) {
+        int x0 = cx - 2 - lo;
+        if (ly <= nr) hrow[ly][lx] = f16vec4(hpass_in(r0 + ly, x0, px), 0.0hf);
+        if (ly + 16 <= nr) hrow[ly + 16][lx] = f16vec4(hpass_in(r0 + ly + 16, x0, px), 0.0hf);
+    } else if (o.x < pc.out_end.x && o.x < pc.out_size.x) {
+        if (ly <= nr) hrow[ly][lx] = f16vec4(hpass(r0 + ly, cx, px, lo, hi), 0.0hf);
+        if (ly + 16 <= nr) hrow[ly + 16][lx] = f16vec4(hpass(r0 + ly + 16, cx, px, lo, hi), 0.0hf);
+    }
     barrier();
     if (o.x >= pc.out_end.x || o.y >= pc.out_end.y || o.x >= pc.out_size.x || o.y >= pc.out_size.y) return;
     precise f16vec3 acc = f16vec3(0.0hf);
     f16vec3 mn, mx;
-    for (int k = 0; k < 5; ++k) {
-        f16vec3 h = hrow[clamp(cy + k - 2, 0, pc.in_size.y - 1) - r0][lx].xyz;
-        acc = fma(f16vec3(wt(k, o.y & 1)), h, acc);
-        mn = k == 0 ? h : min(mn, h);
-        mx = k == 0 ? h : max(mx, h);
+    if (y_in_wg) {
+        bool py = (o.y & 1) == 1;
+        int yr = cy - 2 - r0;
+        f16vec3 h;
+        h = hrow[yr][lx].xyz;     acc = fma(f16vec3(py ? hbits(0xa8e7u) : hbits(0xa94bu)), h, acc); mn = h; mx = h;
+        h = hrow[yr + 1][lx].xyz; acc = fma(f16vec3(py ? hbits(0x35f4u) : hbits(0x2d96u)), h, acc); mn = min(mn, h); mx = max(mx, h);
+        h = hrow[yr + 2][lx].xyz; acc = fma(f16vec3(hbits(0x38f6u)), h, acc);                       mn = min(mn, h); mx = max(mx, h);
+        h = hrow[yr + 3][lx].xyz; acc = fma(f16vec3(py ? hbits(0x2d96u) : hbits(0x35f4u)), h, acc); mn = min(mn, h); mx = max(mx, h);
+        h = hrow[yr + 4][lx].xyz; acc = fma(f16vec3(py ? hbits(0xa94bu) : hbits(0xa8e7u)), h, acc); mn = min(mn, h); mx = max(mx, h);
+    } else {
+        for (int k = 0; k < 5; ++k) {
+            f16vec3 h = hrow[clamp(cy + k - 2, 0, pc.in_size.y - 1) - r0][lx].xyz;
+            acc = fma(f16vec3(wt(k, o.y & 1)), h, acc);
+            mn = k == 0 ? h : min(mn, h);
+            mx = k == 0 ? h : max(mx, h);
+        }
     }
 #ifdef LT_DS_NOCLAMP
     vec3 v = vec3(acc);

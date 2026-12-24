@@ -149,16 +149,16 @@ void main() {
         uvec4 w0 = lo.v[plane_index_sz(q, int(hh) * 16, pc.lo_size) >> 4], w1 = lo.v[plane_index_sz(q, 32 + int(hh) * 16, pc.lo_size) >> 4];
 #ifdef LT_UP8
         // REC2Y comes from onr_block_fast.glsl (shared with the TR body); the weights' codes follow their fp16 values in up_w
-#define UP8_W E4View(uint64_t(pc.up_w) + uint64_t(8u * ENC_C * ENC_CP)).v
+#define UP8_W E4View(uint64_t(pc.up_w) + uint64_t(WT8_BASE(2u) * 4u * ENC_C * ENC_CP)).v
         QB8 a0, a1, a2, a3;
         REC2Y(a0, a1, w0) REC2Y(a2, a3, w1)
 #define UP_PAIR(p) { \
             QC8 u0_ = QC8(bias_acc_t(pc.up_b, (p) * ENC_C)), u1_ = QC8(bias_acc_t(pc.up_b, (p) * ENC_C + 16u)); \
             QA8 w0_, w1_; uint o0_ = ((p) * ENC_C) * ENC_CP, o1_ = ((p) * ENC_C + 16u) * ENC_CP; \
-            coopMatLoad(w0_, UP8_W, o0_, ENC_CP, ROW); coopMatLoad(w1_, UP8_W, o1_, ENC_CP, ROW); MMA(u0_, w0_, a0) MMA(u1_, w1_, a0) \
-            coopMatLoad(w0_, UP8_W, o0_ + 16u, ENC_CP, ROW); coopMatLoad(w1_, UP8_W, o1_ + 16u, ENC_CP, ROW); MMA(u0_, w0_, a1) MMA(u1_, w1_, a1) \
-            coopMatLoad(w0_, UP8_W, o0_ + 32u, ENC_CP, ROW); coopMatLoad(w1_, UP8_W, o1_ + 32u, ENC_CP, ROW); MMA(u0_, w0_, a2) MMA(u1_, w1_, a2) \
-            coopMatLoad(w0_, UP8_W, o0_ + 48u, ENC_CP, ROW); coopMatLoad(w1_, UP8_W, o1_ + 48u, ENC_CP, ROW); MMA(u0_, w0_, a3) MMA(u1_, w1_, a3) \
+            coopMatLoad(w0_, UP8_W, o0_, WT8_LD(ENC_CP), ROW); coopMatLoad(w1_, UP8_W, o1_, WT8_LD(ENC_CP), ROW); MMA(u0_, w0_, a0) MMA(u1_, w1_, a0) \
+            coopMatLoad(w0_, UP8_W, o0_ + 1u * WT8_STEP, WT8_LD(ENC_CP), ROW); coopMatLoad(w1_, UP8_W, o1_ + 1u * WT8_STEP, WT8_LD(ENC_CP), ROW); MMA(u0_, w0_, a1) MMA(u1_, w1_, a1) \
+            coopMatLoad(w0_, UP8_W, o0_ + 2u * WT8_STEP, WT8_LD(ENC_CP), ROW); coopMatLoad(w1_, UP8_W, o1_ + 2u * WT8_STEP, WT8_LD(ENC_CP), ROW); MMA(u0_, w0_, a2) MMA(u1_, w1_, a2) \
+            coopMatLoad(w0_, UP8_W, o0_ + 3u * WT8_STEP, WT8_LD(ENC_CP), ROW); coopMatLoad(w1_, UP8_W, o1_ + 3u * WT8_STEP, WT8_LD(ENC_CP), ROW); MMA(u0_, w0_, a3) MMA(u1_, w1_, a3) \
             ROWS8(h0_, MH(u0_)) ROWS8(h1_, MH(u1_)) \
             lds4[(((p) * 16u + (ln & 15u)) * ENC_C + 8u * hh) >> 3] = uvec4(packFloat2x16(f16vec2(h0_[0], h0_[1])), \
                 packFloat2x16(f16vec2(h0_[2], h0_[3])), packFloat2x16(f16vec2(h0_[4], h0_[5])), packFloat2x16(f16vec2(h0_[6], h0_[7]))); \
@@ -192,27 +192,29 @@ void main() {
     // 43..47 are +0
 #ifdef LT_EMB8
     // EMB8: the embed MLP on e4m3 x e4m3 -> fp32. The weight A tiles load from the e4m3 tail
-    // after the embed buffer's fp16 values (engine: offset 12,288 B); one rounding to fp16 per
+    // at 12,288 B (linear) or 18,432 B (LT_WT16); one rounding to fp16 per
     // output instead of one per 16 K.
-#define EMB_W8 E4View(uint64_t(pc.mrg_w) + uint64_t(12288u)).v
+#define EMB_W8 E4View(uint64_t(pc.mrg_w) + uint64_t(WT8_BASE(2u) * 6144u)).v
+#define EMB_LOAD(m, r, k) coopMatLoad(m, EMB_W8, (r) * 1024u + (k) * WT8_STEP, WT8_LD(64u), ROW)
 #if defined(LT_ATTR_E8) && defined(LT_EMB_K32)
     QA8 ew00, ew01r, ew10, ew11r, ew20, ew21r, ew30, ew31r;   // fc1 K=0..15 and packed K=16..31 reset tail
-    coopMatLoad(ew00, EMB_W8, 0u, 64u, ROW);    coopMatLoad(ew01r, EMB_W8, 48u, 64u, ROW);
-    coopMatLoad(ew10, EMB_W8, 1024u, 64u, ROW); coopMatLoad(ew11r, EMB_W8, 1072u, 64u, ROW);
-    coopMatLoad(ew20, EMB_W8, 2048u, 64u, ROW); coopMatLoad(ew21r, EMB_W8, 2096u, 64u, ROW);
-    coopMatLoad(ew30, EMB_W8, 3072u, 64u, ROW); coopMatLoad(ew31r, EMB_W8, 3120u, 64u, ROW);
+    EMB_LOAD(ew00, 0u, 0u); EMB_LOAD(ew01r, 0u, 3u);
+    EMB_LOAD(ew10, 1u, 0u); EMB_LOAD(ew11r, 1u, 3u);
+    EMB_LOAD(ew20, 2u, 0u); EMB_LOAD(ew21r, 2u, 3u);
+    EMB_LOAD(ew30, 3u, 0u); EMB_LOAD(ew31r, 3u, 3u);
 #else
     QA8 ew00, ew01, ew02, ew10, ew11, ew12, ew20, ew21, ew22, ew30, ew31, ew32;   // fc1 [neuron tile][K tile]
-    coopMatLoad(ew00, EMB_W8, 0u, 64u, ROW); coopMatLoad(ew01, EMB_W8, 16u, 64u, ROW); coopMatLoad(ew02, EMB_W8, 32u, 64u, ROW);
-    coopMatLoad(ew10, EMB_W8, 1024u, 64u, ROW); coopMatLoad(ew11, EMB_W8, 1040u, 64u, ROW); coopMatLoad(ew12, EMB_W8, 1056u, 64u, ROW);
-    coopMatLoad(ew20, EMB_W8, 2048u, 64u, ROW); coopMatLoad(ew21, EMB_W8, 2064u, 64u, ROW); coopMatLoad(ew22, EMB_W8, 2080u, 64u, ROW);
-    coopMatLoad(ew30, EMB_W8, 3072u, 64u, ROW); coopMatLoad(ew31, EMB_W8, 3088u, 64u, ROW); coopMatLoad(ew32, EMB_W8, 3104u, 64u, ROW);
+    EMB_LOAD(ew00, 0u, 0u); EMB_LOAD(ew01, 0u, 1u); EMB_LOAD(ew02, 0u, 2u);
+    EMB_LOAD(ew10, 1u, 0u); EMB_LOAD(ew11, 1u, 1u); EMB_LOAD(ew12, 1u, 2u);
+    EMB_LOAD(ew20, 2u, 0u); EMB_LOAD(ew21, 2u, 1u); EMB_LOAD(ew22, 2u, 2u);
+    EMB_LOAD(ew30, 3u, 0u); EMB_LOAD(ew31, 3u, 1u); EMB_LOAD(ew32, 3u, 2u);
 #endif
     QA8 fw00, fw01, fw02, fw03, fw10, fw11, fw12, fw13;   // fc2 [channel tile][neuron tile]
-    coopMatLoad(fw00, EMB_W8, 4096u, 64u, ROW); coopMatLoad(fw01, EMB_W8, 4112u, 64u, ROW);
-    coopMatLoad(fw02, EMB_W8, 4128u, 64u, ROW); coopMatLoad(fw03, EMB_W8, 4144u, 64u, ROW);
-    coopMatLoad(fw10, EMB_W8, 5120u, 64u, ROW); coopMatLoad(fw11, EMB_W8, 5136u, 64u, ROW);
-    coopMatLoad(fw12, EMB_W8, 5152u, 64u, ROW); coopMatLoad(fw13, EMB_W8, 5168u, 64u, ROW);
+    EMB_LOAD(fw00, 4u, 0u); EMB_LOAD(fw01, 4u, 1u);
+    EMB_LOAD(fw02, 4u, 2u); EMB_LOAD(fw03, 4u, 3u);
+    EMB_LOAD(fw10, 5u, 0u); EMB_LOAD(fw11, 5u, 1u);
+    EMB_LOAD(fw12, 5u, 2u); EMB_LOAD(fw13, 5u, 3u);
+#undef EMB_LOAD
     QC8 eb0 = QC8(bias_acc_t(pc.mrg_b, 0u)), eb1 = QC8(bias_acc_t(pc.mrg_b, 16u)), eb2 = QC8(bias_acc_t(pc.mrg_b, 32u)), eb3 = QC8(bias_acc_t(pc.mrg_b, 48u));
     QC8 fb0 = QC8(bias_acc_t(pc.mrg_b, 64u)), fb1 = QC8(bias_acc_t(pc.mrg_b, 80u));
 #else
@@ -456,17 +458,31 @@ void main() {
 #define W1_F2(n) if (lv##n) { \
         mc0##n = coopMatMulAdd(w0_, gg##n, mc0##n); \
         mc1##n = coopMatMulAdd(w1_, gg##n, mc1##n); }
+#if FC_PAIR_ACTIVE
+#define W1_LOAD_1 { uvec4 t_ = U32x4Buf(uint64_t(pc.fc1) + uint64_t(6u * HID * ENC_C) + \
+    uint64_t(jr_ * ENC_C + gl_SubgroupInvocationID * 16u)).v[0]; FC_UNPACK8(f0_, t_.x, t_.y) FC_UNPACK8(f1_, t_.z, t_.w) }
+#else
+#define W1_LOAD_1 \
+        coopMatLoad(f0_, W1_FC1_W8, jr_ * ENC_C, ENC_C, ROW); \
+        coopMatLoad(f1_, W1_FC1_W8, jr_ * ENC_C + 16u, ENC_C, ROW);
+#endif
+#if FC_PAIR_ACTIVE
+#define W1_LOAD_2 { uvec4 t_ = U32x4Buf(uint64_t(pc.fc2) + uint64_t(6u * HID * ENC_C) + \
+    uint64_t(jr_ * ENC_C + gl_SubgroupInvocationID * 16u)).v[0]; FC_UNPACK8(w0_, t_.x, t_.y) FC_UNPACK8(w1_, t_.z, t_.w) }
+#else
+#define W1_LOAD_2 \
+        coopMatLoad(w0_, W1_FC2_W8, jr_, HID, ROW); \
+        coopMatLoad(w1_, W1_FC2_W8, 16u * HID + jr_, HID, ROW);
+#endif
 #define W1_M8_STEP(jr) { \
         uint jr_ = (jr); \
         QA8 f0_, f1_; \
-        coopMatLoad(f0_, W1_FC1_W8, jr_ * ENC_C, ENC_C, ROW); \
-        coopMatLoad(f1_, W1_FC1_W8, jr_ * ENC_C + 16u, ENC_C, ROW); \
+        W1_LOAD_1 \
         QC8 b1_ = QC8(bias_acc_t(pc.fc1_b, jr_)); \
         QB8 gg0, gg1, gg2, gg3; \
         W1_H1(0) W1_H1(1) W1_H1(2) W1_H1(3) \
         QA8 w0_, w1_; \
-        coopMatLoad(w0_, W1_FC2_W8, jr_, HID, ROW); \
-        coopMatLoad(w1_, W1_FC2_W8, 16u * HID + jr_, HID, ROW); \
+        W1_LOAD_2 \
         W1_F2(0) W1_F2(1) W1_F2(2) W1_F2(3) }
     MLP_SLICE_LOOP for (uint j = 0u; j < LT_HID; j += 16u) {
         W1_M8_STEP(j);
