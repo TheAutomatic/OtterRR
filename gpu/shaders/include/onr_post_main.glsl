@@ -569,6 +569,14 @@ float g_wc[4], g_cum;
 bool g_need_neth;
 vec3 g_smt0, g_smt1, g_smt2, g_smt3, g_smb0, g_smb1, g_smb2, g_smb3;
 #endif
+#ifdef LT_POST_PAIR_SCHED
+// Motion is already half precision, including the result of blend_half_plain.
+// Carry both components in one word through the sorting network.
+struct SlotMV { float f; uint bits; };
+void swp(inout SlotMV p, inout SlotMV q) {
+    if (!(p.f >= q.f)) { SlotMV t = p; p = q; q = t; }
+}
+#endif
 void pair_cands(int X, int Y0, float fx, float fy) {
     PP float lu = fx * pc.lr_inv_size.x;
     PP float lv = fy * pc.lr_inv_size.y;
@@ -593,10 +601,21 @@ void pair_cands(int X, int Y0, float fx, float fy) {
         mv = vec4(AT32(F16x4Buf, pc.mv, i, 8u).v[0]);
         mve = vec2(AT32(F16x2Buf, pc.mv_eroded, i, 4u).v[0]);
     }
+#ifdef LT_POST_PAIR_SCHED
+    SlotMV s1 = SlotMV(mvf.x, packHalf2x16(mv.xy)), s2 = SlotMV(mvf.y, packHalf2x16(mvn));
+    SlotMV s3 = SlotMV(mvf.z, packHalf2x16(mve)), s4 = SlotMV(mvf.w, packHalf2x16(mv.zw));
+    swp(s1, s2); swp(s3, s4); swp(s1, s3); swp(s2, s4); swp(s2, s3);
+    SlotMV slots[4] = SlotMV[4](s1, s2, s3, s4);
+    [[unroll]] for (int j = 0; j < 4; ++j) {
+        vec2 xy = unpackHalf2x16(slots[j].bits);
+        cs[j] = Cand(slots[j].f, xy.x, xy.y);
+    }
+#else
     Cand s1 = Cand(mvf.x, mv.x, mv.y), s2 = Cand(mvf.y, mvn.x, mvn.y);
     Cand s3 = Cand(mvf.z, mve.x, mve.y), s4 = Cand(mvf.w, mv.z, mv.w);
     sw(s1, s2); sw(s3, s4); sw(s1, s3); sw(s2, s4); sw(s2, s3);
     cs = Cand[4](s1, s2, s3, s4);
+#endif
     [[unroll]] for (int i = 0; i < 4; ++i) sat[i] = clamp(cs[i].f, 0.0, 1.0);
     PP float tot = ((sat[0] + sat[1]) + sat[2]) + sat[3];
     rs = rcp_rn(max(tot, EPS10));
@@ -961,13 +980,13 @@ void main() {
 #endif
     for (int p = 0; p < 2; ++p) {
         if (!(p == 0 ? v0 : v1)) continue;
-#ifdef LT_POST_PAIR
-        if (p == 0 || split_y) pair_fetch(X, Y0, fx, p == 0 ? (split_y ? fy0 : 0.5 * (fy0 + fy1)) : fy1);
-#endif
 #ifdef LT_POST_PAIR_SCHED
-        // Start history sampling before the independent 4x4 splat.
+        // Finish the 4x4 splat before history sampling to shorten live ranges.
         // A valid second row implies the first row was also valid.
         if (p == 0) splat_pair(X, fx, fy0, fy1, s0, s1);
+#endif
+#ifdef LT_POST_PAIR
+        if (p == 0 || split_y) pair_fetch(X, Y0, fx, p == 0 ? (split_y ? fy0 : 0.5 * (fy0 + fy1)) : fy1);
 #endif
         int Y = Y0 + p;
         vec3 o1, o2;
