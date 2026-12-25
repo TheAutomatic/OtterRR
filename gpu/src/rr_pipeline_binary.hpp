@@ -360,7 +360,7 @@ private:
             const uint64_t pv = index_.at("patch_version").number();
             pal::require(pv == 3 || pv == 4 || pv == 5, "unsupported ACO capture patch version");
             pal::require(index_.at("target").s == target_ && index_.at("layout_version").s == "openrr-d3d12-v1" &&
-                         index_.at("mesa_commit").s == "0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4",
+                         index_.at("mesa_commit").s == "fdf425f62482414d8de33b623f2519819b5cb6a0",
                          "ACO manifest provenance mismatch");
             const pal::Bytes json_bytes = pal::load(manifest_path_);
             manifest_hash_ = index_.at("manifest_hash").number();

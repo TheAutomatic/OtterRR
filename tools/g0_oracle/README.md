@@ -6,7 +6,7 @@ Reusable, zero-tolerance offline oracle for OpenRR RDNA4 (`gfx1201` / `gfx1200`)
 
 1. **Layer 1 (`layer1_static.py`) — 0-GPU Static Pre-Filter & Worktree Isolation**
    - Builds `openrr-amd.asi`, `test_asi_units.exe`, `openrr_bench.exe`, `shaders/*.spv`, `shaders-gfx11/*.spv`, and both `gfx1201` & `gfx1200` ACO `.nrp` records strictly inside a detached git worktree's `build/` directory.
-   - **Rule 3 Isolation**: NEVER symlinks `build/mesa-comparison` back to the main repo (only pure read-only static dirs `RR_Contrast`, `RR_Contrast_RTX5090_310.9.1.0`, `s2-5-accepted` are symlinked). Reads accepted Mesa/toolchain binaries read-only, writes `drirc` and worktree-local `aco_capture` strictly under `<worktree>/build/asi/g0-aco-tools/`, and verifies **100% unchanged SHA-256 hashes** on all main repo `build/mesa-comparison/*` and Mesa 26.3.0 dependencies before & after build.
+   - **Rule 3 Isolation**: NEVER symlinks `build/mesa-comparison` back to the main repo (only pure read-only static dirs `RR_Contrast`, `RR_Contrast_RTX5090_310.9.1.0`, `s2-5-accepted` are symlinked). Reads accepted Mesa/toolchain binaries read-only, writes `drirc` and worktree-local `aco_capture` strictly under `<worktree>/build/asi/g0-aco-tools/`, and verifies **100% unchanged SHA-256 hashes** on all main repo `build/mesa-comparison/*` and Mesa 26.3.3 dependencies before & after build.
    - Enforces `spirv-val --target-env vulkan1.3 --scalar-block-layout` across all `shaders/*.spv` and `shaders-gfx11/*.spv`, `0` FP8 leaks in `shaders-gfx11`, `scratch_bytes == 0` across `gfx1201` & `gfx1200`, VGPR/SGPR/LDS/occupancy/exec-size deltas, and CPU Python policy unit tests.
    - Auto-detects whether changes are strictly `*_lx`-only for Layer 3 target locking.
 

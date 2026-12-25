@@ -1335,12 +1335,12 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
             number("layout_push_bytes", 256);
             const auto patch_version = index.at("patch_version").number();
             pal::require(patch_version == 3 || patch_version == 4 || patch_version == 5, "unsupported ACO capture patch version");
-            // Production: the single 26.3.0-drirc toolchain. The manifest is
-            // pinned to the mesa-26.3.0 release tag commit; all user SGPRs
+            // Production: the single 26.3.3-drirc toolchain. The manifest is
+            // pinned to the mesa-26.3.3 release tag commit; all user SGPRs
             // must be claimed (AC_UD_CS_STATE is suppressed at capture time
             // via radv_enable_custom_border_on_compute_queue=true).
             pal::require(index.at("target").s == target && index.at("layout_version").s == "openrr-d3d12-v1" &&
-                         index.at("mesa_commit").s == "0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4",
+                         index.at("mesa_commit").s == "fdf425f62482414d8de33b623f2519819b5cb6a0",
                          "ACO manifest provenance mismatch");
             const auto json = pal::load(path_to_u8(root / "manifest.json"));
             pal::require(pal::hash(json.data(), json.size()) == index.at("manifest_hash").number(), "ACO manifest checksum mismatch");

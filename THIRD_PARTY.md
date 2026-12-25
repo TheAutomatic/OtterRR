@@ -248,8 +248,8 @@ SOFTWARE.
 
 ## 6. Mesa RADV / ACO (offline build tool)
 
-Offline shader records are generated with Mesa 26.3.0, pinned to
-`0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4`, with the source patches in
+Offline shader records are generated with Mesa 26.3.3, pinned to
+`fdf425f62482414d8de33b623f2519819b5cb6a0`, with the source patches in
 `asi/build/mesa/`. Mesa RADV/ACO sources used here retain their upstream MIT
 license notices. The package includes generated shader records; Mesa shared
 libraries, the noop DRM shim and the capture executable are build tools and

@@ -44,7 +44,7 @@ License Scope & Upstream / Third-Party Attributions
    - OptiScaler Plugin SDK (asi/src/optiscaler_plugin.h) — MIT License (Copyright (c) 2026 OptiScaler contributors)
    - MinHook (asi/third_party/minhook/) — BSD 2-Clause License (Copyright (C) 2009-2017 Tsuda Kageyu)
    - Khronos Vulkan-Headers (asi/third_party/vulkan/) — Apache License 2.0 OR MIT License
-   - Mesa RADV / ACO 26.3.0 (offline build tool, asi/build/mesa/) — MIT License
+   - Mesa RADV / ACO 26.3.3 (offline build tool, asi/build/mesa/) — MIT License
    - Google Noto Sans CJK SC (OtterRR/lang/fonts/NotoSansCJKsc-Regular.ttf) — SIL OFL 1.1
    Full license texts and notices are preserved in THIRD_PARTY.md.
 

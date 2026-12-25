@@ -62,18 +62,17 @@ jobs:
       - name: Configure git safe.directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Cache Mesa 26.3.0 & libdrm build artifacts
+      - name: Cache Mesa 26.3.3 & libdrm build artifacts
         id: mesa-cache
         uses: actions/cache@v6
         with:
           path: |
             ~/.cache/openrr-ci
             ~/src/mesa-deps
-            ~/work/openrr-mesa-263-comparison
-          key: ubuntu2604-mesa263-v6-${{ hashFiles('asi/build/mesa/capture.patch', 'asi/build/mesa/global-address.patch', 'asi/build/mesa/prepare_capture.py', 'asi/build/mesa/prepare_global_address.py', 'asi/build/mesa/build_capture_263.sh', 'asi/build/ci/prepare_ci_deps.sh') }}-${{ vars.OPENRR_CJK_FONT_SHA256 || 'system-font' }}
+            ~/work/mesa-26.3.3
+          key: ubuntu2604-mesa2633-v1-${{ hashFiles('asi/build/mesa/capture.patch', 'asi/build/mesa/global-address.patch', 'asi/build/mesa/prepare_capture.py', 'asi/build/mesa/prepare_global_address.py', 'asi/build/mesa/build_capture_263.sh', 'asi/build/ci/prepare_ci_deps.sh') }}-${{ vars.OPENRR_CJK_FONT_SHA256 || 'system-font' }}
           restore-keys: |
-            ubuntu2604-mesa263-v6-
-            ubuntu2604-mesa263-v5-
+            ubuntu2604-mesa2633-v1-
 
       - name: Install cold-build dependencies (on cache miss)
         env:
@@ -86,7 +85,7 @@ jobs:
           elif [ ! -f "$font_cache" ] || [ "$(wc -c < "$font_cache")" -le 5242880 ]; then
             extra_pkgs+=(fonts-noto-cjk python3-fonttools)
           fi
-          mesa_work="$HOME/work/openrr-mesa-263-comparison"
+          mesa_work="$HOME/work/mesa-26.3.3"
           if [ "${{ steps.mesa-cache.outputs.cache-hit }}" != "true" ] || \
              [ ! -f "$HOME/src/mesa-deps/lib/x86_64-linux-gnu/pkgconfig/libdrm_amdgpu.pc" ] || \
              [ ! -f "$mesa_work/build/src/amd/vulkan/libvulkan_radeon.so" ] || \
@@ -100,7 +99,7 @@ jobs:
           fi
           rm -rf /var/lib/apt/lists/*
 
-      - name: Prepare CI dependencies (Mesa 26.3.0, libdrm, CJK font)
+      - name: Prepare CI dependencies (Mesa 26.3.3, libdrm, CJK font)
         env:
           OPENRR_CJK_FONT_URL: ${{ vars.OPENRR_CJK_FONT_URL }}
           OPENRR_CJK_FONT_SHA256: ${{ vars.OPENRR_CJK_FONT_SHA256 }}
@@ -114,7 +113,7 @@ jobs:
           OPENRR_PACKAGE_ZIP: '1'
           OPENRR_PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
-          export OPENRR_MESA_263_TARBALL="$HOME/.cache/openrr-ci/mesa-26.3.0.tar.xz"
+          export OPENRR_MESA_263_TARBALL="$HOME/.cache/openrr-ci/mesa-26.3.3.tar.xz"
           bash asi/build/build_asi.sh build/asi
 
       - name: Validate all SPIR-V shaders & Python unit tests

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Mesa 26.3.0-drirc capture toolchain (production).
+# Mesa 26.3.3-drirc capture toolchain (production).
 # Companion to build_capture.sh, which pins the 26.2.4 commit 96cb43121031…
-# from a git checkout. 26.3.0 arrives as a release tarball: provenance is the
-# mesa-26.3.0 release tag commit (the tarball is generated from that tag) plus
+# from a git checkout. 26.3.3 arrives as a release tarball: provenance is the
+# mesa-26.3.3 release tag commit (the tarball is generated from that tag) plus
 # the tarball SHA256; both are folded into every manifest fingerprint. The
 # capture runs with DRIRC_CONFIGDIR pointing at a drirc file that sets
 # radv_enable_custom_border_on_compute_queue=true, which keeps AC_UD_CS_STATE
@@ -13,16 +13,16 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../../.."
 repo=$PWD
-work=${OPENRR_MESA_263_WORK:-$HOME/work/openrr-mesa-263-comparison}
-source=${OPENRR_MESA_263_SOURCE:-$work/mesa-26.3.0}
+work=${OPENRR_MESA_263_WORK:-$HOME/work/mesa-26.3.3}
+source=${OPENRR_MESA_263_SOURCE:-$work/mesa-26.3.3}
 build=$work/build
 tools=$repo/build/mesa-comparison/mesa-263-drirc-toolchain
-default_ci_tarball=${OPENRR_CI_CACHE_DIR:-$HOME/.cache/openrr-ci}/mesa-26.3.0.tar.xz
+default_ci_tarball=${OPENRR_CI_CACHE_DIR:-$HOME/.cache/openrr-ci}/mesa-26.3.3.tar.xz
 tarball=${OPENRR_MESA_263_TARBALL:-$default_ci_tarball}
-# mesa-26.3.0 release tag commit (gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.0)
-pinned_commit=0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4
-[[ -d $source ]] || { echo "missing Mesa 26.3.0 source at $source" >&2; exit 1; }
-[[ -f $tarball ]] || { echo "missing Mesa 26.3.0 tarball at $tarball" >&2; exit 1; }
+# mesa-26.3.3 release tag commit (gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.3)
+pinned_commit=fdf425f62482414d8de33b623f2519819b5cb6a0
+[[ -d $source ]] || { echo "missing Mesa 26.3.3 source at $source" >&2; exit 1; }
+[[ -f $tarball ]] || { echo "missing Mesa 26.3.3 tarball at $tarball" >&2; exit 1; }
 
 jobs=${OPENRR_BUILD_JOBS:-$(nproc 2>/dev/null || echo 8)}
 if ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
@@ -55,7 +55,7 @@ patched_source_paths=()
 tar_members=()
 for f in "${patched[@]}"; do
     patched_source_paths+=("$source/$f")
-    tar_members+=("mesa-26.3.0/$f")
+    tar_members+=("mesa-26.3.3/$f")
 done
 
 radv_so=$build/src/amd/vulkan/libvulkan_radeon.so
@@ -186,11 +186,11 @@ import hashlib, json, pathlib, sys
 w, r, tools, tarball_sha256, pinned, drirc_dir = sys.argv[1:7]
 w, r, tools = map(pathlib.Path, (w, r, tools))
 drirc_dir = pathlib.Path(drirc_dir)
-version = (w/'mesa-26.3.0/VERSION').read_text().strip()
+version = (w/'mesa-26.3.3/VERSION').read_text().strip()
 icd = w/'build/src/amd/vulkan/radeon_devenv_icd.x86_64.json'
 cfg = dict(mesa_commit=pinned, mesa_version=version, mesa_release='release-tag-commit',
            patch_version=5,
-           pinned_commit=pinned, release_tag='mesa-26.3.0',
+           pinned_commit=pinned, release_tag='mesa-26.3.3',
            tarball_sha256=tarball_sha256,
            icd=str(icd), shim=str(w/'build/src/amd/drm-shim/libamdgpu_noop_drm_shim.so'),
            library_path=str(pathlib.Path.home()/'src/mesa-deps/lib/x86_64-linux-gnu'))

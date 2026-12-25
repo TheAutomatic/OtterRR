@@ -118,7 +118,7 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
             "layout_version": 1,
             "wave_size": 32,
             "layout_push_bytes": 244,
-            "mesa_commit": "0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4",
+            "mesa_commit": "fdf425f62482414d8de33b623f2519819b5cb6a0",
             "patch_version": 5,
             "failures": [],
             "records": {},

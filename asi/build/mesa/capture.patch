@@ -43,7 +43,7 @@
        nir_validate_shader(nir, "after spirv_to_nir");
  
        vtn_free_specialization(spec);
-@@ -1640,6 +1669,14 @@
+@@ -1644,6 +1673,14 @@
  {
     if (gfx_level < GFX10)
        return false;
@@ -58,7 +58,7 @@
  
     /* Disable the WGP mode on gfx10.3 because it can hang. (it
      * happened on VanGogh) Let's disable it on all chips that
-@@ -3517,6 +3554,46 @@
+@@ -3521,6 +3558,46 @@
        key->vertex_robustness1 = 1u;
  }
  
@@ -105,7 +105,7 @@
  struct radv_shader_binary *
  radv_shader_nir_to_asm(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *pl_stage,
                         struct nir_shader *const *shaders, int shader_count,
-@@ -3570,6 +3647,7 @@
+@@ -3574,6 +3651,7 @@
        return NULL;
     }
  
@@ -242,7 +242,7 @@
  
 --- a/src/amd/vulkan/radv_device.c
 +++ b/src/amd/vulkan/radv_device.c
-@@ -1214,7 +1214,8 @@
+@@ -1218,7 +1218,8 @@
        .ac = &pdev->info.compiler_info,
        .hw =
           {

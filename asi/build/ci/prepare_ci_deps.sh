@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Bootstraps external build dependencies (Mesa 26.3.0 tarball/source, libdrm_amdgpu >= 2.4.133,
+# Bootstraps external build dependencies (Mesa 26.3.3 tarball/source, libdrm_amdgpu >= 2.4.133,
 # and NotoSansCJKsc-Regular.ttf) for clean GitHub Actions / Linux builds without mutating git sources.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../../.."
 
 CI_CACHE_DIR="${OPENRR_CI_CACHE_DIR:-$HOME/.cache/openrr-ci}"
-MESA_WORK="${OPENRR_MESA_263_WORK:-$HOME/work/openrr-mesa-263-comparison}"
-MESA_SOURCE="${OPENRR_MESA_263_SOURCE:-$MESA_WORK/mesa-26.3.0}"
-MESA_TARBALL="${OPENRR_MESA_263_TARBALL:-$CI_CACHE_DIR/mesa-26.3.0.tar.xz}"
-MESA_SHA256="91d729aa68bb89e4ec857841300bbe922bcb3e52b1f97566ca83930d3b28343a"
+MESA_WORK="${OPENRR_MESA_263_WORK:-$HOME/work/mesa-26.3.3}"
+MESA_SOURCE="${OPENRR_MESA_263_SOURCE:-$MESA_WORK/mesa-26.3.3}"
+MESA_TARBALL="${OPENRR_MESA_263_TARBALL:-$CI_CACHE_DIR/mesa-26.3.3.tar.xz}"
+MESA_SHA256="36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025"
 
 MESA_DEPS_PREFIX="${OPENRR_MESA_DEPS_PREFIX:-$HOME/src/mesa-deps}"
 LIBDRM_VER="2.4.134"
@@ -38,22 +38,22 @@ verify_sha256() {
     [[ "$got" == "$expected" ]]
 }
 
-# 1. Mesa 26.3.0 tarball & source
+# 1. Mesa 26.3.3 tarball & source
 if ! verify_sha256 "$MESA_TARBALL" "$MESA_SHA256"; then
-    echo "[ci-deps] Downloading Mesa 26.3.0 tarball..."
+    echo "[ci-deps] Downloading Mesa 26.3.3 tarball..."
     rm -f "$MESA_TARBALL.tmp"
-    if ! curl -fsSL --retry 3 "https://archive.mesa3d.org/mesa-26.3.0.tar.xz" -o "$MESA_TARBALL.tmp"; then
-        curl -fsSL --retry 3 "https://gitlab.freedesktop.org/mesa/mesa/-/releases/mesa-26.3.0/downloads/mesa-26.3.0.tar.xz" -o "$MESA_TARBALL.tmp"
+    if ! curl -fsSL --retry 3 "https://archive.mesa3d.org/mesa-26.3.3.tar.xz" -o "$MESA_TARBALL.tmp"; then
+        curl -fsSL --retry 3 "https://gitlab.freedesktop.org/mesa/mesa/-/releases/mesa-26.3.3/downloads/mesa-26.3.3.tar.xz" -o "$MESA_TARBALL.tmp"
     fi
     verify_sha256 "$MESA_TARBALL.tmp" "$MESA_SHA256" || {
-        echo "FATAL: Mesa 26.3.0 tarball SHA-256 mismatch" >&2
+        echo "FATAL: Mesa 26.3.3 tarball SHA-256 mismatch" >&2
         exit 1
     }
     mv "$MESA_TARBALL.tmp" "$MESA_TARBALL"
 fi
 
 if [[ ! -f "$MESA_SOURCE/VERSION" ]]; then
-    echo "[ci-deps] Extracting Mesa 26.3.0 source to $MESA_SOURCE..."
+    echo "[ci-deps] Extracting Mesa 26.3.3 source to $MESA_SOURCE..."
     rm -rf "$MESA_SOURCE"
     mkdir -p "$MESA_SOURCE"
     tar -xJf "$MESA_TARBALL" -C "$MESA_SOURCE" --strip-components=1

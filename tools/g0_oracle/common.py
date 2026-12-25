@@ -44,7 +44,7 @@ ACCEPTED_BENCH = ACCEPTED_DIR / "openrr_bench.exe"
 ACCEPTED_UNITS = ACCEPTED_DIR / "test_asi_units.exe"
 ACCEPTED_OVFL = REPO_ROOT / "build" / "wave-e" / "wave_e_ovfl_stress.exe"
 DEFAULT_DLSSD_WIN = r"C:\work\wave-f-eval\c0-baseline\nvngx_dlssd.dll"
-DEFAULT_MESA_WORK = Path.home() / "work" / "openrr-mesa-263-comparison"
+DEFAULT_MESA_WORK = Path.home() / "work" / "mesa-26.3.3"
 DEFAULT_EVAL_ROOT_WSL = Path("/mnt/c/work/wave-f-eval")
 
 # Pure read-only static directories safe to symlink into a git worktree's build/
