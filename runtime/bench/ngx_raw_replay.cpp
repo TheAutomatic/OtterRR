@@ -70,6 +70,34 @@ using openrr::rawcap::sha256_hex;
 using openrr::rawcap::json_escape;
 using openrr::rawcap::float_bits_hex;
 
+const char* g_phase = "startup";
+
+LONG WINAPI replay_seh_filter(EXCEPTION_POINTERS* ep) {
+    const DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    void* addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    HMODULE hm = nullptr;
+    wchar_t mod_path[MAX_PATH]{};
+    uint64_t rva = 0;
+    if (addr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(addr), &hm) && hm) {
+        GetModuleFileNameW(hm, mod_path, MAX_PATH);
+        rva = uint64_t(reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hm));
+    }
+    const std::string m_u8 = mod_path[0] ? openrr::u8::narrow(mod_path) : std::string("unknown");
+    std::fprintf(stderr, "[CRASH] phase=%s code=0x%08lX addr=%p module=%s rva=0x%llX\n",
+                 g_phase, static_cast<unsigned long>(code), addr, m_u8.c_str(),
+                 static_cast<unsigned long long>(rva));
+    std::fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+std::string sha256_file_hex(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return "";
+    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)), {});
+    return sha256_hex(buf.data(), buf.size());
+}
+
 std::string read_file_text(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
     require(bool(f), "Cannot open file: " + openrr::u8::text(p));
@@ -737,7 +765,7 @@ struct NgxHost {
     using PFN_Init_ProjectID = NVSDK_NGX_Result(RR_NGX_MSABI*)(const char*, NVSDK_NGX_EngineType, const char*, const wchar_t*, ID3D12Device*, NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
     using PFN_Init_Ext = NVSDK_NGX_Result(RR_NGX_MSABI*)(unsigned long long, const wchar_t*, ID3D12Device*, NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
     using PFN_Init_Pub = NVSDK_NGX_Result(RR_NGX_MSABI*)(unsigned long long, const wchar_t*, ID3D12Device*, const NVSDK_NGX_FeatureCommonInfo*, NVSDK_NGX_Version);
-    using PFN_Shutdown1 = NVSDK_NGX_Result(RR_NGX_MSABI*)(ID3D12Device*);
+    using PFN_Shutdown1 = NVSDK_NGX_Result(RR_NGX_MSABI*)(ID3D12Device*, unsigned int*);
     using PFN_Shutdown0 = NVSDK_NGX_Result(RR_NGX_MSABI*)();
     using PFN_GetCapParams = NVSDK_NGX_Result(RR_NGX_MSABI*)(NVSDK_NGX_Parameter**);
     using PFN_AllocParams = NVSDK_NGX_Result(RR_NGX_MSABI*)(NVSDK_NGX_Parameter**);
@@ -750,6 +778,7 @@ struct NgxHost {
     HMODULE mod = nullptr;
     fs::path loader_path;
     bool initialized = false;
+    std::string init_branch = "none";
     PFN_Init_WithProjectID init_with_pid = nullptr;
     PFN_Init_ProjectID init_pid = nullptr;
     PFN_Init_Ext init_ext = nullptr;
@@ -790,38 +819,60 @@ struct NgxHost {
     NVSDK_NGX_Result init(ID3D12Device* dev, const wchar_t* app_data, const NVSDK_NGX_FeatureCommonInfo* info) {
         NVSDK_NGX_Result r = NVSDK_NGX_Result_Fail;
         if (init_with_pid) {
+            init_branch = "NVSDK_NGX_D3D12_Init_with_ProjectID";
             r = init_with_pid("46fc1417-66bd-5517-943a-d1993498b797", NVSDK_NGX_ENGINE_TYPE_CUSTOM,
                               "OtterRR_raw_replay_v1", app_data, dev, info, NVSDK_NGX_Version_API);
         } else if (init_pid) {
+            init_branch = "NVSDK_NGX_D3D12_Init_ProjectID";
             r = init_pid("46fc1417-66bd-5517-943a-d1993498b797", NVSDK_NGX_ENGINE_TYPE_CUSTOM,
                          "OtterRR_raw_replay_v1", app_data, dev, NVSDK_NGX_Version_API, info);
         } else if (init_ext) {
+            init_branch = "NVSDK_NGX_D3D12_Init_Ext";
             r = init_ext(0x4F545252ull, app_data, dev, NVSDK_NGX_Version_API, info);
         } else if (init_pub) {
+            init_branch = "NVSDK_NGX_D3D12_Init";
             r = init_pub(0x4F545252ull, app_data, dev, info, NVSDK_NGX_Version_API);
         }
         initialized = NVSDK_NGX_SUCCEED(r);
         return r;
     }
 
-    std::string detect_loaded_providers() const {
+    struct LoadedModuleInfo {
+        std::string name;
+        std::string full_path;
+        std::string sha256;
+    };
+
+    std::vector<LoadedModuleInfo> enumerate_ngx_modules() const {
+        std::vector<LoadedModuleInfo> out;
         HMODULE mods[512];
         DWORD needed = 0;
-        if (!EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &needed)) return "unknown";
+        if (!EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &needed)) return out;
         const DWORD count = std::min<DWORD>(needed / sizeof(HMODULE), 512);
-        std::string found;
         for (DWORD i = 0; i < count; ++i) {
             wchar_t path[MAX_PATH]{};
             if (!GetModuleFileNameW(mods[i], path, MAX_PATH)) continue;
-            const std::string name = openrr::u8::narrow(fs::path(path).filename().wstring());
+            const fs::path fp(path);
+            const std::string name = openrr::u8::narrow(fp.filename().wstring());
             std::string low = name;
             for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
             if (low.find("otterrr") != std::string::npos || low.find("wronggpu") != std::string::npos ||
-                low.find("d4r") != std::string::npos || low.find("nvngx_dlssd") != std::string::npos ||
+                low.find("d4r") != std::string::npos || low.find("nvngx") != std::string::npos ||
                 low.find("dlssnr") != std::string::npos) {
-                if (!found.empty()) found += ",";
-                found += name;
+                out.push_back(LoadedModuleInfo{name, openrr::u8::narrow(fp.wstring()), sha256_file_hex(fp)});
             }
+        }
+        return out;
+    }
+
+    std::string detect_loaded_providers() const {
+        std::string found;
+        for (const auto& m : enumerate_ngx_modules()) {
+            std::string low = m.name;
+            for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (low == "_nvngx.dll") continue;
+            if (!found.empty()) found += ",";
+            found += m.name;
         }
         return found.empty() ? "none" : found;
     }
@@ -829,7 +880,10 @@ struct NgxHost {
     void shutdown(ID3D12Device* dev) {
         if (!initialized) return;
         if (shutdown1) {
-            shutdown1(dev);
+            // Driver-core _nvngx.dll takes (ID3D12Device*, unsigned int* remaining_instances);
+            // public 1-arg wrappers (e.g. OptiScaler) ignore caller-saved RDX on x64 MSABI.
+            unsigned int remaining_instances = 0;
+            shutdown1(dev, &remaining_instances);
         } else if (shutdown0) {
             shutdown0();
         }
@@ -935,6 +989,15 @@ struct Args {
     bool allow_incomplete = false;
     bool force_reset_f0 = false;
     bool self_test = false;
+    int warmup_runs = 0;
+    bool drop_exposure = false;
+    bool has_override_exposure = false;
+    float override_exposure = 1.0f;
+    bool has_scale_exposure = false;
+    float scale_exposure = 1.0f;
+    bool create_match_eval = false;
+    bool trace_teardown = false;
+    bool skip_driver_shutdown = false;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -952,6 +1015,13 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--dlssd") a.dlssd = need();
         else if (k == "--adapter") a.adapter = need();
         else if (k == "--post-create-wait-ms") a.post_create_wait_ms = uint32_t(std::strtoul(need().c_str(), nullptr, 10));
+        else if (k == "--warmup-runs") a.warmup_runs = std::max(0, std::atoi(need().c_str()));
+        else if (k == "--drop-exposure") a.drop_exposure = true;
+        else if (k == "--override-exposure") { a.has_override_exposure = true; a.override_exposure = std::strtof(need().c_str(), nullptr); }
+        else if (k == "--scale-exposure") { a.has_scale_exposure = true; a.scale_exposure = std::strtof(need().c_str(), nullptr); }
+        else if (k == "--create-match-eval") a.create_match_eval = true;
+        else if (k == "--trace-teardown") a.trace_teardown = true;
+        else if (k == "--skip-driver-shutdown") a.skip_driver_shutdown = true;
         else if (k == "--save-all") a.save_all = true;
         else if (k == "--verify-live-ref") a.verify_live_ref = true;
         else if (k == "--allow-incomplete") a.allow_incomplete = true;
@@ -1049,7 +1119,11 @@ int run_self_test() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    SetUnhandledExceptionFilter(replay_seh_filter);
     try {
+        g_phase = "parse_args";
         const Args args = parse_args(argc, argv);
         if (args.self_test) return run_self_test();
         require(!args.capture_dir.empty() && !args.out_dir.empty() && !args.loader.empty(),
@@ -1074,10 +1148,15 @@ int main(int argc, char** argv) {
 
         std::vector<const wchar_t*> search_paths;
         std::wstring dlssd_dir_w;
+        std::string expected_dlssd_sha;
         if (!args.dlssd.empty()) {
-            dlssd_dir_w = fs::absolute(openrr::u8::path(args.dlssd)).parent_path().wstring();
+            const fs::path dlssd_abs = fs::absolute(openrr::u8::path(args.dlssd));
+            expected_dlssd_sha = sha256_file_hex(dlssd_abs);
+            require(!expected_dlssd_sha.empty(), "Cannot read --dlssd file: " + args.dlssd);
+            dlssd_dir_w = dlssd_abs.parent_path().wstring();
             search_paths.push_back(dlssd_dir_w.c_str());
         }
+        g_phase = "ngx_init";
         NVSDK_NGX_FeatureCommonInfo info{};
         if (!search_paths.empty()) {
             info.PathListInfo.Path = search_paths.data();
@@ -1087,6 +1166,7 @@ int main(int argc, char** argv) {
         const NVSDK_NGX_Result ir = ngx.init(dx.dev.Get(), app_data_w.c_str(), &info);
         require(NVSDK_NGX_SUCCEED(ir), "NGX Init failed: " + std::to_string(uint32_t(ir)));
 
+        g_phase = "ngx_params";
         NVSDK_NGX_Parameter* create_params = nullptr;
         NVSDK_NGX_Result pr = ngx.alloc_p ? ngx.alloc_p(&create_params) : ngx.get_cap(&create_params);
         require(NVSDK_NGX_SUCCEED(pr) && create_params != nullptr, "NGX GetParams failed");
@@ -1097,13 +1177,16 @@ int main(int argc, char** argv) {
             eval_params = create_params;
         }
 
-        create_params->Set(NVSDK_NGX_Parameter_Width, clip.create_w);
-        create_params->Set(NVSDK_NGX_Parameter_Height, clip.create_h);
+        const uint32_t eff_create_w = args.create_match_eval ? clip.frames[f0].render_w : clip.create_w;
+        const uint32_t eff_create_h = args.create_match_eval ? clip.frames[f0].render_h : clip.create_h;
+        create_params->Set(NVSDK_NGX_Parameter_Width, eff_create_w);
+        create_params->Set(NVSDK_NGX_Parameter_Height, eff_create_h);
         create_params->Set(NVSDK_NGX_Parameter_OutWidth, clip.create_out_w);
         create_params->Set(NVSDK_NGX_Parameter_OutHeight, clip.create_out_h);
         create_params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, int(clip.create_flags));
         for (const auto& sc : clip.create_scalars) {
             if (!sc.present) continue;
+            if (args.create_match_eval && (sc.key == "Width" || sc.key == "Height")) continue;
             if (sc.has_i) create_params->Set(sc.key.c_str(), int(sc.i));
             else if (sc.has_u) create_params->Set(sc.key.c_str(), static_cast<unsigned int>(sc.u));
         }
@@ -1111,6 +1194,7 @@ int main(int argc, char** argv) {
             if (sc.present && sc.has_u) create_params->Set(sc.key.c_str(), static_cast<unsigned int>(sc.u));
         }
 
+        g_phase = "ngx_create";
         check_hr(dx.ca->Reset(), "Create ca->Reset");
         check_hr(dx.cl->Reset(dx.ca.Get(), nullptr), "Create cl->Reset");
         NVSDK_NGX_Handle* handle = nullptr;
@@ -1119,9 +1203,25 @@ int main(int argc, char** argv) {
         dx.sync();
         if (args.post_create_wait_ms > 0) Sleep(args.post_create_wait_ms);
 
+        const auto loaded_mods = ngx.enumerate_ngx_modules();
         const std::string loaded_providers = ngx.detect_loaded_providers();
-        std::printf("[replay] host=%s adapter='%s' providers='%s' frames=%d..%d\n",
-                    args.host.c_str(), dx.adapter_name.c_str(), loaded_providers.c_str(), f0, f1 - 1);
+        if (!expected_dlssd_sha.empty() && args.host == "native") {
+            bool matched_dlssd = false;
+            for (const auto& m : loaded_mods) {
+                std::string low = m.name;
+                for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
+                if (low == "nvngx_dlssd.dll") {
+                    require(m.sha256 == expected_dlssd_sha,
+                            "Loaded nvngx_dlssd.dll SHA-256 mismatch! path=" + m.full_path +
+                            " got=" + m.sha256 + " expected=" + expected_dlssd_sha);
+                    matched_dlssd = true;
+                }
+            }
+            require(matched_dlssd, "Expected bundled nvngx_dlssd.dll to be loaded, but it was not found in process modules");
+        }
+        std::printf("[replay] host=%s init=%s adapter='%s' providers='%s' create=%ux%u->%ux%u frames=%d..%d warmup=%d\n",
+                    args.host.c_str(), ngx.init_branch.c_str(), dx.adapter_name.c_str(), loaded_providers.c_str(),
+                    eff_create_w, eff_create_h, clip.create_out_w, clip.create_out_h, f0, f1 - 1, args.warmup_runs);
 
         struct DeferredOutput {
             int frame_idx = 0;
@@ -1137,6 +1237,7 @@ int main(int argc, char** argv) {
         std::unordered_map<std::string, TexEntry> tex_cache;
         std::vector<std::string> format_adaptations;
         std::vector<double> gpu_ms_list;
+        std::vector<double> eval_gap_list;
         bool saw_nonzero_output = false;
         bool has_prev_eval_ts = false;
         std::chrono::steady_clock::time_point prev_eval_ts{};
@@ -1145,7 +1246,17 @@ int main(int argc, char** argv) {
         ComPtr<ID3D12Resource> out_rb;
         uint64_t out_rb_sz = 0;
 
-        for (int fi = f0; fi < f1; ++fi) {
+        g_phase = "eval_loop";
+        const int total_passes = args.warmup_runs + 1;
+        for (int pass = 0; pass < total_passes; ++pass) {
+            const bool is_timed_pass = (pass == total_passes - 1);
+            has_prev_eval_ts = false;
+            if (is_timed_pass) {
+                gpu_ms_list.clear();
+                eval_gap_list.clear();
+                max_eval_gap_ms = 0.0;
+            }
+            for (int fi = f0; fi < f1; ++fi) {
             const LoadedFrame& fr = clip.frames[fi];
             check_hr(dx.ca->Reset(), "Eval ca->Reset");
             check_hr(dx.cl->Reset(dx.ca.Get(), nullptr), "Eval cl->Reset");
@@ -1170,6 +1281,7 @@ int main(int argc, char** argv) {
 
             for (const auto& tr : fr.textures) {
                 if (tr.presence != "present") continue;
+                if (args.drop_exposure && tr.role == "exposure") continue;
                 bool adapted = false;
                 DXGI_FORMAT backing_fmt = replay_backing_format(tr.resource_format, adapted);
                 if (adapted) {
@@ -1231,6 +1343,14 @@ int main(int argc, char** argv) {
                 for (uint32_t y = 0; y < tr.height; ++y) {
                     std::memcpy(ub.staged.data() + uint64_t(tr.sub_y + y) * row_dst + x_off,
                                 tr.bytes.data() + uint64_t(y) * row_src, size_t(row_src));
+                }
+                if (tr.role == "exposure" && tr.width == 1 && tr.height == 1 && tr.bpp == 4 &&
+                    (args.has_override_exposure || args.has_scale_exposure)) {
+                    float ev = 1.0f;
+                    std::memcpy(&ev, ub.staged.data(), 4);
+                    if (args.has_override_exposure) ev = args.override_exposure;
+                    else if (args.has_scale_exposure) ev *= args.scale_exposure;
+                    std::memcpy(ub.staged.data(), &ev, 4);
                 }
             }
 
@@ -1295,8 +1415,9 @@ int main(int argc, char** argv) {
             if (fr.v2c.present) eval_params->Set(fr.v2c.matched_key.c_str(), const_cast<float*>(fr.v2c.vals));
 
             const auto eval_now = std::chrono::steady_clock::now();
-            if (has_prev_eval_ts) {
+            if (has_prev_eval_ts && is_timed_pass) {
                 const double gap = std::chrono::duration<double, std::milli>(eval_now - prev_eval_ts).count();
+                eval_gap_list.push_back(gap);
                 if (gap > max_eval_gap_ms) max_eval_gap_ms = gap;
             }
             prev_eval_ts = eval_now;
@@ -1308,12 +1429,13 @@ int main(int argc, char** argv) {
             dx.cl->EndQuery(dx.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
             dx.cl->ResolveQueryData(dx.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, dx.ts_rb.Get(), 0);
 
-            const bool want_save = args.save_all || args.save_frames.count(fi) != 0;
-            const bool want_ver = args.verify_live_ref && fr.has_live_ref;
+            const bool want_save = is_timed_pass && (args.save_all || args.save_frames.count(fi) != 0);
+            const bool want_ver = is_timed_pass && args.verify_live_ref && fr.has_live_ref;
+            const bool want_readback = is_timed_pass && (want_save || want_ver || fi == f1 - 1);
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT out_fp{};
             UINT out_nr = 0;
             UINT64 out_row_bytes = 0, out_total = 0;
-            if (frame_output_res && (want_save || want_ver || fi == f1 - 1)) {
+            if (frame_output_res && want_readback) {
                 D3D12_RESOURCE_DESC od = frame_output_res->GetDesc();
                 dx.dev->GetCopyableFootprints(&od, 0, 1, 0, &out_fp, &out_nr, &out_row_bytes, &out_total);
                 require(out_total > 0 && out_total != UINT64_MAX && out_row_bytes > 0 &&
@@ -1347,14 +1469,18 @@ int main(int argc, char** argv) {
 
             dx.sync();
 
-            uint64_t* ts = nullptr;
-            check_hr(dx.ts_rb->Map(0, nullptr, reinterpret_cast<void**>(&ts)), "MapTS");
-            const double gpu_ms = (ts[1] > ts[0]) ? (double(ts[1] - ts[0]) * 1000.0 / double(dx.ts_freq)) : 0.0;
-            dx.ts_rb->Unmap(0, nullptr);
-            gpu_ms_list.push_back(gpu_ms);
+            if (is_timed_pass) {
+                uint64_t* ts = nullptr;
+                check_hr(dx.ts_rb->Map(0, nullptr, reinterpret_cast<void**>(&ts)), "MapTS");
+                const uint64_t t0 = ts[0], t1 = ts[1];
+                dx.ts_rb->Unmap(0, nullptr);
+                require(t1 > t0, "Invalid non-monotonic GPU timestamp on frame " + std::to_string(fi));
+                const double gpu_ms = double(t1 - t0) * 1000.0 / double(dx.ts_freq);
+                gpu_ms_list.push_back(gpu_ms);
+            }
 
             // Only fast in-memory crop during the GPU loop (no disk I/O or PSNR math -> avoids >250ms stale reset).
-            if (frame_output_res && (want_save || want_ver || fi == f1 - 1)) {
+            if (frame_output_res && want_readback) {
                 uint8_t* om = nullptr;
                 check_hr(out_rb->Map(0, nullptr, reinterpret_cast<void**>(&om)), "MapOut");
                 DeferredOutput d{};
@@ -1376,13 +1502,17 @@ int main(int argc, char** argv) {
                 out_rb->Unmap(0, nullptr);
                 deferred_outputs.push_back(std::move(d));
             }
+            }
         }
 
         // Post-loop: write outputs and run verification outside the temporal GPU loop.
+        g_phase = "post_write";
         std::ostringstream ver_ss;
         ver_ss << "[";
         bool ver_first = true;
         int verified_count = 0;
+        std::map<std::string, std::string> output_shas;
+        uint64_t total_nonfinite_rgb = 0;
         for (const auto& d : deferred_outputs) {
             if (!saw_nonzero_output) {
                 for (uint8_t b : d.raw_cropped) {
@@ -1391,16 +1521,24 @@ int main(int argc, char** argv) {
             }
             std::vector<float> out_f;
             const bool decoded = decode_to_rgba_f32(d.raw_cropped, d.fmt, d.w, d.h, out_f);
+            if (decoded) {
+                for (size_t i = 0; i + 3 < out_f.size(); i += 4) {
+                    if (!std::isfinite(out_f[i]) || !std::isfinite(out_f[i + 1]) || !std::isfinite(out_f[i + 2]))
+                        ++total_nonfinite_rgb;
+                }
+            }
             if (d.want_save) {
                 char oname[64];
                 std::snprintf(oname, sizeof oname, "f%03d.rgba16f", d.frame_idx);
                 if (d.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
                     write_file_bytes(out_dir / oname, d.raw_cropped.data(), d.raw_cropped.size());
+                    output_shas[oname] = sha256_hex(d.raw_cropped.data(), d.raw_cropped.size());
                 } else {
                     require(decoded, "Cannot convert output format " + std::to_string(uint32_t(d.fmt)) + " to RGBA16F");
                     std::vector<uint16_t> fp16(out_f.size());
                     for (size_t i = 0; i < out_f.size(); ++i) fp16[i] = f32_to_fp16(out_f[i]);
                     write_file_bytes(out_dir / oname, fp16.data(), fp16.size() * sizeof(uint16_t));
+                    output_shas[oname] = sha256_hex(fp16.data(), fp16.size() * sizeof(uint16_t));
                 }
             }
             const LoadedFrame& fr = clip.frames[d.frame_idx];
@@ -1424,7 +1562,13 @@ int main(int argc, char** argv) {
 
         std::vector<double> sorted_ms = gpu_ms_list;
         std::sort(sorted_ms.begin(), sorted_ms.end());
-        const double med_ms = sorted_ms.empty() ? 0.0 : sorted_ms[sorted_ms.size() / 2];
+        double med_ms = 0.0;
+        if (!sorted_ms.empty()) {
+            const size_t n = sorted_ms.size();
+            med_ms = (n & 1u) ? sorted_ms[n / 2] : 0.5 * (sorted_ms[n / 2 - 1] + sorted_ms[n / 2]);
+        }
+        const double mean_ms = gpu_ms_list.empty() ? 0.0 : (std::accumulate(gpu_ms_list.begin(), gpu_ms_list.end(), 0.0) / double(gpu_ms_list.size()));
+        const double p95_ms = sorted_ms.empty() ? 0.0 : sorted_ms[std::min(sorted_ms.size() - 1, size_t(std::ceil(0.95 * double(sorted_ms.size()))) - 1)];
 
         const bool stale_reset_risk = (max_eval_gap_ms > 250.0);
         if (stale_reset_risk) {
@@ -1434,17 +1578,50 @@ int main(int argc, char** argv) {
 
         std::ostringstream sum;
         sum << "{\n"
-            << "  \"format\": \"raw_ngx_replay_v1\",\n"
+            << "  \"format\": \"raw_ngx_replay_v2\",\n"
             << "  \"host\": \"" << json_escape(args.host) << "\",\n"
+            << "  \"init_branch\": \"" << json_escape(ngx.init_branch) << "\",\n"
             << "  \"loader\": \"" << json_escape(args.loader) << "\",\n"
             << "  \"adapter\": \"" << json_escape(dx.adapter_name) << "\",\n"
             << "  \"loaded_providers\": \"" << json_escape(loaded_providers) << "\",\n"
+            << "  \"loaded_modules\": [";
+        for (size_t i = 0; i < loaded_mods.size(); ++i) {
+            if (i) sum << ", ";
+            sum << "{\"name\":\"" << json_escape(loaded_mods[i].name)
+                << "\",\"path\":\"" << json_escape(loaded_mods[i].full_path)
+                << "\",\"sha256\":\"" << json_escape(loaded_mods[i].sha256) << "\"}";
+        }
+        sum << "],\n"
+            << "  \"clip_sha256\": \"" << json_escape(clip.clip_sha256) << "\",\n"
+            << "  \"create_width\": " << eff_create_w << ",\n"
+            << "  \"create_height\": " << eff_create_h << ",\n"
+            << "  \"force_reset_f0\": " << (args.force_reset_f0 ? "true" : "false") << ",\n"
+            << "  \"warmup_runs\": " << args.warmup_runs << ",\n"
             << "  \"frames_replayed\": " << (f1 - f0) << ",\n"
             << "  \"saw_nonzero_output\": " << (saw_nonzero_output ? "true" : "false") << ",\n"
+            << "  \"nonfinite_rgb_pixels\": " << total_nonfinite_rgb << ",\n"
             << "  \"verified_ref_frames\": " << verified_count << ",\n"
             << "  \"median_gpu_ms\": " << med_ms << ",\n"
+            << "  \"mean_gpu_ms\": " << mean_ms << ",\n"
+            << "  \"p95_gpu_ms\": " << p95_ms << ",\n"
+            << "  \"gpu_ms_per_frame\": [";
+        for (size_t i = 0; i < gpu_ms_list.size(); ++i) {
+            if (i) sum << ", ";
+            sum << gpu_ms_list[i];
+        }
+        sum << "],\n"
             << "  \"max_eval_gap_ms\": " << max_eval_gap_ms << ",\n"
             << "  \"stale_reset_risk\": " << (stale_reset_risk ? "true" : "false") << ",\n"
+            << "  \"output_sha256\": {";
+        {
+            bool first_o = true;
+            for (const auto& [ok, ov] : output_shas) {
+                if (!first_o) sum << ", ";
+                first_o = false;
+                sum << "\"" << json_escape(ok) << "\":\"" << json_escape(ov) << "\"";
+            }
+        }
+        sum << "},\n"
             << "  \"format_adaptations\": [";
         for (size_t i = 0; i < format_adaptations.size(); ++i) {
             if (i) sum << ", ";
@@ -1453,18 +1630,67 @@ int main(int argc, char** argv) {
         sum << "],\n  \"live_ref_checks\": " << verify_json << "\n}\n";
         write_file_bytes(out_dir / "replay_summary.json", sum.str().data(), sum.str().size());
 
+        auto trace = [&](const char* step) {
+            g_phase = step;
+            if (args.trace_teardown) std::fprintf(stderr, "[teardown] %s\n", step);
+        };
+        trace("ngx_release");
         ngx.release(handle);
         if (ngx.destroy_p) {
-            if (eval_params && eval_params != create_params) ngx.destroy_p(eval_params);
-            if (create_params) ngx.destroy_p(create_params);
+            if (eval_params && eval_params != create_params) {
+                trace("ngx_destroy_eval_params");
+                ngx.destroy_p(eval_params);
+            }
+            if (create_params) {
+                trace("ngx_destroy_create_params");
+                ngx.destroy_p(create_params);
+            }
         }
-        ngx.shutdown(dx.dev.Get());
+        trace("release_d3d_resources");
+        out_rb.Reset();
+        tex_cache.clear();
+
         if (args.verify_live_ref && verified_count == 0) {
             std::fprintf(stderr, "ERROR: --verify-live-ref requested, but 0 reference frames were verified\n");
             return 1;
         }
-        std::printf("[replay] done: median_gpu_ms=%.3f nonzero=%d verified=%d\n", med_ms, int(saw_nonzero_output), verified_count);
-        return saw_nonzero_output ? 0 : 2;
+        const int exit_rc = (saw_nonzero_output && total_nonfinite_rgb == 0) ? 0 : 2;
+        std::printf("[replay] done: median_gpu_ms=%.3f mean=%.3f p95=%.3f nonzero=%d nonfinite=%llu verified=%d\n",
+                    med_ms, mean_ms, p95_ms, int(saw_nonzero_output),
+                    static_cast<unsigned long long>(total_nonfinite_rgb), verified_count);
+        std::fflush(stdout);
+        std::fflush(stderr);
+
+        if (args.host == "native" && args.skip_driver_shutdown) {
+            trace("skip_driver_shutdown");
+            TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exit_rc));
+        } else if (args.host == "native") {
+            trace("ngx_shutdown");
+            struct ShutdownCtx { NgxHost* ngx; ID3D12Device* dev; };
+            ShutdownCtx sctx{&ngx, dx.dev.Get()};
+            HANDLE th = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+                auto* c = reinterpret_cast<ShutdownCtx*>(p);
+                c->ngx->shutdown(c->dev);
+                return 0;
+            }, &sctx, 0, nullptr);
+            if (th) {
+                const DWORD wr = WaitForSingleObject(th, 5000);
+                if (wr == WAIT_OBJECT_0) {
+                    CloseHandle(th);
+                    trace("done");
+                    return exit_rc;
+                }
+                std::fprintf(stderr, "[teardown] WARN: _nvngx.dll Shutdown1 timed out after 5000ms (known headless driver teardown deadlock); exiting with rc=%d\n", exit_rc);
+                std::fflush(stderr);
+                TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exit_rc));
+            }
+            ngx.shutdown(dx.dev.Get());
+        } else {
+            trace("ngx_shutdown");
+            ngx.shutdown(dx.dev.Get());
+        }
+        trace("done");
+        return exit_rc;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());
         return 1;
