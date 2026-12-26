@@ -166,7 +166,7 @@ class PackageReleaseTests(unittest.TestCase):
                 self.assertEqual((tool_info.external_attr >> 16) & 0o777, 0o755)
                 py_tool_info = zf.getinfo("OtterRR/tools/otterrr-cap-check.py")
                 self.assertEqual((py_tool_info.external_attr >> 16) & 0o777, 0o755)
-            self.assertEqual(package_release._read_version_header(Path(__file__).resolve().parents[2]), "2.0.5")
+            self.assertEqual(package_release._read_version_header(Path(__file__).resolve().parents[2]), "2.0.6")
             self.assertEqual(len(names), expected_count)
             self.assertIn("OptiScaler/plugins/OtterRR.asi", names)
             self.assertIn("OtterRR.ini", names)
@@ -511,13 +511,13 @@ class PackageReleaseTests(unittest.TestCase):
             finally:
                 sys.argv = saved_argv
             self.assertEqual(rc, 0)
-            expected_zip = out_dir / "OtterRR-v2.0.5.zip"
-            expected_sha = out_dir / "OtterRR-v2.0.5.zip.sha256"
+            expected_zip = out_dir / "OtterRR-v2.0.6.zip"
+            expected_sha = out_dir / "OtterRR-v2.0.6.zip.sha256"
             self.assertTrue(expected_zip.is_file())
             self.assertTrue(expected_sha.is_file())
             self.assertEqual(
                 expected_sha.read_text(encoding="utf-8"),
-                f"{hashlib.sha256(expected_zip.read_bytes()).hexdigest()}  OtterRR-v2.0.5.zip\n",
+                f"{hashlib.sha256(expected_zip.read_bytes()).hexdigest()}  OtterRR-v2.0.6.zip\n",
             )
 
 
