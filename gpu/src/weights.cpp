@@ -59,6 +59,15 @@ static_assert(sizeof(kLayouts) / sizeof(kLayouts[0]) ==
               sizeof(kLayoutBasePayloadSha256) / sizeof(kLayoutBasePayloadSha256[0]),
               "kLayoutBasePayloadSha256 must match kLayouts");
 
+// Authoritative canonical ONRW01 header base_version for each known DllLayout (index matches kLayouts).
+// Distinct from DllLayout::version, which is a human-readable display label (e.g. "310.9.1.0 / 310.9.16.0").
+const char* const kLayoutCanonicalBaseVersion[] = {
+    "310.9.1.0",
+};
+static_assert(sizeof(kLayouts) / sizeof(kLayouts[0]) ==
+              sizeof(kLayoutCanonicalBaseVersion) / sizeof(kLayoutCanonicalBaseVersion[0]),
+              "kLayoutCanonicalBaseVersion must match kLayouts");
+
 constexpr uint32_t kStride = 0x238;
 constexpr int kWidth[11] = {32, 64, 96, 128, 160, 160, 160, 128, 96, 64, 32};
 
@@ -361,7 +370,7 @@ bool build_weights_from_dll_file(const std::wstring& path, Weights& w, std::stri
             for (const DllLayout* c : kLayouts) known += std::string(known.empty() ? "" : ", ") + c->version;
             throw std::runtime_error("version " + tmp.version + " is not a build whose weight layout is known (" + known + ")");
         }
-        tmp.canonical_base_version = L->version;
+        tmp.canonical_base_version = kLayoutCanonicalBaseVersion[layout_idx];
         if (hex_decode_32(kLayoutBasePayloadSha256[layout_idx], tmp.base_payload_sha256)) {
             tmp.has_base_payload_sha256 = true;
         }
@@ -845,6 +854,16 @@ bool probe_dll_base_fingerprint(const std::wstring& dll_path,
         err = e.what();
         return false;
     }
+}
+
+const char* canonical_base_version_for_payload_sha256(const char* payload_sha256_hex) {
+    if (!payload_sha256_hex || !*payload_sha256_hex) return nullptr;
+    for (size_t i = 0; i < sizeof(kLayouts) / sizeof(kLayouts[0]); ++i) {
+        if (std::strcmp(kLayoutBasePayloadSha256[i], payload_sha256_hex) == 0) {
+            return kLayoutCanonicalBaseVersion[i];
+        }
+    }
+    return nullptr;
 }
 
 namespace {

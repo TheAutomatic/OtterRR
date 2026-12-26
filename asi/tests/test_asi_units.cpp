@@ -11105,8 +11105,18 @@ static int test_onrw_tensor_validation() {
         std::fprintf(stderr, "FAIL: ONRWDIFF1 test base load failed: %s\n", derr.c_str());
         return 1;
     }
+    const char* layout_canon = onr::canonical_base_version_for_payload_sha256(
+        "f0791e4269f2165075f9129aab09d07303b6a3238db6333ab04b70f92e58f660");
+    if (!layout_canon || std::string(layout_canon) != "310.9.1.0" ||
+        onr::canonical_base_version_for_payload_sha256("0000000000000000000000000000000000000000000000000000000000000000") != nullptr ||
+        onr::canonical_base_version_for_payload_sha256(nullptr) != nullptr) {
+        fs::remove(diff_path);
+        std::fprintf(stderr, "FAIL: canonical_base_version_for_payload_sha256 returned '%s', expected '310.9.1.0'\n",
+                     layout_canon ? layout_canon : "(null)");
+        return 1;
+    }
     base_w.version = "310.9.16.0";
-    base_w.canonical_base_version = "310.9.1.0";
+    base_w.canonical_base_version = layout_canon;
     onr::Weights patched_w{};
     if (!onr::apply_weights_diff(base_w, diff_path.wstring(), patched_w, derr)) {
         fs::remove(diff_path);
@@ -11365,6 +11375,7 @@ static int test_onrslim1_loader() {
             const auto bal_probe = onr::probe_onrwdiff_header((found_dir / L"balanced.onrwdiff").wstring());
             if (!bal_probe.valid ||
                 bal_probe.profile_tag != "otterrr_balanced" ||
+                bal_probe.base_onrw_sha256 != "14a3d5a1db67f138cf4672066d00fcb6afa5ce98c231535d86738ee807ec3daf" ||
                 bal_probe.base_payload_sha256 != "f0791e4269f2165075f9129aab09d07303b6a3238db6333ab04b70f92e58f660") {
                 std::fprintf(stderr, "FAIL: bundled balanced.onrwdiff header probe failed: %s (tag=%s)\n",
                              bal_probe.error.c_str(), bal_probe.profile_tag.c_str());

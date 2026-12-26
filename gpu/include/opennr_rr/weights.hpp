@@ -283,6 +283,10 @@ bool probe_dll_base_fingerprint(const std::wstring& dll_path,
                                 std::string& out_pe_version,
                                 std::string& err);
 
+// Returns the authoritative canonical ONRW01 base_version string for a known base_payload_sha256 hex digest
+// (distinct from DllLayout::version display labels), or nullptr if unknown.
+const char* canonical_base_version_for_payload_sha256(const char* payload_sha256_hex);
+
 // Full fail-closed in-memory reconstruction: DLL -> canonical ONRW01 -> apply ONRWDIFF1 -> SHA-256 verify -> Weights.
 // Never writes reconstructed weights to disk. On failure, leaves `w` untouched and populates `err`.
 bool build_weights_with_diff(const std::wstring& dll_path,
