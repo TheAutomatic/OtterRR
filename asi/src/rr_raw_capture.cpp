@@ -582,7 +582,11 @@ std::string format_adapter_info_json(ID3D12Device* dev) {
         const LUID luid = dev->GetAdapterLuid();
         luid_val = (uint64_t(uint32_t(luid.HighPart)) << 32) | uint32_t(luid.LowPart);
         IDXGIFactory4* fac = nullptr;
-        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac) {
+        HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+        if (!dxgi) dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto create_factory = dxgi ? reinterpret_cast<decltype(&CreateDXGIFactory1)>(
+            GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+        if (create_factory && SUCCEEDED(create_factory(IID_PPV_ARGS(&fac))) && fac) {
             IDXGIAdapter1* ad = nullptr;
             if (SUCCEEDED(fac->EnumAdapterByLuid(luid, IID_PPV_ARGS(&ad))) && ad) {
                 DXGI_ADAPTER_DESC1 desc{};

@@ -215,7 +215,12 @@ bool create_carrier_root_signature(ID3D12Device* dev, uint32_t dwords, ID3D12Roo
     D3D12_ROOT_SIGNATURE_DESC rsd{1, &rp};
     ID3DBlob* blob = nullptr;
     ID3DBlob* msg = nullptr;
-    HRESULT hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &msg);
+    HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+    if (!d3d12) return fail("GetModuleHandleW(d3d12.dll)", HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND));
+    auto serialize = reinterpret_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(d3d12, "D3D12SerializeRootSignature"));
+    if (!serialize) return fail("GetProcAddress(D3D12SerializeRootSignature)", HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND));
+    HRESULT hr = serialize(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &msg);
     ComRel hold_blob{blob}, hold_msg{msg};
     if (FAILED(hr) || !blob) return fail("D3D12SerializeRootSignature", FAILED(hr) ? hr : E_FAIL);
 
@@ -572,7 +577,11 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
         // the cache key: both drivers' versions (the ELF comes from the Vulkan one, runs on the D3D12 one)
         LARGE_INTEGER umd_ver{};
         IDXGIFactory4* fac = nullptr;
-        if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
+        HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+        if (!dxgi) dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto create_factory = dxgi ? reinterpret_cast<decltype(&CreateDXGIFactory2)>(
+            GetProcAddress(dxgi, "CreateDXGIFactory2")) : nullptr;
+        if (create_factory && SUCCEEDED(create_factory(0, IID_PPV_ARGS(&fac))) && fac) {
             IDXGIAdapter* ad = nullptr;
             if (SUCCEEDED(fac->EnumAdapterByLuid(dev_->GetAdapterLuid(), IID_PPV_ARGS(&ad)))) {
                 ad->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_ver);

@@ -179,13 +179,24 @@ bool d3d12_diagnostics_enabled() {
 
 void enable_d3d12_dred() {
     if (!d3d12_diagnostics_enabled()) return;
+    // Called before device creation, never load D3D12 or run its debug machinery in ASI initialization.
+    static std::mutex dred_lock;
+    static bool enabled = false;
+    std::lock_guard<std::mutex> guard(dred_lock);
+    if (enabled) return;
+    HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+    if (!d3d12) return;
+    auto get_debug = reinterpret_cast<decltype(&D3D12GetDebugInterface)>(
+        GetProcAddress(d3d12, "D3D12GetDebugInterface"));
+    if (!get_debug) return;
     ID3D12DeviceRemovedExtendedDataSettings1* settings = nullptr;
-    const HRESULT hr = D3D12GetDebugInterface(IID_PPV_ARGS(&settings));
+    const HRESULT hr = get_debug(IID_PPV_ARGS(&settings));
     if (SUCCEEDED(hr)) {
         settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         settings->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         settings->Release();
+        enabled = true;
         log("[d3d12 diag] DRED enabled for subsequent D3D12 devices");
     } else {
         log("[d3d12 diag] DRED settings unavailable (0x%08lX)", static_cast<unsigned long>(hr));

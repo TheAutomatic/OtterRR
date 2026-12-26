@@ -161,7 +161,7 @@ objs=("$out/rr_asi_main.o" "$out/rr_raw_capture.o" "$out/rr_opti_plugin.o" "$out
 
 nv_objs=("$out/rr_nv_raw_capture_main.o" "$out/rr_raw_capture.o" "$out/rr_pe_log.o" "$out"/mh_*.o)
 
-ldflags=(-ld3d12 -ldxgi -lole32 -lbcrypt -lversion -static -static-libgcc -static-libstdc++)
+ldflags=(-lole32 -lbcrypt -lversion -static -static-libgcc -static-libstdc++)
 
 cat > "$out/openrr.def" << 'EOF'
 LIBRARY "OtterRR.asi"
@@ -222,8 +222,8 @@ test_objs=("$out/test_asi_units.o" "$out/rr_raw_capture.o"
 
 link_test_units() {
     mkdir -p -- "$out/test_vk_lazy"
-    bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${test_objs[@]}" "${ldflags[@]}" >/dev/null
-    "$cxx" -std=c++20 -O2 "${test_objs[@]}" "$out/test_vk_lazy/vulkan_lazy_s.o" "$out/test_vk_lazy/vulkan_lazy_c.o" "${ldflags[@]}" -o "$out/test_asi_units.exe"
+    bash asi/build/vulkan_lazy.sh "$out/test_vk_lazy" "$cxx" -std=c++20 -O2 "${test_objs[@]}" -ld3d12 -ldxgi "${ldflags[@]}" >/dev/null
+    "$cxx" -std=c++20 -O2 "${test_objs[@]}" "$out/test_vk_lazy/vulkan_lazy_s.o" "$out/test_vk_lazy/vulkan_lazy_c.o" -ld3d12 -ldxgi "${ldflags[@]}" -o "$out/test_asi_units.exe"
 }
 
 echo "[4/4] Linking binaries, building runtime SPIR-V shaders & staging package..."
@@ -306,22 +306,26 @@ PY
 
 echo "Built $stage/OptiScaler/plugins/OtterRR.asi ($(stat -c %s "$stage/OptiScaler/plugins/OtterRR.asi") bytes, $count Vulkan entry points resolved lazily)"
 export_count=$("$objdump" -p "$stage/OptiScaler/plugins/OtterRR.asi" | grep -Ec '[[:space:]](InitializeASI|OptiPluginInit)$')
-echo "Exports: $export_count  Imports: $("$objdump" -p "$stage/OptiScaler/plugins/OtterRR.asi" | grep 'DLL Name' | awk '{print $3}' | tr '\n' ' ')"
+echo "Exports: $export_count"
 if [[ "$export_count" -ne 2 ]]; then
     echo "FATAL: expected both InitializeASI and OptiPluginInit exports in OtterRR.asi (found $export_count)" >&2
     exit 1
 fi
 nv_exports=$("$objdump" -p "$nv_stage/ngx_raw_capture.asi" | grep -Ec '[[:space:]]InitializeASI$')
-nv_imports=$("$objdump" -p "$nv_stage/ngx_raw_capture.asi" | grep 'DLL Name' | awk '{print $3}' | tr '\n' ' ')
-echo "Built $nv_stage/ngx_raw_capture.asi ($(stat -c %s "$nv_stage/ngx_raw_capture.asi") bytes)  Exports: $nv_exports  Imports: $nv_imports"
+echo "Built $nv_stage/ngx_raw_capture.asi ($(stat -c %s "$nv_stage/ngx_raw_capture.asi") bytes)  Exports: $nv_exports"
 if [[ "$nv_exports" -ne 1 ]]; then
     echo "FATAL: expected InitializeASI export in ngx_raw_capture.asi (found $nv_exports)" >&2
     exit 1
 fi
-if echo "$nv_imports" | grep -Eiq '(vulkan-1|winevulkan|amdvlk64)\.dll'; then
-    echo "FATAL: ngx_raw_capture.asi must NOT import Vulkan DLLs (got: $nv_imports)" >&2
-    exit 1
-fi
+# OptiScaler can load either plugin from DllMain, before the game's graphics runtime is ready.
+for plugin in "$stage/OptiScaler/plugins/OtterRR.asi" "$nv_stage/ngx_raw_capture.asi"; do
+    imports=$("$objdump" -p "$plugin" | awk '/DLL Name:/ { print $3 }')
+    echo "${plugin##*/} imports: ${imports//$'\n'/ }"
+    if grep -Eix '(d3d12|dxgi|vulkan-1|winevulkan|amdvlk64)\.dll' <<< "$imports" >&2; then
+        echo "FATAL: ${plugin##*/} statically imports a graphics runtime" >&2
+        exit 1
+    fi
+done
 sign_pe=${OPENRR_SIGN:-auto}
 case "$sign_pe" in
     1)

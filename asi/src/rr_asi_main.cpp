@@ -4487,6 +4487,7 @@ PFN_D3D12CreateDevice real_d3d12_create_device = nullptr;
 std::atomic<bool> g_d3d12_dev_hook_done{false};
 
 HRESULT WINAPI hk_d3d12_create_device(IUnknown* adapter, D3D_FEATURE_LEVEL min_level, REFIID riid, void** out) {
+    openrr::pe::enable_d3d12_dred();
     const HRESULT hr = real_d3d12_create_device(adapter, min_level, riid, out);
     if (SUCCEEDED(hr) && out && *out) {
         ID3D12Device* dev = nullptr;
@@ -4636,7 +4637,6 @@ void initialize_asi_from(void* caller) {
 
         openrr::pe::set_module(opti);
         log("OtterRR %s (reborn from openrr-asi)", ONR_RR_RUNTIME_VERSION);
-        openrr::pe::enable_d3d12_dred();
         openrr::pe::install_crash_watch(opti);
         std::set_terminate([] {
             log("[OtterRR] std::terminate: an unhandled exception terminated an OtterRR thread");
