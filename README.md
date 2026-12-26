@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/branding/otterrr-logo.png" alt="OtterRR" width="128" />
   <h1>OtterRR</h1>
-  <p><strong>原 OpenRR-ASI</strong> · AMD Radeon 光线重建插件</p>
+  <p>AMD Radeon 光线重建插件</p>
   <p>
     <a href="https://github.com/TheAutomatic/OtterRR/releases"><img src="https://img.shields.io/github/v/release/TheAutomatic/OtterRR?include_prereleases&label=Release&color=007ec6" alt="Release" /></a>
     <a href="https://github.com/TheAutomatic/OtterRR/releases"><img src="https://img.shields.io/github/downloads/TheAutomatic/OtterRR/total?label=Downloads&color=4c1" alt="Downloads" /></a>

@@ -990,6 +990,8 @@ struct Args {
     bool force_reset_f0 = false;
     bool self_test = false;
     int warmup_runs = 0;
+    int timed_runs = 1;
+    bool preload_gpu = false;
     bool drop_exposure = false;
     bool has_override_exposure = false;
     float override_exposure = 1.0f;
@@ -1016,6 +1018,8 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--adapter") a.adapter = need();
         else if (k == "--post-create-wait-ms") a.post_create_wait_ms = uint32_t(std::strtoul(need().c_str(), nullptr, 10));
         else if (k == "--warmup-runs") a.warmup_runs = std::max(0, std::atoi(need().c_str()));
+        else if (k == "--timed-runs") a.timed_runs = std::max(1, std::atoi(need().c_str()));
+        else if (k == "--preload-gpu") a.preload_gpu = true;
         else if (k == "--drop-exposure") a.drop_exposure = true;
         else if (k == "--override-exposure") { a.has_override_exposure = true; a.override_exposure = std::strtof(need().c_str(), nullptr); }
         else if (k == "--scale-exposure") { a.has_scale_exposure = true; a.scale_exposure = std::strtof(need().c_str(), nullptr); }
@@ -1127,7 +1131,7 @@ int main(int argc, char** argv) {
         const Args args = parse_args(argc, argv);
         if (args.self_test) return run_self_test();
         require(!args.capture_dir.empty() && !args.out_dir.empty() && !args.loader.empty(),
-                "Usage: ngx_raw_replay.exe --capture-dir <dir> --out <dir> --host <native|optiscaler> --loader <dll> [--dlssd <dll>] [--adapter <idx|name>] [--save-all|--save-frames 0,15] [--verify-live-ref] [--post-create-wait-ms ms]");
+                "Usage: ngx_raw_replay.exe --capture-dir <dir> --out <dir> --host <native|optiscaler> --loader <dll> [--dlssd <dll>] [--adapter <idx|name>] [--save-all|--save-frames 0,15] [--verify-live-ref] [--post-create-wait-ms ms] [--warmup-runs N] [--timed-runs N] [--preload-gpu]");
         require(args.host == "native" || args.host == "optiscaler", "--host must be 'native' or 'optiscaler'");
 
         const fs::path cap_dir = openrr::u8::path(args.capture_dir);
@@ -1219,9 +1223,10 @@ int main(int argc, char** argv) {
             }
             require(matched_dlssd, "Expected bundled nvngx_dlssd.dll to be loaded, but it was not found in process modules");
         }
-        std::printf("[replay] host=%s init=%s adapter='%s' providers='%s' create=%ux%u->%ux%u frames=%d..%d warmup=%d\n",
+        std::printf("[replay] host=%s init=%s adapter='%s' providers='%s' create=%ux%u->%ux%u frames=%d..%d warmup=%d timed=%d preload=%d\n",
                     args.host.c_str(), ngx.init_branch.c_str(), dx.adapter_name.c_str(), loaded_providers.c_str(),
-                    eff_create_w, eff_create_h, clip.create_out_w, clip.create_out_h, f0, f1 - 1, args.warmup_runs);
+                    eff_create_w, eff_create_h, clip.create_out_w, clip.create_out_h, f0, f1 - 1,
+                    args.warmup_runs, args.timed_runs, int(args.preload_gpu));
 
         struct DeferredOutput {
             int frame_idx = 0;
@@ -1246,38 +1251,31 @@ int main(int argc, char** argv) {
         ComPtr<ID3D12Resource> out_rb;
         uint64_t out_rb_sz = 0;
 
-        g_phase = "eval_loop";
-        const int total_passes = args.warmup_runs + 1;
-        for (int pass = 0; pass < total_passes; ++pass) {
-            const bool is_timed_pass = (pass == total_passes - 1);
-            has_prev_eval_ts = false;
-            if (is_timed_pass) {
-                gpu_ms_list.clear();
-                eval_gap_list.clear();
-                max_eval_gap_ms = 0.0;
-            }
-            for (int fi = f0; fi < f1; ++fi) {
-            const LoadedFrame& fr = clip.frames[fi];
-            check_hr(dx.ca->Reset(), "Eval ca->Reset");
-            check_hr(dx.cl->Reset(dx.ca.Get(), nullptr), "Eval cl->Reset");
-
-            // Reset eval parameters every frame so missing optional scalars/matrices/textures never leak.
-            eval_params->Reset();
-
-            std::vector<ComPtr<ID3D12Resource>> frame_uploads;
+        struct PreloadedFrame {
+            std::map<std::string, ID3D12Resource*> role_res;
+            std::vector<std::pair<std::string, uint32_t>> subrect_binds;
             ComPtr<ID3D12Resource> frame_output_res;
-            uint32_t out_sub_x = 0, out_sub_y = 0, out_w = fr.output_w, out_h = fr.output_h, out_bpp = 8;
             DXGI_FORMAT out_rec_fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            uint32_t out_sub_x = 0, out_sub_y = 0, out_w = 0, out_h = 0, out_bpp = 8;
+        };
 
-            // Prepare & upload every present texture (handles resource_id aliasing + DRS resize + full-plane depth upload).
+        auto build_frame_bindings = [&](int fi, bool per_frame_vram_key,
+                                        std::vector<ComPtr<ID3D12Resource>>& frame_uploads,
+                                        PreloadedFrame& pf) {
+            const LoadedFrame& fr = clip.frames[fi];
+            pf.role_res.clear();
+            pf.subrect_binds.clear();
+            pf.frame_output_res.Reset();
+            pf.out_rec_fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            pf.out_sub_x = 0; pf.out_sub_y = 0;
+            pf.out_w = fr.output_w; pf.out_h = fr.output_h; pf.out_bpp = 8;
+
             struct UploadBatch {
                 TexEntry* entry = nullptr;
                 std::vector<uint8_t> staged;
                 uint32_t full_w = 0, full_h = 0, bpp = 0;
             };
             std::map<std::string, UploadBatch> batches;
-            std::map<std::string, ID3D12Resource*> role_res;
-            std::vector<std::pair<std::string, uint32_t>> subrect_binds;
 
             for (const auto& tr : fr.textures) {
                 if (tr.presence != "present") continue;
@@ -1289,9 +1287,10 @@ int main(int argc, char** argv) {
                     if (std::find(format_adaptations.begin(), format_adaptations.end(), note) == format_adaptations.end())
                         format_adaptations.push_back(note);
                 }
-                const std::string cache_key = (tr.is_output ? "OUT_" : ("R" + std::to_string(tr.resource_id) + "_")) +
-                                              std::to_string(uint32_t(backing_fmt)) + "_" +
-                                              std::to_string(tr.full_w) + "x" + std::to_string(tr.full_h);
+                const std::string cache_key =
+                    (tr.is_output ? "OUT_" : ((per_frame_vram_key ? ("F" + std::to_string(fi) + "_") : std::string()) + "R" + std::to_string(tr.resource_id) + "_")) +
+                    std::to_string(uint32_t(backing_fmt)) + "_" +
+                    std::to_string(tr.full_w) + "x" + std::to_string(tr.full_h);
                 auto& te = tex_cache[cache_key];
                 if (!te.res) {
                     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
@@ -1312,23 +1311,22 @@ int main(int argc, char** argv) {
                     check_hr(dx.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, te.cur_state, nullptr, IID_PPV_ARGS(&te.res)),
                              "CreateReplayTexture");
                 }
-                role_res[tr.ngx_key] = te.res.Get();
+                pf.role_res[tr.ngx_key] = te.res.Get();
                 const auto sk = openrr::rawcap::lookup_subrect_keys(tr.role);
                 if (sk.x_key && sk.y_key) {
-                    subrect_binds.emplace_back(sk.x_key, tr.sub_x);
-                    subrect_binds.emplace_back(sk.y_key, tr.sub_y);
+                    pf.subrect_binds.emplace_back(sk.x_key, tr.sub_x);
+                    pf.subrect_binds.emplace_back(sk.y_key, tr.sub_y);
                 }
                 if (tr.is_output) {
-                    frame_output_res = te.res;
-                    out_rec_fmt = tr.resource_format;
-                    out_sub_x = tr.sub_x;
-                    out_sub_y = tr.sub_y;
-                    out_w = tr.width;
-                    out_h = tr.height;
-                    out_bpp = tr.bpp;
+                    pf.frame_output_res = te.res;
+                    pf.out_rec_fmt = tr.resource_format;
+                    pf.out_sub_x = tr.sub_x;
+                    pf.out_sub_y = tr.sub_y;
+                    pf.out_w = tr.width;
+                    pf.out_h = tr.height;
+                    pf.out_bpp = tr.bpp;
                     continue;
                 }
-                // Merge into shared resource upload batch so aliased roles keep their own subrect bytes.
                 auto& ub = batches[cache_key];
                 if (!ub.entry) {
                     ub.entry = &te;
@@ -1398,6 +1396,54 @@ int main(int argc, char** argv) {
                 dx.cl->ResourceBarrier(1, &b2);
                 te.cur_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             }
+        };
+
+        std::vector<PreloadedFrame> preloaded;
+        if (args.preload_gpu) {
+            g_phase = "preload_gpu";
+            preloaded.resize(size_t(f1 - f0));
+            std::printf("[replay] preloading %d frames into GPU VRAM...\n", f1 - f0);
+            for (int fi = f0; fi < f1; ++fi) {
+                check_hr(dx.ca->Reset(), "Preload ca->Reset");
+                check_hr(dx.cl->Reset(dx.ca.Get(), nullptr), "Preload cl->Reset");
+                std::vector<ComPtr<ID3D12Resource>> frame_uploads;
+                build_frame_bindings(fi, /*per_frame_vram_key=*/true, frame_uploads, preloaded[size_t(fi - f0)]);
+                dx.sync();
+            }
+            std::printf("[replay] GPU preload done (%zu textures resident)\n", tex_cache.size());
+        }
+
+        g_phase = "eval_loop";
+        const int total_passes = args.warmup_runs + args.timed_runs;
+        for (int pass = 0; pass < total_passes; ++pass) {
+            const bool is_timed_pass = (pass >= args.warmup_runs);
+            const bool is_last_pass = (pass == total_passes - 1);
+            if (pass == args.warmup_runs) {
+                has_prev_eval_ts = false;
+                gpu_ms_list.clear();
+                eval_gap_list.clear();
+                max_eval_gap_ms = 0.0;
+            }
+            for (int fi = f0; fi < f1; ++fi) {
+            const LoadedFrame& fr = clip.frames[fi];
+            check_hr(dx.ca->Reset(), "Eval ca->Reset");
+            check_hr(dx.cl->Reset(dx.ca.Get(), nullptr), "Eval cl->Reset");
+
+            // Reset eval parameters every frame so missing optional scalars/matrices/textures never leak.
+            eval_params->Reset();
+
+            std::vector<ComPtr<ID3D12Resource>> frame_uploads;
+            PreloadedFrame live_pf;
+            if (!args.preload_gpu) {
+                build_frame_bindings(fi, /*per_frame_vram_key=*/false, frame_uploads, live_pf);
+            }
+            const PreloadedFrame& pf = args.preload_gpu ? preloaded[size_t(fi - f0)] : live_pf;
+            const auto& role_res = pf.role_res;
+            const auto& subrect_binds = pf.subrect_binds;
+            const ComPtr<ID3D12Resource>& frame_output_res = pf.frame_output_res;
+            const DXGI_FORMAT out_rec_fmt = pf.out_rec_fmt;
+            const uint32_t out_sub_x = pf.out_sub_x, out_sub_y = pf.out_sub_y;
+            const uint32_t out_w = pf.out_w, out_h = pf.out_h, out_bpp = pf.out_bpp;
 
             // Bind parameters cleanly (textures + scalars + explicit per-texture subrect bases + matrices)
             for (const auto& [k, res] : role_res) eval_params->Set(k.c_str(), res);
@@ -1429,9 +1475,9 @@ int main(int argc, char** argv) {
             dx.cl->EndQuery(dx.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
             dx.cl->ResolveQueryData(dx.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, dx.ts_rb.Get(), 0);
 
-            const bool want_save = is_timed_pass && (args.save_all || args.save_frames.count(fi) != 0);
-            const bool want_ver = is_timed_pass && args.verify_live_ref && fr.has_live_ref;
-            const bool want_readback = is_timed_pass && (want_save || want_ver || fi == f1 - 1);
+            const bool want_save = is_last_pass && (args.save_all || args.save_frames.count(fi) != 0);
+            const bool want_ver = is_last_pass && args.verify_live_ref && fr.has_live_ref;
+            const bool want_readback = is_last_pass && (want_save || want_ver || fi == f1 - 1);
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT out_fp{};
             UINT out_nr = 0;
             UINT64 out_row_bytes = 0, out_total = 0;
@@ -1569,6 +1615,14 @@ int main(int argc, char** argv) {
         }
         const double mean_ms = gpu_ms_list.empty() ? 0.0 : (std::accumulate(gpu_ms_list.begin(), gpu_ms_list.end(), 0.0) / double(gpu_ms_list.size()));
         const double p95_ms = sorted_ms.empty() ? 0.0 : sorted_ms[std::min(sorted_ms.size() - 1, size_t(std::ceil(0.95 * double(sorted_ms.size()))) - 1)];
+        const double min_ms = sorted_ms.empty() ? 0.0 : sorted_ms.front();
+        const double max_ms = sorted_ms.empty() ? 0.0 : sorted_ms.back();
+        double var_ms = 0.0;
+        if (gpu_ms_list.size() > 1 && mean_ms > 0.0) {
+            for (double v : gpu_ms_list) var_ms += (v - mean_ms) * (v - mean_ms);
+            var_ms /= double(gpu_ms_list.size());
+        }
+        const double cv_pct = (mean_ms > 0.0) ? (100.0 * std::sqrt(var_ms) / mean_ms) : 0.0;
 
         const bool stale_reset_risk = (max_eval_gap_ms > 250.0);
         if (stale_reset_risk) {
@@ -1597,6 +1651,8 @@ int main(int argc, char** argv) {
             << "  \"create_height\": " << eff_create_h << ",\n"
             << "  \"force_reset_f0\": " << (args.force_reset_f0 ? "true" : "false") << ",\n"
             << "  \"warmup_runs\": " << args.warmup_runs << ",\n"
+            << "  \"timed_runs\": " << args.timed_runs << ",\n"
+            << "  \"preload_gpu\": " << (args.preload_gpu ? "true" : "false") << ",\n"
             << "  \"frames_replayed\": " << (f1 - f0) << ",\n"
             << "  \"saw_nonzero_output\": " << (saw_nonzero_output ? "true" : "false") << ",\n"
             << "  \"nonfinite_rgb_pixels\": " << total_nonfinite_rgb << ",\n"
@@ -1604,6 +1660,9 @@ int main(int argc, char** argv) {
             << "  \"median_gpu_ms\": " << med_ms << ",\n"
             << "  \"mean_gpu_ms\": " << mean_ms << ",\n"
             << "  \"p95_gpu_ms\": " << p95_ms << ",\n"
+            << "  \"min_gpu_ms\": " << min_ms << ",\n"
+            << "  \"max_gpu_ms\": " << max_ms << ",\n"
+            << "  \"cv_pct\": " << cv_pct << ",\n"
             << "  \"gpu_ms_per_frame\": [";
         for (size_t i = 0; i < gpu_ms_list.size(); ++i) {
             if (i) sum << ", ";
@@ -1648,6 +1707,7 @@ int main(int argc, char** argv) {
         }
         trace("release_d3d_resources");
         out_rb.Reset();
+        preloaded.clear();
         tex_cache.clear();
 
         if (args.verify_live_ref && verified_count == 0) {
@@ -1655,8 +1715,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         const int exit_rc = (saw_nonzero_output && total_nonfinite_rgb == 0) ? 0 : 2;
-        std::printf("[replay] done: median_gpu_ms=%.3f mean=%.3f p95=%.3f nonzero=%d nonfinite=%llu verified=%d\n",
-                    med_ms, mean_ms, p95_ms, int(saw_nonzero_output),
+        std::printf("[replay] done: median_gpu_ms=%.3f mean=%.3f p95=%.3f min=%.3f max=%.3f cv=%.2f%% max_gap=%.2fms nonzero=%d nonfinite=%llu verified=%d\n",
+                    med_ms, mean_ms, p95_ms, min_ms, max_ms, cv_pct, max_eval_gap_ms, int(saw_nonzero_output),
                     static_cast<unsigned long long>(total_nonfinite_rgb), verified_count);
         std::fflush(stdout);
         std::fflush(stderr);
