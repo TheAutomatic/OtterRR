@@ -190,29 +190,6 @@ bool in_hookable_d3d12_module(const void* fn, std::string* out_mod = nullptr) {
     return openrr::pe::is_hookable_d3d12_target(fn, g_self, out_mod);
 }
 
-struct DirectCmdSigInfo {
-    uint8_t pipeline_kind = 0; // 1 = graphics, 2 = compute
-    uint64_t view_clear_mask = 0;
-    uint8_t view_clear_kind[64]{};
-    uint64_t const_clear_param_mask = 0;
-    uint64_t const_clear_dword_mask[64]{};
-};
-
-void apply_cmd_sig_to_root(DirectRootArgs& r, const DirectCmdSigInfo* sig) {
-    if (!sig) return;
-    for (UINT i = 0; i < 64; ++i) {
-        if (sig->view_clear_mask & (1ull << i)) {
-            r.clear_root_view(i, sig->view_clear_kind[i]);
-        }
-        if (sig->const_clear_param_mask & (1ull << i)) {
-            const uint64_t dm = sig->const_clear_dword_mask[i];
-            for (UINT off = 0; off < 64; ++off) {
-                if (dm & (1ull << off)) r.constant(i, off, 0u);
-            }
-        }
-    }
-}
-
 openrr::pe::DirectStateTable g_direct_states;
 // Process-lifetime capturer avoids static-dtor thread join / forced GPU quarantine release during DLL unload.
 openrr::rawcap::RawNgxCapturer& g_raw_capturer = *new openrr::rawcap::RawNgxCapturer();
@@ -238,92 +215,14 @@ void direct_forget_list(void* list) {
     g_direct_states.forget(list);
 }
 
-std::mutex g_direct_cmd_sig_mutex;
-std::unordered_map<void*, DirectCmdSigInfo> g_direct_cmd_sigs;
+openrr::pe::DirectCmdSigTable g_direct_cmd_sigs;
 
 void register_direct_cmd_sig(void* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc) {
-    if (!sig || !desc) return;
-    DirectCmdSigInfo info{};
-    if (desc->pArgumentDescs && desc->NumArgumentDescs > 0) {
-        for (UINT i = 0; i < desc->NumArgumentDescs; ++i) {
-            const D3D12_INDIRECT_ARGUMENT_DESC& a = desc->pArgumentDescs[i];
-            switch (static_cast<uint32_t>(a.Type)) {
-                case 0: // D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
-                case 1: // D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
-                case 3: // D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW
-                case 4: // D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW
-                case 10: // D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH
-                    info.pipeline_kind = 1;
-                    break;
-                case 2: // D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH
-                case 9: // D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS
-                    info.pipeline_kind = 2;
-                    break;
-                case 5: // D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT
-                case 11: { // D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT
-                    const UINT idx = a.Constant.RootParameterIndex;
-                    const UINT off = a.Constant.DestOffsetIn32BitValues;
-                    const UINT cnt = (static_cast<uint32_t>(a.Type) == 11) ? 1u : a.Constant.Num32BitValuesToSet;
-                    if (idx < 64 && off < 64 && cnt > 0) {
-                        info.const_clear_param_mask |= (1ull << idx);
-                        for (UINT k = 0; k < cnt && (off + k) < 64; ++k) {
-                            info.const_clear_dword_mask[idx] |= (1ull << (off + k));
-                        }
-                    }
-                    break;
-                }
-                case 6: { // D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW
-                    const UINT idx = a.ConstantBufferView.RootParameterIndex;
-                    if (idx < 64) {
-                        info.view_clear_mask |= (1ull << idx);
-                        info.view_clear_kind[idx] = 2;
-                    }
-                    break;
-                }
-                case 7: { // D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW
-                    const UINT idx = a.ShaderResourceView.RootParameterIndex;
-                    if (idx < 64) {
-                        info.view_clear_mask |= (1ull << idx);
-                        info.view_clear_kind[idx] = 3;
-                    }
-                    break;
-                }
-                case 8: { // D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW
-                    const UINT idx = a.UnorderedAccessView.RootParameterIndex;
-                    if (idx < 64) {
-                        info.view_clear_mask |= (1ull << idx);
-                        info.view_clear_kind[idx] = 4;
-                    }
-                    break;
-                }
-                default:
-                    break;
-            }
-        }
-    }
-    std::lock_guard<std::mutex> lock(g_direct_cmd_sig_mutex);
-    g_direct_cmd_sigs[sig] = info;
+    g_direct_cmd_sigs.register_sig(sig, desc);
 }
 
 void apply_direct_execute_indirect(DirectListState* s, void* sig) {
-    if (!s) return;
-    DirectCmdSigInfo info{};
-    bool found = false;
-    if (sig) {
-        std::lock_guard<std::mutex> lock(g_direct_cmd_sig_mutex);
-        auto it = g_direct_cmd_sigs.find(sig);
-        if (it != g_direct_cmd_sigs.end()) {
-            info = it->second;
-            found = true;
-        }
-    }
-    if (!found) {
-        s->unknown = true;
-        return;
-    }
-    if (info.pipeline_kind == 2) {
-        apply_cmd_sig_to_root(s->compute_root, &info);
-    }
+    g_direct_cmd_sigs.apply_execute_indirect(s, sig);
 }
 
 std::mutex g_direct_hook_install_mutex;

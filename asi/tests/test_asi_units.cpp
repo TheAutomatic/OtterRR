@@ -14243,6 +14243,165 @@ static int test_six_lossless_optimizations() try {
     return 1;
 }
 
+static int test_direct_cmd_sig_tls_cache() {
+    openrr::pe::DirectCmdSigTable tbl;
+    void* sig_draw = reinterpret_cast<void*>(0x1000);
+    void* sig_disp = reinterpret_cast<void*>(0x1010);
+    void* sig_rays = reinterpret_cast<void*>(0x1020);
+    void* sig_ov   = reinterpret_cast<void*>(0x1030);
+    void* sig_unk  = reinterpret_cast<void*>(0x1040);
+
+    D3D12_INDIRECT_ARGUMENT_DESC draw_arg{}; draw_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    D3D12_COMMAND_SIGNATURE_DESC draw_desc{}; draw_desc.NumArgumentDescs = 1; draw_desc.pArgumentDescs = &draw_arg;
+    tbl.register_sig(sig_draw, &draw_desc);
+
+    D3D12_INDIRECT_ARGUMENT_DESC disp_arg{}; disp_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMMAND_SIGNATURE_DESC disp_desc{}; disp_desc.NumArgumentDescs = 1; disp_desc.pArgumentDescs = &disp_arg;
+    tbl.register_sig(sig_disp, &disp_desc);
+
+    D3D12_INDIRECT_ARGUMENT_DESC rays_arg{}; rays_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
+    D3D12_COMMAND_SIGNATURE_DESC rays_desc{}; rays_desc.NumArgumentDescs = 1; rays_desc.pArgumentDescs = &rays_arg;
+    tbl.register_sig(sig_rays, &rays_desc);
+
+    D3D12_INDIRECT_ARGUMENT_DESC ov_args[5]{};
+    ov_args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    ov_args[0].Constant.RootParameterIndex = 1;
+    ov_args[0].Constant.DestOffsetIn32BitValues = 2;
+    ov_args[0].Constant.Num32BitValuesToSet = 2;
+    ov_args[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+    ov_args[1].ConstantBufferView.RootParameterIndex = 2;
+    ov_args[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
+    ov_args[2].ShaderResourceView.RootParameterIndex = 3;
+    ov_args[3].Type = D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW;
+    ov_args[3].UnorderedAccessView.RootParameterIndex = 4;
+    ov_args[4].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMMAND_SIGNATURE_DESC ov_desc{}; ov_desc.NumArgumentDescs = 5; ov_desc.pArgumentDescs = ov_args;
+    tbl.register_sig(sig_ov, &ov_desc);
+
+    auto init_state = []() {
+        openrr::pe::DirectListState s;
+        s.reset(nullptr);
+        s.compute_root.constant(0, 0, 0xAAAAu);
+        s.compute_root.constant(1, 1, 0x1111u);
+        s.compute_root.constant(1, 2, 0x2222u);
+        s.compute_root.constant(1, 3, 0x3333u);
+        s.compute_root.constant(1, 4, 0x4444u);
+        s.compute_root.set(2, 2, 0x2000ull);
+        s.compute_root.set(3, 3, 0x3000ull);
+        s.compute_root.set(4, 4, 0x4000ull);
+        s.compute_root.set(5, 3, 0x5000ull);
+        return s;
+    };
+
+    // 1. Pure DRAW_INDEXED / DISPATCH / DISPATCH_RAYS leave compute_root and unknown untouched across repeated TLS hits.
+    {
+        auto s = init_state();
+        for (int i = 0; i < 4; ++i) {
+            tbl.apply_execute_indirect(&s, sig_draw);
+            tbl.apply_execute_indirect(&s, sig_disp);
+            tbl.apply_execute_indirect(&s, sig_rays);
+        }
+        if (s.unknown || (s.compute_root.mask & (1ull << 2)) == 0 || (s.compute_root.mask & (1ull << 3)) == 0 ||
+            (s.compute_root.mask & (1ull << 4)) == 0 || (*s.compute_root.const_vals[1])[2] != 0x2222u) {
+            std::fprintf(stderr, "FAIL: no-op ExecuteIndirect signatures altered compute root state\n");
+            return 1;
+        }
+    }
+
+    // 2. Compute DISPATCH with CONSTANT + CBV + SRV + UAV clears only specified slots.
+    {
+        auto s = init_state();
+        tbl.apply_execute_indirect(&s, sig_ov);
+        const bool ok_const = (*s.compute_root.const_vals[0])[0] == 0xAAAAu &&
+                              (*s.compute_root.const_vals[1])[1] == 0x1111u &&
+                              (*s.compute_root.const_vals[1])[2] == 0u &&
+                              (*s.compute_root.const_vals[1])[3] == 0u &&
+                              (*s.compute_root.const_vals[1])[4] == 0x4444u;
+        const bool ok_views = (s.compute_root.mask & (1ull << 2)) == 0 &&
+                              (s.compute_root.mask & (1ull << 3)) == 0 &&
+                              (s.compute_root.mask & (1ull << 4)) == 0 &&
+                              (s.compute_root.mask & (1ull << 5)) != 0;
+        if (s.unknown || !ok_const || !ok_views) {
+            std::fprintf(stderr, "FAIL: compute ExecuteIndirect override did not clear exact slots (unk=%d const=%d views=%d)\n",
+                         s.unknown ? 1 : 0, ok_const ? 1 : 0, ok_views ? 1 : 0);
+            return 1;
+        }
+    }
+
+    // 3. Unregistered & null signatures set unknown = true.
+    {
+        auto s1 = init_state(); tbl.apply_execute_indirect(&s1, sig_unk);
+        auto s2 = init_state(); tbl.apply_execute_indirect(&s2, nullptr);
+        if (!s1.unknown || !s2.unknown) {
+            std::fprintf(stderr, "FAIL: unknown/null signature did not mark state unknown\n");
+            return 1;
+        }
+    }
+
+    // 4. ABA pointer reuse: re-registering sig_draw as a compute DISPATCH + constant override invalidates TLS cache.
+    {
+        auto s_warm = init_state();
+        tbl.apply_execute_indirect(&s_warm, sig_draw);
+        if (s_warm.unknown || (*s_warm.compute_root.const_vals[1])[2] != 0x2222u) {
+            std::fprintf(stderr, "FAIL: ABA warmup failed\n");
+            return 1;
+        }
+        D3D12_INDIRECT_ARGUMENT_DESC aba_args[2]{};
+        aba_args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        aba_args[0].Constant.RootParameterIndex = 1;
+        aba_args[0].Constant.DestOffsetIn32BitValues = 2;
+        aba_args[0].Constant.Num32BitValuesToSet = 1;
+        aba_args[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC aba_desc{}; aba_desc.NumArgumentDescs = 2; aba_desc.pArgumentDescs = aba_args;
+        tbl.register_sig(sig_draw, &aba_desc);
+
+        auto s_after = init_state();
+        tbl.apply_execute_indirect(&s_after, sig_draw);
+        if (s_after.unknown || (*s_after.compute_root.const_vals[1])[2] != 0u || (*s_after.compute_root.const_vals[1])[3] != 0x3333u) {
+            std::fprintf(stderr, "FAIL: ABA pointer reuse did not invalidate TLS cache\n");
+            return 1;
+        }
+    }
+
+    // 5. Concurrent lookup + registration stress test across 4 worker threads.
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<int> bad{0};
+        void* sig_race = reinterpret_cast<void*>(0x2000);
+        tbl.register_sig(sig_race, &disp_desc);
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&]() {
+                while (!stop.load(std::memory_order_relaxed)) {
+                    openrr::pe::DirectListState ls;
+                    ls.reset(nullptr);
+                    ls.compute_root.constant(0, 0, 0x5555u);
+                    ls.compute_root.set(5, 3, 0x5000ull);
+                    tbl.apply_execute_indirect(&ls, sig_disp);
+                    tbl.apply_execute_indirect(&ls, sig_rays);
+                    tbl.apply_execute_indirect(&ls, sig_race);
+                    if (ls.unknown || (ls.compute_root.mask & (1ull << 5)) == 0) {
+                        bad.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (int i = 0; i < 64; ++i) {
+            void* dyn_sig = reinterpret_cast<void*>(0x3000 + uintptr_t(i) * 0x10);
+            tbl.register_sig(dyn_sig, (i & 1) ? &ov_desc : &draw_desc);
+            tbl.register_sig(sig_race, &disp_desc);
+        }
+        stop.store(true, std::memory_order_relaxed);
+        for (auto& w : workers) w.join();
+        if (bad.load() != 0) {
+            std::fprintf(stderr, "FAIL: concurrent ExecuteIndirect TLS stress saw %d unexpected results\n", bad.load());
+            return 1;
+        }
+    }
+    std::printf("[PASS] DirectCmdSigTable TLS cache: no-op fast path, exact root clear, unknown/null, ABA epoch invalidation, 4-thread stress\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -14446,6 +14605,7 @@ int main() {
     if (test_radv_aco_set_wave() != 0) return 1;
     if (test_diagnostic_logging_fields() != 0) return 1;
     if (test_eval_render_size_subrect() != 0) return 1;
+    if (test_direct_cmd_sig_tls_cache() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;
 }
