@@ -361,6 +361,7 @@ bool build_weights_from_dll_file(const std::wstring& path, Weights& w, std::stri
             for (const DllLayout* c : kLayouts) known += std::string(known.empty() ? "" : ", ") + c->version;
             throw std::runtime_error("version " + tmp.version + " is not a build whose weight layout is known (" + known + ")");
         }
+        tmp.canonical_base_version = L->version;
         if (hex_decode_32(kLayoutBasePayloadSha256[layout_idx], tmp.base_payload_sha256)) {
             tmp.has_base_payload_sha256 = true;
         }
@@ -643,7 +644,8 @@ std::vector<uint8_t> serialize_canonical_onrw01(const Weights& w,
     hdr.flags = 0;
     hdr.tensor_count = tcount;
     hdr.meta_bytes = meta_bytes;
-    std::memcpy(hdr.base_version, w.version.data(), std::min(w.version.size(), sizeof(hdr.base_version)));
+    const std::string& header_ver = !w.canonical_base_version.empty() ? w.canonical_base_version : w.version;
+    std::memcpy(hdr.base_version, header_ver.data(), std::min(header_ver.size(), sizeof(hdr.base_version)));
     for (int i = 0; i < 4; ++i) hdr.enc0_scalars[i] = w.enc0_scalars[i];
     hdr.head_k_scale = w.head_k_scale;
     hdr.head_k_tanh = w.head_k_tanh;
@@ -845,33 +847,229 @@ bool probe_dll_base_fingerprint(const std::wstring& dll_path,
     }
 }
 
+namespace {
+
+void read_and_validate_diff_file(const std::wstring& diff_path,
+                                 std::vector<uint8_t>& out_patch,
+                                 OnrwDiffHeader& out_hdr,
+                                 uint8_t out_patch_file_sha[32]) {
+    std::ifstream pf(std::filesystem::path(diff_path), std::ios::binary);
+    if (!pf) throw std::runtime_error("cannot open ONRWDIFF1 patch file");
+    out_patch.assign((std::istreambuf_iterator<char>(pf)), {});
+    if (out_patch.size() < sizeof(OnrwDiffHeader)) throw std::runtime_error("ONRWDIFF1 patch truncated");
+
+    std::memcpy(&out_hdr, out_patch.data(), sizeof out_hdr);
+    std::string hdr_err;
+    if (!validate_diff_header(out_hdr, uint64_t(out_patch.size()), hdr_err)) {
+        throw std::runtime_error(hdr_err);
+    }
+
+    const uint8_t* comp_body = out_patch.data() + sizeof(OnrwDiffHeader);
+    const size_t comp_size = size_t(out_hdr.compressed_body_bytes);
+    uint8_t actual_body_sha[32] = {};
+    sha256_bytes(comp_body, comp_size, actual_body_sha);
+    if (std::memcmp(actual_body_sha, out_hdr.body_sha256, 32) != 0) {
+        throw std::runtime_error("ONRWDIFF1 wire body SHA-256 mismatch");
+    }
+    sha256_bytes(out_patch.data(), out_patch.size(), out_patch_file_sha);
+}
+
+void apply_validated_diff_to_base(const std::vector<uint8_t>& patch,
+                                  const OnrwDiffHeader& hdr,
+                                  const uint8_t patch_file_sha[32],
+                                  const std::wstring& diff_path,
+                                  const Weights& base_w,
+                                  Weights& w) {
+    const uint8_t* comp_body = patch.data() + sizeof(OnrwDiffHeader);
+    const size_t comp_size = size_t(hdr.compressed_body_bytes);
+
+    std::vector<OnrwDirEntry> base_dirs;
+    uint8_t base_file_sha[32] = {};
+    uint8_t base_payload_sha[32] = {};
+    std::vector<uint8_t> out = serialize_canonical_onrw01(base_w, base_dirs, base_file_sha, base_payload_sha);
+
+    if (base_dirs.size() != hdr.base_tensor_count) {
+        throw std::runtime_error("ONRWDIFF1 base tensor_count mismatch");
+    }
+    if (std::memcmp(base_payload_sha, hdr.base_payload_sha256, 32) != 0) {
+        throw std::runtime_error("ONRWDIFF1 base_payload_sha256 mismatch (unsupported DLL build)");
+    }
+    if (std::memcmp(base_file_sha, hdr.base_onrw_sha256, 32) != 0) {
+        throw std::runtime_error("ONRWDIFF1 base_onrw_sha256 mismatch");
+    }
+
+    // 3. Decompress wire body into memory.
+    std::vector<uint8_t> body;
+    const size_t expected_body = size_t(hdr.uncompressed_body_bytes);
+    if (hdr.codec == kDiffCodecRaw) {
+        if (comp_size != expected_body) throw std::runtime_error("raw ONRWDIFF1 body size mismatch");
+        body.assign(comp_body, comp_body + comp_size);
+    } else if (hdr.codec == kDiffCodecZlib) {
+        std::string zerr;
+        if (!detail::zlib_inflate_exact(comp_body, comp_size, expected_body, body, zerr)) {
+            throw std::runtime_error("ONRWDIFF1 zlib inflate failed: " + zerr);
+        }
+    } else {
+        throw std::runtime_error("unsupported ONRWDIFF1 codec");
+    }
+
+    // 4. Optional header/stage_meta XOR.
+    size_t pos = 0;
+    const size_t kStageMetaBytes = 16 * sizeof(OnrwStageMeta);
+    if (hdr.flags & kDiffFlagHasMetaXor) {
+        if (pos + kOnrwHeaderMetaBytes + kStageMetaBytes > body.size()) {
+            throw std::runtime_error("ONRWDIFF1 truncated meta-XOR block");
+        }
+        for (size_t i = 0; i < kOnrwHeaderMetaBytes; ++i) out[i] ^= body[pos + i];
+        pos += kOnrwHeaderMetaBytes;
+        for (size_t i = 0; i < kStageMetaBytes; i += sizeof(OnrwStageMeta)) {
+            const uint8_t* dims = body.data() + pos + i;
+            if (std::any_of(dims, dims + offsetof(OnrwStageMeta, ls), [](uint8_t b) { return b != 0; }))
+                throw std::runtime_error("ONRWDIFF1 cannot change stage dimensions");
+        }
+        for (size_t i = 0; i < kStageMetaBytes; ++i) out[sizeof(OnrwHeader) + i] ^= body[pos + i];
+        pos += kStageMetaBytes;
+    }
+
+    // 5. Apply changed tensor XOR (+ optional zero_ranges) strictly in ascending index order.
+    int64_t prev_idx = -1;
+    for (uint32_t rec_i = 0; rec_i < hdr.changed_tensor_count; ++rec_i) {
+        if (pos + sizeof(OnrwDiffRecHeader) > body.size()) {
+            throw std::runtime_error("ONRWDIFF1 truncated record header");
+        }
+        OnrwDiffRecHeader rh{};
+        std::memcpy(&rh, body.data() + pos, sizeof rh);
+        pos += sizeof rh;
+
+        if (rh.reserved != 0) throw std::runtime_error("non-zero reserved field in ONRWDIFF1 record");
+        if (rh.rec_mode != kRecModeXor && rh.rec_mode != kRecModeZeroAndXor) {
+            throw std::runtime_error("unsupported ONRWDIFF1 rec_mode");
+        }
+        if (rh.rec_mode == kRecModeXor && rh.zero_range_count != 0) {
+            throw std::runtime_error("rec_mode=0 must have zero_range_count=0");
+        }
+        if (rh.rec_mode == kRecModeZeroAndXor && rh.zero_range_count == 0) {
+            throw std::runtime_error("rec_mode=1 must have zero_range_count>0");
+        }
+        if (int64_t(rh.tensor_index) <= prev_idx || rh.tensor_index >= base_dirs.size()) {
+            throw std::runtime_error("invalid or non-ascending tensor_index in ONRWDIFF1");
+        }
+        prev_idx = int64_t(rh.tensor_index);
+
+        const uint64_t z_bytes = uint64_t(rh.zero_range_count) * sizeof(OnrwDiffZeroRange);
+        if (rh.name_len == 0 || rh.name_len > 32 ||
+            z_bytes > body.size() - pos ||
+            rh.name_len > body.size() - pos - z_bytes ||
+            rh.byte_size > body.size() - pos - z_bytes - rh.name_len) {
+            throw std::runtime_error("corrupt ONRWDIFF1 record bounds");
+        }
+
+        std::string name(reinterpret_cast<const char*>(body.data() + pos), rh.name_len);
+        pos += rh.name_len;
+
+        std::vector<OnrwDiffZeroRange> zranges(rh.zero_range_count);
+        uint64_t prev_z_end = 0;
+        for (uint32_t zi = 0; zi < rh.zero_range_count; ++zi) {
+            std::memcpy(&zranges[zi], body.data() + pos, sizeof(OnrwDiffZeroRange));
+            pos += sizeof(OnrwDiffZeroRange);
+            if (zranges[zi].len == 0 ||
+                uint64_t(zranges[zi].off) < prev_z_end ||
+                uint64_t(zranges[zi].off) + uint64_t(zranges[zi].len) > rh.byte_size) {
+                throw std::runtime_error("invalid zero_range in ONRWDIFF1 record");
+            }
+            prev_z_end = uint64_t(zranges[zi].off) + uint64_t(zranges[zi].len);
+        }
+
+        const uint8_t* rec_xor = body.data() + pos;
+        pos += size_t(rh.byte_size);
+
+        const OnrwDirEntry& bd = base_dirs[rh.tensor_index];
+        std::string base_name(bd.name, strnlen(bd.name, sizeof bd.name));
+        if (name != base_name) {
+            throw std::runtime_error("ONRWDIFF1 tensor name mismatch: " + name + " vs " + base_name);
+        }
+        if (rh.byte_size == 0 || rh.byte_size != bd.byte_size) {
+            throw std::runtime_error("ONRWDIFF1 tensor byte_size mismatch for " + name);
+        }
+
+        const size_t abs_off = sizeof(OnrwHeader) + size_t(bd.offset_rel);
+        const size_t nbytes = size_t(rh.byte_size);
+        if (abs_off + nbytes > out.size()) throw std::runtime_error("ONRWDIFF1 tensor write out of bounds");
+
+        bool any_xor_nonzero = false;
+        bool any_diff_from_base = false;
+        std::vector<uint8_t> orig(out.begin() + abs_off, out.begin() + abs_off + nbytes);
+        for (size_t i = 0; i < nbytes; ++i) {
+            if (rec_xor[i] != 0) any_xor_nonzero = true;
+            out[abs_off + i] = uint8_t(orig[i] ^ rec_xor[i]);
+        }
+        if (rh.rec_mode == kRecModeXor && !any_xor_nonzero) {
+            throw std::runtime_error("illegal all-zero XOR record in ONRWDIFF1: " + name);
+        }
+        for (const auto& zr : zranges) {
+            for (uint32_t k = 0; k < zr.len; ++k) {
+                if (rec_xor[zr.off + k] != 0) {
+                    throw std::runtime_error("non-zero XOR byte inside zero_range: " + name);
+                }
+                out[abs_off + zr.off + k] = 0;
+            }
+        }
+        for (size_t i = 0; i < nbytes; ++i) {
+            if (out[abs_off + i] != orig[i]) {
+                any_diff_from_base = true;
+                break;
+            }
+        }
+        if (!any_diff_from_base) {
+            throw std::runtime_error("illegal no-op record in ONRWDIFF1: " + name);
+        }
+    }
+
+    if (pos != body.size()) {
+        throw std::runtime_error("ONRWDIFF1 trailing garbage after records");
+    }
+
+    // 6. Recompute target payload SHA-256 and full file SHA-256; fail closed on any mismatch.
+    uint8_t new_payload_sha[32] = {};
+    sha256_bytes(out.data() + sizeof(OnrwHeader), out.size() - sizeof(OnrwHeader), new_payload_sha);
+    if (std::memcmp(new_payload_sha, hdr.target_payload_sha256, 32) != 0) {
+        throw std::runtime_error("reconstructed target payload SHA-256 mismatch");
+    }
+    std::memcpy(out.data() + kOnrwHeaderMetaBytes, new_payload_sha, 32);
+
+    uint8_t new_file_sha[32] = {};
+    sha256_bytes(out.data(), out.size(), new_file_sha);
+    if (std::memcmp(new_file_sha, hdr.target_onrw_sha256, 32) != 0) {
+        throw std::runtime_error("reconstructed target ONRW01 SHA-256 mismatch");
+    }
+
+    // 7. Parse reconstructed in-memory ONRW01 into temporary Weights and commit atomically.
+    Weights rebuilt;
+    std::string parse_err;
+    if (!parse_onrw01_buffer(out.data(), out.size(), wide_to_utf8(diff_path), rebuilt, parse_err)) {
+        throw std::runtime_error("reconstructed ONRW01 parse failed: " + parse_err);
+    }
+    rebuilt.canonical_base_version = base_w.canonical_base_version;
+    if (!base_w.version.empty()) rebuilt.version = base_w.version;
+    rebuilt.diff_profile_tag = std::string(hdr.profile_tag, strnlen(hdr.profile_tag, sizeof hdr.profile_tag));
+    rebuilt.diff_file_sha256_hex = hex_encode(patch_file_sha, 32);
+    std::memcpy(rebuilt.base_payload_sha256, base_payload_sha, 32);
+    rebuilt.has_base_payload_sha256 = true;
+    w = std::move(rebuilt);
+}
+
+}  // namespace
+
 bool build_weights_with_diff(const std::wstring& dll_path,
                              const std::wstring& diff_path,
                              Weights& w,
                              std::string& err) {
     try {
         // 1. Read and validate ONRWDIFF1 file + wire body SHA-256 BEFORE touching the DLL.
-        std::ifstream pf(std::filesystem::path(diff_path), std::ios::binary);
-        if (!pf) throw std::runtime_error("cannot open ONRWDIFF1 patch file");
-        std::vector<uint8_t> patch((std::istreambuf_iterator<char>(pf)), {});
-        if (patch.size() < sizeof(OnrwDiffHeader)) throw std::runtime_error("ONRWDIFF1 patch truncated");
-
+        std::vector<uint8_t> patch;
         OnrwDiffHeader hdr{};
-        std::memcpy(&hdr, patch.data(), sizeof hdr);
-        std::string hdr_err;
-        if (!validate_diff_header(hdr, uint64_t(patch.size()), hdr_err)) {
-            throw std::runtime_error(hdr_err);
-        }
-
-        const uint8_t* comp_body = patch.data() + sizeof(OnrwDiffHeader);
-        const size_t comp_size = size_t(hdr.compressed_body_bytes);
-        uint8_t actual_body_sha[32] = {};
-        sha256_bytes(comp_body, comp_size, actual_body_sha);
-        if (std::memcmp(actual_body_sha, hdr.body_sha256, 32) != 0) {
-            throw std::runtime_error("ONRWDIFF1 wire body SHA-256 mismatch");
-        }
         uint8_t patch_file_sha[32] = {};
-        sha256_bytes(patch.data(), patch.size(), patch_file_sha);
+        read_and_validate_diff_file(diff_path, patch, hdr, patch_file_sha);
 
         // 2. Rebuild canonical base weights from player's nvngx_dlssd.dll (never via ONR_WEIGHTS_PATH).
         Weights base_w;
@@ -880,177 +1078,24 @@ bool build_weights_with_diff(const std::wstring& dll_path,
             throw std::runtime_error("base DLL rebuild failed: " + dll_err);
         }
 
-        std::vector<OnrwDirEntry> base_dirs;
-        uint8_t base_file_sha[32] = {};
-        uint8_t base_payload_sha[32] = {};
-        std::vector<uint8_t> out = serialize_canonical_onrw01(base_w, base_dirs, base_file_sha, base_payload_sha);
+        apply_validated_diff_to_base(patch, hdr, patch_file_sha, diff_path, base_w, w);
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
 
-        if (base_dirs.size() != hdr.base_tensor_count) {
-            throw std::runtime_error("ONRWDIFF1 base tensor_count mismatch");
-        }
-        if (std::memcmp(base_payload_sha, hdr.base_payload_sha256, 32) != 0) {
-            throw std::runtime_error("ONRWDIFF1 base_payload_sha256 mismatch (unsupported DLL build)");
-        }
-        if (std::memcmp(base_file_sha, hdr.base_onrw_sha256, 32) != 0) {
-            throw std::runtime_error("ONRWDIFF1 base_onrw_sha256 mismatch");
-        }
-
-        // 3. Decompress wire body into memory.
-        std::vector<uint8_t> body;
-        const size_t expected_body = size_t(hdr.uncompressed_body_bytes);
-        if (hdr.codec == kDiffCodecRaw) {
-            if (comp_size != expected_body) throw std::runtime_error("raw ONRWDIFF1 body size mismatch");
-            body.assign(comp_body, comp_body + comp_size);
-        } else if (hdr.codec == kDiffCodecZlib) {
-            std::string zerr;
-            if (!detail::zlib_inflate_exact(comp_body, comp_size, expected_body, body, zerr)) {
-                throw std::runtime_error("ONRWDIFF1 zlib inflate failed: " + zerr);
-            }
-        } else {
-            throw std::runtime_error("unsupported ONRWDIFF1 codec");
-        }
-
-        // 4. Optional header/stage_meta XOR.
-        size_t pos = 0;
-        const size_t kStageMetaBytes = 16 * sizeof(OnrwStageMeta);
-        if (hdr.flags & kDiffFlagHasMetaXor) {
-            if (pos + kOnrwHeaderMetaBytes + kStageMetaBytes > body.size()) {
-                throw std::runtime_error("ONRWDIFF1 truncated meta-XOR block");
-            }
-            for (size_t i = 0; i < kOnrwHeaderMetaBytes; ++i) out[i] ^= body[pos + i];
-            pos += kOnrwHeaderMetaBytes;
-            for (size_t i = 0; i < kStageMetaBytes; i += sizeof(OnrwStageMeta)) {
-                const uint8_t* dims = body.data() + pos + i;
-                if (std::any_of(dims, dims + offsetof(OnrwStageMeta, ls), [](uint8_t b) { return b != 0; }))
-                    throw std::runtime_error("ONRWDIFF1 cannot change stage dimensions");
-            }
-            for (size_t i = 0; i < kStageMetaBytes; ++i) out[sizeof(OnrwHeader) + i] ^= body[pos + i];
-            pos += kStageMetaBytes;
-        }
-
-        // 5. Apply changed tensor XOR (+ optional zero_ranges) strictly in ascending index order.
-        int64_t prev_idx = -1;
-        for (uint32_t rec_i = 0; rec_i < hdr.changed_tensor_count; ++rec_i) {
-            if (pos + sizeof(OnrwDiffRecHeader) > body.size()) {
-                throw std::runtime_error("ONRWDIFF1 truncated record header");
-            }
-            OnrwDiffRecHeader rh{};
-            std::memcpy(&rh, body.data() + pos, sizeof rh);
-            pos += sizeof rh;
-
-            if (rh.reserved != 0) throw std::runtime_error("non-zero reserved field in ONRWDIFF1 record");
-            if (rh.rec_mode != kRecModeXor && rh.rec_mode != kRecModeZeroAndXor) {
-                throw std::runtime_error("unsupported ONRWDIFF1 rec_mode");
-            }
-            if (rh.rec_mode == kRecModeXor && rh.zero_range_count != 0) {
-                throw std::runtime_error("rec_mode=0 must have zero_range_count=0");
-            }
-            if (rh.rec_mode == kRecModeZeroAndXor && rh.zero_range_count == 0) {
-                throw std::runtime_error("rec_mode=1 must have zero_range_count>0");
-            }
-            if (int64_t(rh.tensor_index) <= prev_idx || rh.tensor_index >= base_dirs.size()) {
-                throw std::runtime_error("invalid or non-ascending tensor_index in ONRWDIFF1");
-            }
-            prev_idx = int64_t(rh.tensor_index);
-
-            const uint64_t z_bytes = uint64_t(rh.zero_range_count) * sizeof(OnrwDiffZeroRange);
-            if (rh.name_len == 0 || rh.name_len > 32 ||
-                z_bytes > body.size() - pos ||
-                rh.name_len > body.size() - pos - z_bytes ||
-                rh.byte_size > body.size() - pos - z_bytes - rh.name_len) {
-                throw std::runtime_error("corrupt ONRWDIFF1 record bounds");
-            }
-
-            std::string name(reinterpret_cast<const char*>(body.data() + pos), rh.name_len);
-            pos += rh.name_len;
-
-            std::vector<OnrwDiffZeroRange> zranges(rh.zero_range_count);
-            uint64_t prev_z_end = 0;
-            for (uint32_t zi = 0; zi < rh.zero_range_count; ++zi) {
-                std::memcpy(&zranges[zi], body.data() + pos, sizeof(OnrwDiffZeroRange));
-                pos += sizeof(OnrwDiffZeroRange);
-                if (zranges[zi].len == 0 ||
-                    uint64_t(zranges[zi].off) < prev_z_end ||
-                    uint64_t(zranges[zi].off) + uint64_t(zranges[zi].len) > rh.byte_size) {
-                    throw std::runtime_error("invalid zero_range in ONRWDIFF1 record");
-                }
-                prev_z_end = uint64_t(zranges[zi].off) + uint64_t(zranges[zi].len);
-            }
-
-            const uint8_t* rec_xor = body.data() + pos;
-            pos += size_t(rh.byte_size);
-
-            const OnrwDirEntry& bd = base_dirs[rh.tensor_index];
-            std::string base_name(bd.name, strnlen(bd.name, sizeof bd.name));
-            if (name != base_name) {
-                throw std::runtime_error("ONRWDIFF1 tensor name mismatch: " + name + " vs " + base_name);
-            }
-            if (rh.byte_size == 0 || rh.byte_size != bd.byte_size) {
-                throw std::runtime_error("ONRWDIFF1 tensor byte_size mismatch for " + name);
-            }
-
-            const size_t abs_off = sizeof(OnrwHeader) + size_t(bd.offset_rel);
-            const size_t nbytes = size_t(rh.byte_size);
-            if (abs_off + nbytes > out.size()) throw std::runtime_error("ONRWDIFF1 tensor write out of bounds");
-
-            bool any_xor_nonzero = false;
-            bool any_diff_from_base = false;
-            std::vector<uint8_t> orig(out.begin() + abs_off, out.begin() + abs_off + nbytes);
-            for (size_t i = 0; i < nbytes; ++i) {
-                if (rec_xor[i] != 0) any_xor_nonzero = true;
-                out[abs_off + i] = uint8_t(orig[i] ^ rec_xor[i]);
-            }
-            if (rh.rec_mode == kRecModeXor && !any_xor_nonzero) {
-                throw std::runtime_error("illegal all-zero XOR record in ONRWDIFF1: " + name);
-            }
-            for (const auto& zr : zranges) {
-                for (uint32_t k = 0; k < zr.len; ++k) {
-                    if (rec_xor[zr.off + k] != 0) {
-                        throw std::runtime_error("non-zero XOR byte inside zero_range: " + name);
-                    }
-                    out[abs_off + zr.off + k] = 0;
-                }
-            }
-            for (size_t i = 0; i < nbytes; ++i) {
-                if (out[abs_off + i] != orig[i]) {
-                    any_diff_from_base = true;
-                    break;
-                }
-            }
-            if (!any_diff_from_base) {
-                throw std::runtime_error("illegal no-op record in ONRWDIFF1: " + name);
-            }
-        }
-
-        if (pos != body.size()) {
-            throw std::runtime_error("ONRWDIFF1 trailing garbage after records");
-        }
-
-        // 6. Recompute target payload SHA-256 and full file SHA-256; fail closed on any mismatch.
-        uint8_t new_payload_sha[32] = {};
-        sha256_bytes(out.data() + sizeof(OnrwHeader), out.size() - sizeof(OnrwHeader), new_payload_sha);
-        if (std::memcmp(new_payload_sha, hdr.target_payload_sha256, 32) != 0) {
-            throw std::runtime_error("reconstructed target payload SHA-256 mismatch");
-        }
-        std::memcpy(out.data() + kOnrwHeaderMetaBytes, new_payload_sha, 32);
-
-        uint8_t new_file_sha[32] = {};
-        sha256_bytes(out.data(), out.size(), new_file_sha);
-        if (std::memcmp(new_file_sha, hdr.target_onrw_sha256, 32) != 0) {
-            throw std::runtime_error("reconstructed target ONRW01 SHA-256 mismatch");
-        }
-
-        // 7. Parse reconstructed in-memory ONRW01 into temporary Weights and commit atomically.
-        Weights rebuilt;
-        std::string parse_err;
-        if (!parse_onrw01_buffer(out.data(), out.size(), wide_to_utf8(diff_path), rebuilt, parse_err)) {
-            throw std::runtime_error("reconstructed ONRW01 parse failed: " + parse_err);
-        }
-        rebuilt.diff_profile_tag = std::string(hdr.profile_tag, strnlen(hdr.profile_tag, sizeof hdr.profile_tag));
-        rebuilt.diff_file_sha256_hex = hex_encode(patch_file_sha, 32);
-        std::memcpy(rebuilt.base_payload_sha256, base_payload_sha, 32);
-        rebuilt.has_base_payload_sha256 = true;
-        w = std::move(rebuilt);
+bool apply_weights_diff(const Weights& base_w,
+                        const std::wstring& diff_path,
+                        Weights& w,
+                        std::string& err) {
+    try {
+        std::vector<uint8_t> patch;
+        OnrwDiffHeader hdr{};
+        uint8_t patch_file_sha[32] = {};
+        read_and_validate_diff_file(diff_path, patch, hdr, patch_file_sha);
+        apply_validated_diff_to_base(patch, hdr, patch_file_sha, diff_path, base_w, w);
         return true;
     } catch (const std::exception& e) {
         err = e.what();

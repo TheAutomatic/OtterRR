@@ -36,6 +36,7 @@ struct Weights {
     float head_k_scale = 8.0f, head_k_tanh = 0;   // dec0_1 offsets 208, 212
     float post_gate = 0;     // post offset 128
     std::string version;     // DLL file version
+    std::string canonical_base_version;  // canonical layout version for ONRW01/ONRWDIFF1 base header hashing
     bool from_onrw = false;
     uint32_t onrw_flags = 0;
     std::string onrw_path;
@@ -288,6 +289,12 @@ bool build_weights_with_diff(const std::wstring& dll_path,
                              const std::wstring& diff_path,
                              Weights& w,
                              std::string& err);
+
+// Applies an ONRWDIFF1 patch onto an already-built canonical base Weights in memory (same fail-closed SHA-256 checks).
+bool apply_weights_diff(const Weights& base_w,
+                        const std::wstring& diff_path,
+                        Weights& w,
+                        std::string& err);
 
 // fp16 helpers (round to nearest even)
 float h2f(uint16_t h);

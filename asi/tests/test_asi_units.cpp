@@ -11037,7 +11037,102 @@ static int test_onrw_tensor_validation() {
     put(embed_dir + 36, uint32_t(6143));
     put(embed_dir + 48, uint64_t(6143 * 2));
     if (!check(raw.size(), "invalid ONRW01 tensor size: embed_w")) return 1;
-    std::printf("[PASS] ONRW01 loads valid weights and rejects empty files, bad bounds, and wrong dimensions or tensor sizes\n");
+
+    // Regression: ONRWDIFF1 built against canonical 310.9.1.0 must succeed when base DLL has PE version 310.9.16.0
+    // (identical layout/weights), while preserving display PE version and still rejecting mismatched canonical versions.
+    put(embed_dir + 36, uint32_t(6144));
+    put(embed_dir + 48, uint64_t(6144 * 2));
+    std::memset(raw.data() + 24, 0, 32);
+    std::memcpy(raw.data() + 24, "310.9.1.0", 9);
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, raw.data() + header,
+                   ULONG(raw.size() - header), raw.data() + 88, 32) != 0) return 1;
+    uint8_t base_payload_sha[32]{}, base_file_sha[32]{};
+    std::memcpy(base_payload_sha, raw.data() + 88, 32);
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, raw.data(), ULONG(raw.size()), base_file_sha, 32) != 0) return 1;
+
+    std::vector<uint8_t> target_raw = raw;
+    const size_t lut_off = raw.size() - 2048 * 2;
+    target_raw[lut_off] ^= 0x5Au;
+    uint8_t target_payload_sha[32]{}, target_file_sha[32]{};
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, target_raw.data() + header,
+                   ULONG(target_raw.size() - header), target_payload_sha, 32) != 0) return 1;
+    std::memcpy(target_raw.data() + 88, target_payload_sha, 32);
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, target_raw.data(), ULONG(target_raw.size()), target_file_sha, 32) != 0) return 1;
+
+    std::vector<uint8_t> diff_body(24 + 3 + 2048 * 2, 0);
+    auto put_body = [&](size_t off, auto value) { std::memcpy(diff_body.data() + off, &value, sizeof value); };
+    put_body(0, uint32_t(tensor_count - 1));  // "lut"
+    put_body(4, uint16_t(3));                 // name_len
+    put_body(6, uint16_t(0));                 // kRecModeXor
+    put_body(8, uint32_t(0));                 // zero_range_count
+    put_body(12, uint32_t(0));                // reserved
+    put_body(16, uint64_t(2048 * 2));         // byte_size
+    std::memcpy(diff_body.data() + 24, "lut", 3);
+    diff_body[24 + 3] = 0x5Au;
+
+    std::vector<uint8_t> diff_file(256 + diff_body.size(), 0);
+    auto put_dh = [&](size_t off, auto value) { std::memcpy(diff_file.data() + off, &value, sizeof value); };
+    std::memcpy(diff_file.data(), "ONRWDIFF1", 9);
+    put_dh(12, uint32_t(1));                 // format_ver
+    put_dh(16, uint32_t(0));                 // flags
+    put_dh(20, uint32_t(0));                 // codec = raw
+    put_dh(24, uint32_t(1));                 // changed_tensor_count
+    put_dh(28, tensor_count);                // base_tensor_count
+    std::memcpy(diff_file.data() + 32, base_file_sha, 32);
+    std::memcpy(diff_file.data() + 64, base_payload_sha, 32);
+    std::memcpy(diff_file.data() + 96, target_file_sha, 32);
+    std::memcpy(diff_file.data() + 128, target_payload_sha, 32);
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, diff_body.data(), ULONG(diff_body.size()),
+                   diff_file.data() + 160, 32) != 0) return 1;
+    put_dh(192, uint64_t(diff_body.size()));
+    put_dh(200, uint64_t(diff_body.size()));
+    std::memcpy(diff_file.data() + 208, "otterrr_test_diff", 17);
+    std::memcpy(diff_file.data() + 256, diff_body.data(), diff_body.size());
+
+    const auto diff_path = fs::temp_directory_path() / ("openrr-diff-" + std::to_string(GetCurrentProcessId()) + ".onrwdiff");
+    {
+        std::ofstream bf(path, std::ios::binary);
+        bf.write(reinterpret_cast<const char*>(raw.data()), raw.size());
+        std::ofstream df(diff_path, std::ios::binary);
+        df.write(reinterpret_cast<const char*>(diff_file.data()), diff_file.size());
+    }
+    onr::Weights base_w{};
+    std::string derr;
+    const bool base_ok = onr::build_weights_onrw(path.wstring(), base_w, derr);
+    fs::remove(path);
+    if (!base_ok) {
+        fs::remove(diff_path);
+        std::fprintf(stderr, "FAIL: ONRWDIFF1 test base load failed: %s\n", derr.c_str());
+        return 1;
+    }
+    base_w.version = "310.9.16.0";
+    base_w.canonical_base_version = "310.9.1.0";
+    onr::Weights patched_w{};
+    if (!onr::apply_weights_diff(base_w, diff_path.wstring(), patched_w, derr)) {
+        fs::remove(diff_path);
+        std::fprintf(stderr, "FAIL: ONRWDIFF1 rejected byte-identical 310.9.16.0 base: %s\n", derr.c_str());
+        return 1;
+    }
+    if (patched_w.version != "310.9.16.0" || patched_w.canonical_base_version != "310.9.1.0" ||
+        patched_w.lut.empty() || patched_w.lut[0] != uint16_t(base_w.lut[0] ^ 0x005Au) ||
+        patched_w.diff_profile_tag != "otterrr_test_diff") {
+        fs::remove(diff_path);
+        std::fprintf(stderr, "FAIL: ONRWDIFF1 reconstructed metadata/tensor mismatch (ver=%s canon=%s lut0=0x%04x)\n",
+                     patched_w.version.c_str(), patched_w.canonical_base_version.c_str(),
+                     patched_w.lut.empty() ? 0u : unsigned(patched_w.lut[0]));
+        return 1;
+    }
+    base_w.canonical_base_version = "310.9.16.0";
+    onr::Weights fail_w{};
+    std::string ferr;
+    const bool bad_ok = onr::apply_weights_diff(base_w, diff_path.wstring(), fail_w, ferr);
+    fs::remove(diff_path);
+    if (bad_ok || ferr.find("base_onrw_sha256 mismatch") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: ONRWDIFF1 expected base_onrw_sha256 mismatch for mismatched canonical version, got %s\n",
+                     bad_ok ? "success" : ferr.c_str());
+        return 1;
+    }
+    std::printf("[PASS] ONRW01 loads valid weights and rejects empty files, bad bounds, and wrong dimensions or tensor sizes (+ ONRWDIFF1 310.9.16.0 canonical base_version parity)\n");
     return 0;
 }
 
