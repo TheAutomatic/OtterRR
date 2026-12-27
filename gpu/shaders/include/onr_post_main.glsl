@@ -380,7 +380,7 @@ shared f16vec2 ls_n[416];
 #endif
 ivec2 ls_o;
 #ifdef LT_POST_PAIR_SCHED
-#define LS_TILE_INDEX(x, r) (clamp(ls_o.y + (r), 0, pc.lr_size.y - 1) * pc.lr_size.x + clamp(ls_o.x + (x), 0, pc.lr_size.x - 1))
+#define LS_TILE_INDEX(x, r) ((uint(clamp(ls_o.y + (r), 0, pc.lr_size.y - 1)) & 0xffffu) * (uint(pc.lr_size.x) & 0xffffu) + uint(clamp(ls_o.x + (x), 0, pc.lr_size.x - 1)))
 #else
 #define LS_TILE_INDEX(x, r) ((ls_o.y + (r)) * pc.lr_size.x + ls_o.x + (x))
 #endif
@@ -583,6 +583,38 @@ void pair_cands(int X, int Y0, float fx, float fy) {
     int lx = int(floor(fx)), ly = int(floor(fy));
     // ---- four motion-vector candidates with their factors
     Bilerp bl = bilerp_setup(lu, lv, pc.lr_size);
+#ifdef LT_POST_PAIR_SCHED
+    uint lrw = uint(pc.lr_size.x) & 0xffffu;
+    uint r0_ = (uint(bl.i0.y) & 0xffffu) * lrw, r1_ = (uint(bl.i1.y) & 0xffffu) * lrw;
+    uint m0 = r0_ + uint(bl.i0.x), m1 = r0_ + uint(bl.i1.x);
+    uint m2 = r1_ + uint(bl.i0.x), m3 = r1_ + uint(bl.i1.x);
+    uint f0p = AT32(RoU32Buf, pc.mvf, m0, 4u).v[0], f1p = AT32(RoU32Buf, pc.mvf, m1, 4u).v[0];
+    uint f2p = AT32(RoU32Buf, pc.mvf, m2, 4u).v[0], f3p = AT32(RoU32Buf, pc.mvf, m3, 4u).v[0];
+    vec2 n0 = vec2(AT32(F16x2Buf, pc.mv_nondil, m0, 4u).v[0]), n1 = vec2(AT32(F16x2Buf, pc.mv_nondil, m1, 4u).v[0]);
+    vec2 n2 = vec2(AT32(F16x2Buf, pc.mv_nondil, m2, 4u).v[0]), n3 = vec2(AT32(F16x2Buf, pc.mv_nondil, m3, 4u).v[0]);
+    // Exact FP32 bilinear weights (0..65536) for unorm8 mvf: max sum is 65536 * 255 < 2^24 (bit-exact to int math).
+    // Keep integer bilerp_weights + HBLEND for mvn (verified 100% 0-ULP on RX 9070 XT; FP32 wf on mvn diverged at 41%).
+    float axf = float(bl.w.x), ayf = float(bl.w.y);
+    float ax1 = 256.0 - axf, ay1 = 256.0 - ayf;
+    vec4 wf = vec4(ax1 * ay1, axf * ay1, ax1 * ayf, axf * ayf);
+    vec4 mvf;
+    [[unroll]] for (int c = 0; c < 4; ++c) {
+        uint sh = uint(c * 8);
+        float c0 = float((f0p >> sh) & 255u), c1 = float((f1p >> sh) & 255u);
+        float c2 = float((f2p >> sh) & 255u), c3 = float((f3p >> sh) & 255u);
+        mvf[c] = fma(wf.w, c3, fma(wf.z, c2, fma(wf.y, c1, wf.x * c0))) * (1.0 / (255.0 * 65536.0));
+    }
+    ivec4 bw_mvn = bilerp_weights(bl);
+    vec2 mvn;
+    [[unroll]] for (int c = 0; c < 2; ++c) mvn[c] = HBLEND(bw_mvn, n0[c], n1[c], n2[c], n3[c]);
+    vec4 mv = vec4(0.0);
+    vec2 mve = vec2(0.0);
+    if (lx >= 0 && lx < pc.lr_size.x && ly >= 0 && ly < pc.lr_size.y) {
+        uint i = (uint(ly) & 0xffffu) * lrw + uint(lx);
+        mv = vec4(AT32(F16x4Buf, pc.mv, i, 8u).v[0]);
+        mve = vec2(AT32(F16x2Buf, pc.mv_eroded, i, 4u).v[0]);
+    }
+#else
     ivec4 bw = bilerp_weights(bl);
     uint m0 = uint(bl.i0.y * pc.lr_size.x + bl.i0.x), m1 = uint(bl.i0.y * pc.lr_size.x + bl.i1.x);
     uint m2 = uint(bl.i1.y * pc.lr_size.x + bl.i0.x), m3 = uint(bl.i1.y * pc.lr_size.x + bl.i1.x);
@@ -601,6 +633,7 @@ void pair_cands(int X, int Y0, float fx, float fy) {
         mv = vec4(AT32(F16x4Buf, pc.mv, i, 8u).v[0]);
         mve = vec2(AT32(F16x2Buf, pc.mv_eroded, i, 4u).v[0]);
     }
+#endif
 #ifdef LT_POST_PAIR_SCHED
     SlotMV s1 = SlotMV(mvf.x, packHalf2x16(mv.xy)), s2 = SlotMV(mvf.y, packHalf2x16(mvn));
     SlotMV s3 = SlotMV(mvf.z, packHalf2x16(mve)), s4 = SlotMV(mvf.w, packHalf2x16(mv.zw));
@@ -663,7 +696,9 @@ void pair_cands(int X, int Y0, float fx, float fy) {
         if (!ok0 || !ok1) g_need_neth = true;
 #endif
         if (i == 0) cum = w; else cum = cum + w;
-#ifdef LT_POST_CUM
+#if defined(LT_POST_PAIR_SCHED) && defined(LT_POST_CUM)
+        live = cum < float(LT_POST_CUM);
+#elif defined(LT_POST_CUM)
         live = !(cum >= float(LT_POST_CUM)) && !isnan(cum);
 #else
         live = !(cum >= uintBitsToFloat(0x3f666666u)) && !isnan(cum);
@@ -1016,12 +1051,20 @@ void main() {
 #endif
         {
             vec3 h = post_encode(o1);
+#ifdef LT_POST_PAIR_SCHED
+            AT32(F16x4Buf, pc.hist_out, (uint(Y) & 0xffffu) * (uint(pc.size.x) & 0xffffu) + uint(X), 8u).v[0] = f16vec4(f16vec3(h), 0.0hf);
+#else
             AT32(F16x4Buf, pc.hist_out, Y * pc.size.x + X, 8u).v[0] = f16vec4(f16vec3(h), 0.0hf);
+#endif
         }
         int sx = X - pc.origin.x, sy = Y - pc.origin.y;
         if (sx < pc.slice.x && sy < pc.slice.y) {
             vec3 o = post_encode(o2);
+#ifdef LT_POST_PAIR_SCHED
+            uint si = (uint(sy) & 0xffffu) * (uint(pc.slice.x) & 0xffffu) + uint(sx);
+#else
             uint si = uint(sy * pc.slice.x + sx);
+#endif
 #ifdef POST_DELTA
             // added in fp16 to the stored value: a zero delta leaves the network's display bits as they are
             f16vec3 oh = f16vec3(o) + f16vec3(dl);
@@ -1053,7 +1096,10 @@ void main() {
     PP vec3 m = s * rcp_rn(float(max(c, 1)));
     vec3 v = post_encode(m);
     PP vec3 qv = v * uintBitsToFloat(0x3ed0fac6u);            // 1/2.45
-#ifdef LT_POST_BPAIR
+#ifdef LT_POST_PAIR_SCHED
+    uint dw = uint(pc.size.x + 1) >> 1;
+    AT32(U32Buf, pc.down, int(((uint(Y0) >> 1) & 0xffffu) * (dw & 0xffffu) + (uint(X) >> 1)), 4u).v[0] = pack1010102(qv);
+#elif defined(LT_POST_BPAIR)
     uint dw = uint(pc.size.x + 1) >> 1;
     AT32(U32Buf, pc.down, int((uint(Y0) >> 1) * dw + (uint(X) >> 1)), 4u).v[0] = pack1010102(qv);
 #else
