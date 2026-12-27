@@ -151,7 +151,8 @@ constexpr uint32_t kV2FlagL31pM5       = 1u << 3;
 constexpr uint32_t kV2FlagDeepReluL45  = 1u << 4;
 constexpr uint32_t kV2FlagK32Steady    = 1u << 5;
 constexpr uint32_t kV2FlagDec0Half     = 1u << 6;
-constexpr uint32_t kV2KnownFlags       = 0x7Fu;
+constexpr uint32_t kV2FlagK32Sss       = 1u << 7;
+constexpr uint32_t kV2KnownFlags       = 0xFFu;
 constexpr uint32_t kV2RequiredFlags    = kV2FlagL1Shqk | kV2FlagL21p2w | kV2FlagL31pM5 |
                                          kV2FlagDeepReluL45 | kV2FlagK32Steady | kV2FlagDec0Half;
 
@@ -255,8 +256,8 @@ bool load_onrv2c1(const std::wstring& path,
                   std::string& err,
                   const uint8_t* expected_base_payload_sha256 = nullptr);
 
-// Lightweight header probe for kernel stem selection (reads dec0_hid from ONRV2C1 header).
-bool probe_onrv2c1_dec0_hid(const std::wstring& path, uint16_t& out_dec0_hid);
+// Lightweight header probe for kernel stem selection (reads dec0_hid and optional flags from ONRV2C1 header).
+bool probe_onrv2c1_dec0_hid(const std::wstring& path, uint16_t& out_dec0_hid, uint32_t* out_flags = nullptr);
 
 struct OnrwDiffProbe {
     bool valid = false;

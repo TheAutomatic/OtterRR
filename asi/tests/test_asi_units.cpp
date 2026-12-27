@@ -2993,7 +2993,7 @@ static int test_d3d12_gpu_and_engine() {
 
             // ---- OtterRR v2 P0 Live GPU Verification (ONRV2C1 H96/H64 + Async Lite + Mode5 DL=4/3/2 + Late Opt Guide + DRS + DfnEdit/Supersample) ----
             if (std::filesystem::exists(onr::u8_to_path(spv_dir) / L"enc_l2_1p_2w_lt.spv")) {
-                static auto make_v2_blob = [](uint16_t dec0_hid, const uint8_t base_sha[32]) -> std::vector<uint8_t> {
+                static auto make_v2_blob = [](uint16_t dec0_hid, const uint8_t base_sha[32], bool k32_sss = false) -> std::vector<uint8_t> {
                     uint64_t payload_bytes = 0;
                     const auto specs = onr::onrv2c1_canonical_layout(dec0_hid, &payload_bytes);
                     const uint32_t dir_offset = uint32_t(sizeof(onr::OnrV2C1Header));
@@ -3003,7 +3003,7 @@ static int test_d3d12_gpu_and_engine() {
                     onr::OnrV2C1Header hdr{};
                     std::memcpy(hdr.magic, "ONRV2C1\0", 8);
                     hdr.format_ver = 1u;
-                    hdr.flags = onr::kV2RequiredFlags | onr::kV2FlagL2InplaceOk;
+                    hdr.flags = onr::kV2RequiredFlags | onr::kV2FlagL2InplaceOk | (k32_sss ? onr::kV2FlagK32Sss : 0u);
                     hdr.l1_hid = 96u;
                     hdr.l2_hid = 144u;
                     hdr.l3_hid = 192u;
@@ -3088,8 +3088,8 @@ static int test_d3d12_gpu_and_engine() {
                 const std::filesystem::path p_h64 = v2_dir / "unit_h64.onrv2c1";
                 const std::filesystem::path p_bad = v2_dir / "unit_bad.onrv2c1";
                 const uint8_t* bsha = w.has_base_payload_sha256 ? w.base_payload_sha256 : nullptr;
-                auto b_h96 = make_v2_blob(96u, bsha);
-                auto b_h64 = make_v2_blob(64u, bsha);
+                auto b_h96 = make_v2_blob(96u, bsha, /*k32_sss=*/true);
+                auto b_h64 = make_v2_blob(64u, bsha, /*k32_sss=*/false);
                 auto b_bad = b_h96;
                 b_bad[7000] ^= 0x01u;
                 auto write_bin = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
@@ -3117,7 +3117,7 @@ static int test_d3d12_gpu_and_engine() {
                 onr::Kernels k_v2;
                 std::vector<std::string> v2_stems = onr::Engine::kernel_names(w, true);
                 const char* extra_v2[] = {
-                    "enc0_stage_32_64_k32_f", "enc0_attr_f_k32steady",
+                    "enc0_stage_32_64_k32_f", "enc0_attr_f_k32sss",
                     "enc_slim_1p_4w_shqk", "dec_slim_1p_4w_nolf_shqk",
                     "enc_l2_1p_2w", "dec_l2_1p_2w",
                     "enc_l3_1p_1w", "dec_l3_1p_1w",
@@ -3192,6 +3192,11 @@ static int test_d3d12_gpu_and_engine() {
                             v2_gpu_ok = false;
                         }
                         eng.resize(vr_a, v_out, vr_sup);
+                        if (vk.info().fp8_coopmat && (!eng.v2_k32_sss() || !eng.want_k32_attr_layout() || !eng.sized_k32_attr_for_test())) {
+                            std::fprintf(stderr, "FAIL: v2 H96 (0xFF) did not activate K32+SSS layout on FP8 GPU (k32sss=%d want=%d sized=%d)\n",
+                                         eng.v2_k32_sss() ? 1 : 0, eng.want_k32_attr_layout() ? 1 : 0, eng.sized_k32_attr_for_test() ? 1 : 0);
+                            v2_gpu_ok = false;
+                        }
                         for (int dl : {4, 3, 2}) {
                             eng.set_deep(5, dl, 2, 4);
                             eng.set_deep_on(true);
@@ -3210,6 +3215,10 @@ static int test_d3d12_gpu_and_engine() {
                         ef.render = vr_a; ef.output = v_out; ef.sss = v_sss.addr;
                         d3d.begin_own(); eng.record(ef, vg, v_outb.addr); d3d.submit_own();
                         v2_gpu_ok = check_v2_out("late_opt_guide_sss");
+                        if (v2_gpu_ok && vk.info().fp8_coopmat && !eng.want_k32_attr_layout()) {
+                            std::fprintf(stderr, "FAIL: v2 H96 (0xFF) dropped K32+SSS layout on SSS-only frame\n");
+                            v2_gpu_ok = false;
+                        }
                         if (v2_gpu_ok) {
                             eng.resize(vr_b, v_out, vr_sup);
                             ef.render = vr_b; ef.reset = false;
@@ -3266,12 +3275,16 @@ static int test_d3d12_gpu_and_engine() {
                         eng64.set_deep(5, 3, 2, 4);
                         eng64.set_deep_on(true);
                         eng64.resize(vr_a, v_out, vr_a);
-                        for (int fi = 0; fi < 8; ++fi) {
+                        if (eng64.v2_k32_sss() || eng64.want_k32_attr_layout()) {
+                            std::fprintf(stderr, "FAIL: legacy v2 H64 (0x7F) unexpectedly entered K32 layout\n");
+                            v2_gpu_ok = false;
+                        }
+                        for (int fi = 0; fi < 8 && v2_gpu_ok; ++fi) {
                             onr::EngineFrame ef{};
                             ef.render = vr_a; ef.output = v_out; ef.reset = (fi == 0);
                             d3d.begin_own(); eng64.record(ef, vg, v_outb.addr); d3d.submit_own();
                         }
-                        v2_gpu_ok = check_v2_out("h64_mode5_DL3");
+                        if (v2_gpu_ok) v2_gpu_ok = check_v2_out("h64_mode5_DL3");
                         eng64.destroy();
                     }
                 }
@@ -3282,7 +3295,7 @@ static int test_d3d12_gpu_and_engine() {
                     k_lite.unload(d3d); k_fast.unload(d3d); dev->Release();
                     return 1;
                 }
-                std::printf("[PASS] OtterRR v2 live GPU P0 transition suite (ONRV2C1 H96/H64 + fail-closed + async Lite + Mode5 DL=4/3/2 + late opt-guide DRS + DfnEdit/display_history/supersample, 0 NaN/throw)\n");
+                std::printf("[PASS] OtterRR v2 live GPU P0 transition suite (ONRV2C1 H96(0xFF K32+SSS)/H64(0x7F fallback) + fail-closed + async Lite + Mode5 DL=4/3/2 + late opt-guide DRS + DfnEdit/display_history/supersample, 0 NaN/throw)\n");
             }
 
             // ---- Async capture writer thread lifecycle, .onrcap integrity, non-replacing rename, resize/destroy drain & OnrRrIsCaptureBusy ----
@@ -11693,7 +11706,36 @@ static int test_onrv2c1_loader() {
 
     { auto b = valid_h96; b[6] = '2'; if (!expect_fail("bad_magic", b)) return 1; }
     { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.format_ver = 2; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_version", b)) return 1; }
-    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.flags |= 0x80u; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("unknown_flag", b)) return 1; }
+    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.flags |= 0x100u; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("unknown_flag", b)) return 1; }
+    { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.flags |= onr::kV2FlagK32Sss; std::memcpy(b.data(), &h, sizeof h); rehash_onrv2c1(b); onr::OnrV2C1Weights tmp{}; std::string terr; if (!onr::parse_onrv2c1(b.data(), b.size(), tmp, terr, kStockBaseSha) || (tmp.header.flags & onr::kV2FlagK32Sss) == 0u) { std::fprintf(stderr, "FAIL: ONRV2C1 kV2FlagK32Sss rejected: %s\n", terr.c_str()); return 1; }
+      // Regression test: probe_onrv2c1_dec0_hid(..., &flags) + Engine::v2_required_stems must route 0x7F -> k32steady and 0xFF -> k32sss!
+      const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+      const std::filesystem::path p7f = tmp_dir / L"openrr_unit_v2_0x7f.onrv2c1";
+      const std::filesystem::path pff = tmp_dir / L"openrr_unit_v2_0xff.onrv2c1";
+      { std::ofstream f1(p7f, std::ios::binary); f1.write(reinterpret_cast<const char*>(valid_h96.data()), std::streamsize(valid_h96.size())); }
+      { std::ofstream f2(pff, std::ios::binary); f2.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size())); }
+      uint16_t hid7 = 0, hidf = 0; uint32_t fl7 = 0, flf = 0;
+      const bool ok7 = onr::probe_onrv2c1_dec0_hid(p7f.wstring(), hid7, &fl7);
+      const bool okf = onr::probe_onrv2c1_dec0_hid(pff.wstring(), hidf, &flf);
+      auto has_stem = [](const std::vector<std::string>& v, const char* s) { return std::find(v.begin(), v.end(), s) != v.end(); };
+      const auto st7 = onr::Engine::v2_required_stems(true, p7f.wstring(), true, false);
+      const auto stf = onr::Engine::v2_required_stems(true, pff.wstring(), true, false);
+      const auto stf_g11 = onr::Engine::v2_required_stems(true, pff.wstring(), true, true);
+      std::error_code ec_rm; std::filesystem::remove(p7f, ec_rm); std::filesystem::remove(pff, ec_rm);
+      if (!ok7 || !okf || hid7 != 96u || hidf != 96u || (fl7 & onr::kV2FlagK32Sss) != 0u || (flf & onr::kV2FlagK32Sss) == 0u) {
+          std::fprintf(stderr, "FAIL: probe_onrv2c1_dec0_hid flags mismatch (ok7=%d okf=%d fl7=0x%x flf=0x%x)\n", int(ok7), int(okf), fl7, flf);
+          return 1;
+      }
+      // Regression test: probe_onrv2c1_dec0_hid(..., &flags) + Engine::v2_required_stems must route 0xFF -> k32sss and never require obsolete k32steady!
+      if (has_stem(st7, "d3d_enc0_attr_f_k32steady") || has_stem(st7, "enc0_attr_f_k32steady") ||
+          has_stem(st7, "d3d_enc0_attr_f_k32sss") || has_stem(st7, "enc0_attr_f_k32sss") ||
+          !has_stem(stf, "d3d_enc0_attr_f_k32sss") || !has_stem(stf, "enc0_attr_f_k32sss") ||
+          has_stem(stf, "d3d_enc0_attr_f_k32steady") || has_stem(stf, "enc0_attr_f_k32steady") ||
+          has_stem(stf_g11, "d3d_enc0_attr_f_k32sss") || has_stem(stf_g11, "d3d_enc0_attr_f_k32steady")) {
+          std::fprintf(stderr, "FAIL: Engine::v2_required_stems ONRV2C1 K32+SSS routing mismatch\n");
+          return 1;
+      }
+    }
     { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.flags &= ~onr::kV2FlagDec0Half; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("missing_req_flag", b)) return 1; }
     { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.dec0_hid = 128; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("bad_dec0_hid", b)) return 1; }
     { auto b = valid_h96; onr::OnrV2C1Header h{}; std::memcpy(&h, b.data(), sizeof h); h.s_dfn_dec0_f16 = 0x7E00u; std::memcpy(b.data(), &h, sizeof h); if (!expect_fail("nan_f16_scalar", b)) return 1; }
@@ -13689,7 +13731,7 @@ static int test_radv_aco_set_wave() {
     bool ok = true;
     for (const char* s : {"post_f_lt", "post_f_lx", "post_dlt_f_lt", "post_dlt_f_lx",
                           "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx", "d3d_enc0_attr_f_w_lt", "d3d_enc0_attr_f_w_lx",
-                          "d3d_enc0_attr_f_k32steady_lt", "d3d_downsample_lt", "d3d_downsample_tl_lt",
+                          "d3d_enc0_attr_f_k32sss_lt", "d3d_downsample_lt", "d3d_downsample_tl_lt",
                           "d3d_ae", "pooled_history2_lt", "downsample_lt"}) {
         ok &= expect(s, 64u);
     }
@@ -14550,16 +14592,16 @@ int main() {
             return 1;
         }
 
-        // Real K32 (32B/px) -> 48B/px SSS OFF -> ON -> OFF -> ON round-trip:
-        // Enable FP8 + lite + K32 steady kernels + embed weights so initial resize genuinely allocates K32 layout.
+        // Real K32+SSS (32B/px) -> 48B/px wide-attr OFF -> ON -> OFF -> ON round-trip:
+        // Enable FP8 + lite + K32+SSS kernels + embed weights so initial resize genuinely allocates K32 layout.
         onr::Kernels lk_k32;
         lk_k32.insert_for_test("enc0_stage_32_64_k32_f");
-        lk_k32.insert_for_test("enc0_attr_f_k32steady");
+        lk_k32.insert_for_test("enc0_attr_f_k32sss");
         MockZeroedGpu gpu_v2;
         onr::Engine eng_v2;
-        eng_v2.init_for_test_resize(&gpu_v2, &w, /*v2_k32_steady=*/true);
+        eng_v2.init_for_test_resize(&gpu_v2, &w, /*v2_k32_steady=*/true, /*v2_k32_sss=*/true);
         eng_v2.set_fast(true);
-        eng_v2.setup_k32_steady_for_test(&lk_k32);
+        eng_v2.setup_k32_steady_for_test(&lk_k32, /*k32_sss=*/true);
         if (!eng_v2.want_k32_attr_layout()) {
             std::fprintf(stderr, "FAIL: v2 test setup did not enter want_k32_attr_layout()\n");
             return 1;
@@ -14571,8 +14613,14 @@ int main() {
             return 1;
         }
         const int creates_after_init = gpu_v2.create_calls;
-        // (1) SSS OFF -> ON: note_wide_attr() drops K32 -> 48B; resize() must relayout in-place with 0 allocs and 0 fill/batch.
-        eng_v2.note_wide_attr();
+        // (0) SSS-only must keep K32+SSS layout active.
+        eng_v2.note_wide_attr(/*is_sss=*/true);
+        if (!eng_v2.want_k32_attr_layout() || !eng_v2.sized_for_mode()) {
+            std::fprintf(stderr, "FAIL: v2 K32+SSS note_wide_attr(true) unexpectedly exited K32 layout\n");
+            return 1;
+        }
+        // (1) Non-SSS wide attr (CBT/DOF/RESP) OFF -> ON: drops K32 -> 48B in-place with 0 allocs and 0 fill/batch.
+        eng_v2.note_wide_attr(/*is_sss=*/false);
         if (eng_v2.want_k32_attr_layout() || eng_v2.sized_for_mode()) {
             std::fprintf(stderr, "FAIL: v2 note_wide_attr() did not transition out of K32 (want_k32=%d sized=%d)\n",
                          eng_v2.want_k32_attr_layout() ? 1 : 0, eng_v2.sized_for_mode() ? 1 : 0);
@@ -14608,6 +14656,41 @@ int main() {
             return 1;
         }
         std::printf("[PASS] D3D12 zeroed-buffer make/resize skips fill/batch and mid-frame K32(32B)->48B SSS OFF->ON->OFF->ON relayouts in-place (0 allocs)\n");
+
+        // K32+SSS keeps 32B/px layout on SSS-only frames and still drops to 48B/px on non-SSS optional guides (CBT/DOF/RESP).
+        onr::Kernels lk_k32sss;
+        lk_k32sss.insert_for_test("enc0_stage_32_64_k32_f");
+        lk_k32sss.insert_for_test("enc0_attr_f_k32sss");
+        MockZeroedGpu gpu_sss;
+        onr::Engine eng_sss;
+        eng_sss.init_for_test_resize(&gpu_sss, &w, /*v2_k32_steady=*/true, /*v2_k32_sss=*/true);
+        eng_sss.set_fast(true);
+        eng_sss.setup_k32_steady_for_test(&lk_k32sss, /*k32_sss=*/true);
+        if (!eng_sss.want_k32_attr_layout() || !eng_sss.v2_k32_sss()) {
+            std::fprintf(stderr, "FAIL: K32+SSS setup did not activate\n");
+            return 1;
+        }
+        eng_sss.resize({2560, 1440}, {3840, 2160}, {2560, 1440});
+        const int sss_creates = gpu_sss.create_calls;
+        eng_sss.note_wide_attr(/*is_sss=*/true);
+        if (!eng_sss.want_k32_attr_layout() || !eng_sss.sized_for_mode() || !eng_sss.sized_k32_attr_for_test()) {
+            std::fprintf(stderr, "FAIL: K32+SSS SSS-only frame dropped out of K32 layout\n");
+            return 1;
+        }
+        eng_sss.note_wide_attr(/*is_sss=*/false);
+        if (eng_sss.want_k32_attr_layout() || eng_sss.sized_for_mode()) {
+            std::fprintf(stderr, "FAIL: K32+SSS non-SSS optional guide did not drop out of K32 layout\n");
+            return 1;
+        }
+        eng_sss.resize({2560, 1440}, {3840, 2160}, {2560, 1440});
+        if (eng_sss.sized_k32_attr_for_test() || eng_sss.last_resize_allocated() ||
+            gpu_sss.create_calls != sss_creates || !eng_sss.sized_for_mode()) {
+            std::fprintf(stderr, "FAIL: K32+SSS->48B fallback did not relayout in-place cleanly\n");
+            return 1;
+        }
+        static_assert((onr::kV2KnownFlags & onr::kV2FlagK32Sss) == onr::kV2FlagK32Sss, "kV2FlagK32Sss must be known");
+        static_assert((onr::kV2RequiredFlags & onr::kV2FlagK32Sss) == 0u, "kV2FlagK32Sss must not break legacy 0x7F");
+        std::printf("[PASS] K32+SSS keeps 32B/px on SSS-only frames and drops to 48B/px in-place on non-SSS optional guides\n");
     }
     if (test_batch1_perf_audit_fixes() != 0) return 1;
     if (test_batch2_perf_audit_fixes() != 0) return 1;

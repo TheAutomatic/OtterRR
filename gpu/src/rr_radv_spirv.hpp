@@ -32,7 +32,7 @@ inline bool is_radv_native_precision_stem(const std::string& stem) {
         "enc_slim_1p_4w_lt", "dec_slim_1p_4w_nolf_lt",
         "enc_slim_1p_4w_shqk_lt", "dec_slim_1p_4w_nolf_shqk_lt",
         "dec0_half_1p_4w_h96_lt", "dec0_half_1p_4w_h64_lt",
-        "d3d_enc0_attr_f_k32steady_lt", "enc0_attr_f_k32steady_lt",
+        "d3d_enc0_attr_f_k32sss_lt", "enc0_attr_f_k32sss_lt",
         "enc_l2_1p_1w_lt", "dec_l2_1p_1w_lt", "enc_l2_1p_2w_lt", "dec_l2_1p_2w_lt",
         "enc_l3_1p_1w_lt", "dec_l3_1p_1w_lt",
         "enc_stage_160_256_160_f_relu_lt", "enc_stage_160_256_0_f_relu_lt",
@@ -46,7 +46,7 @@ inline uint32_t radv_aco_set_wave(const std::string& stem) {
     static const std::unordered_set<std::string> kWave64 = {
         "post_f_lt", "post_f_lx", "post_dlt_f_lt", "post_dlt_f_lx",
         "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx", "d3d_enc0_attr_f_w_lt", "d3d_enc0_attr_f_w_lx",
-        "d3d_enc0_attr_f_k32steady_lt",
+        "d3d_enc0_attr_f_k32sss_lt",
         "d3d_downsample_lt", "d3d_downsample_tl_lt", "d3d_ae", "pooled_history2_lt", "downsample_lt",
     };
     return kWave64.count(stem) ? 64u : 32u;

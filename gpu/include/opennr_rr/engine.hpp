@@ -218,11 +218,16 @@ public:
                v2_l3_wb_.addr != 0 && lk_->has("enc_l3_1p_1w") && lk_->has("dec_l3_1p_1w");
     }
     bool want_k32_attr_layout() const {
-        return v2_k32_steady_ && !v2_wide_attr_seen_ && !cap_.enabled && fast_ && fp8_ok_ &&
-               lite_on_ && lk_ != nullptr && embed_w_k32steady_.addr != 0 &&
-               lk_->has("enc0_stage_32_64_k32_f") &&
-               (lk_->has("enc0_attr_f_k32steady") || lk_->has("d3d_enc0_attr_f_k32steady"));
+        if (!v2_k32_steady_ || v2_wide_attr_seen_ || cap_.enabled || !fast_ || !fp8_ok_ ||
+            !lite_on_ || lk_ == nullptr || embed_w_k32steady_.addr == 0 ||
+            !lk_->has("enc0_stage_32_64_k32_f")) {
+            return false;
+        }
+        return v2_k32_sss_
+            ? (lk_->has("enc0_attr_f_k32sss") || lk_->has("d3d_enc0_attr_f_k32sss"))
+            : (lk_->has("enc0_attr_f_k32steady") || lk_->has("d3d_enc0_attr_f_k32steady"));
     }
+    bool v2_k32_sss() const { return v2_k32_sss_; }
     bool want_dec0_half_layout_for(I2 render, I2 output, DfnEdit edit) const {
         const I2 in_sz = {output.x * 3 / 2, output.y * 3 / 2};
         const bool post_scale_ok = (render.x <= 0 || output.x <= 0) ||
@@ -239,15 +244,19 @@ public:
     bool want_dec0_half_layout() const {
         return want_dec0_half_layout_for(render_, output_, planned_edit_);
     }
-    void note_wide_attr() { if (v2_k32_steady_) v2_wide_attr_seen_ = true; }
+    void note_wide_attr(bool is_sss = false) {
+        if (v2_k32_steady_ && !(is_sss && v2_k32_sss_)) v2_wide_attr_seen_ = true;
+    }
 #ifdef OPENRR_TEST_HOOKS
-    void init_for_test_resize(Gpu* dev, const Weights* w, bool v2_k32_steady = false) {
+    void init_for_test_resize(Gpu* dev, const Weights* w, bool v2_k32_steady = false, bool v2_k32_sss = false) {
         dev_ = dev;
         w_ = w;
         v2_k32_steady_ = v2_k32_steady;
+        v2_k32_sss_ = v2_k32_steady && v2_k32_sss;
     }
-    void setup_k32_steady_for_test(const Kernels* lk) {
+    void setup_k32_steady_for_test(const Kernels* lk, bool k32_sss = false) {
         v2_k32_steady_ = true;
+        v2_k32_sss_ = k32_sss;
         fp8_ok_ = true;
         lite_on_ = true;
         lk_ = lk;
@@ -498,6 +507,7 @@ private:
     bool v2_dec0_half_ = false;
     uint32_t v2_dec0_hid_ = 96;
     bool v2_k32_steady_ = false;
+    bool v2_k32_sss_ = false;
     bool v2_l1_qk_ = false;
     bool v2_stock_enc2_ = false;
     bool v2_stock_enc3_ = false;

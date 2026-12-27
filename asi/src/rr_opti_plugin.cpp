@@ -445,14 +445,23 @@ struct TabState {
         if (!preset_probe.balanced_ok) preset_probe.reason = why_bal;
         else if (!preset_probe.performance_ok) preset_probe.reason = why_perf;
 
+        const auto v2_c1_path = data_dir / L"patches" / L"v2.onrv2c1";
+        const bool v2_c1 = is_existing_file(openrr::u8::text(v2_c1_path));
+        uint16_t v2_hid = 0u;
+        uint32_t v2_flags = 0u;
+        const bool v2_c1_probed = v2_c1 && onr::probe_onrv2c1_dec0_hid(v2_c1_path.wstring(), v2_hid, &v2_flags);
+        const bool need_k32_sss = !st.gfx11_shaders && v2_c1_probed &&
+                                  ((v2_flags & onr::kV2FlagK32Steady) != 0u) &&
+                                  ((v2_flags & onr::kV2FlagK32Sss) != 0u);
         const bool v2_spvs =
             is_existing_file(openrr::u8::text(shader_dir / L"enc_slim_1p_4w_shqk_lt.spv")) &&
             is_existing_file(openrr::u8::text(shader_dir / L"dec_slim_1p_4w_nolf_shqk_lt.spv")) &&
             is_existing_file(openrr::u8::text(shader_dir / L"dec_l2_1p_2w_lt.spv")) &&
             is_existing_file(openrr::u8::text(shader_dir / L"dec_l3_1p_1w_lt.spv")) &&
             is_existing_file(openrr::u8::text(shader_dir / L"enc_stage_160_256_160_f_relu_lt.spv")) &&
-            (st.gfx11_shaders || is_existing_file(openrr::u8::text(shader_dir / L"enc0_attr_f_k32steady_lt.spv")));
-        const bool v2_c1 = is_existing_file(openrr::u8::text(data_dir / L"patches" / L"v2.onrv2c1"));
+            (!need_k32_sss ||
+             (is_existing_file(openrr::u8::text(shader_dir / L"enc0_attr_f_k32sss_lt.spv")) &&
+              is_existing_file(openrr::u8::text(shader_dir / L"d3d_enc0_attr_f_k32sss_lt.spv"))));
         if (!v2_spvs) {
             preset_probe.v2_ok = false;
             preset_probe.v2_reason = "v2 shaders unavailable";

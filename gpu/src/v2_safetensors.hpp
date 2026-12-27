@@ -283,6 +283,7 @@ struct V2SafetensorsMeta {
     bool stock_enc2 = false;
     bool stock_enc3 = false;
     bool stock_dec0 = false;
+    bool k32_sss = false;
     bool hfa_dec0 = false;
     bool hfa_dec1_only = false;
     std::string dec0_mode;
@@ -347,6 +348,7 @@ inline bool parse_meta_map(const std::map<std::string, std::string>& m, V2Safete
     out.stock_enc2 = get_b("stock_enc2", false);
     out.stock_enc3 = get_b("stock_enc3", false);
     out.stock_dec0 = get_b("stock_dec0", false);
+    out.k32_sss = get_b("k32_sss", false);
     out.hfa_dec0 = get_b("hfa_dec0", false);
     out.hfa_dec1_only = get_b("hfa_dec1_only", false);
     out.dec0_mode = get_s("dec0_mode", "");
@@ -717,6 +719,7 @@ inline bool load_v2_safetensors_payload(const std::wstring& path,
         std::memcpy(tmp.header.magic, "ONRV2C1\0", 8);
         tmp.header.format_ver = 1u;
         tmp.header.flags = kV2FlagL1Shqk | kV2FlagL21p2w | kV2FlagL31pM5 | kV2FlagK32Steady | kV2FlagDec0Half;
+        if (st.meta.k32_sss) tmp.header.flags |= kV2FlagK32Sss;
         if (st.meta.deep_relu_l45) tmp.header.flags |= kV2FlagDeepReluL45;
         if (st.meta.l2_inplace_ok) tmp.header.flags |= kV2FlagL2InplaceOk;
         tmp.header.l1_hid = 96u;

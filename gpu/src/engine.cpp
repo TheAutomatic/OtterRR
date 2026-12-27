@@ -677,6 +677,7 @@ bool Engine::init(Gpu& dev, const Kernels& k, const Weights& w_in, bool pack_fp8
     v2_dec0_half_ = v2_dec0_half_env_enabled();
     v2_dec0_hid_ = v2_dec0_hid_env();
     v2_k32_steady_ = v2_k32_steady_env_enabled();
+    v2_k32_sss_ = false;
     v2_l1_qk_ = v2_l1_qk_env_enabled();
     if (!v2_init_weights(w, pack_fp8)) {
         destroy();
@@ -765,6 +766,7 @@ void Engine::destroy() {
     v2_dec0_half_ = false;
     v2_dec0_hid_ = 96;
     v2_k32_steady_ = false;
+    v2_k32_sss_ = false;
     v2_l1_qk_ = false;
     v2_dec0_layout_active_ = false;
     v2_l2_layout_active_ = false;
@@ -1236,10 +1238,13 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     if (v2_l0_mlp_relu && frame_lite_ && lk_ && lk_->has(stage_k + "_relu")) stage_k += "_relu";
     const bool pair_lite = frame_lite_ && lk_ && lk_->has(attr_k) && lk_->has(stage_k);
     const bool pair_e8 = pair_lite && fp8_ok_;
-    const std::string attr_k32s_k = dg ? "d3d_enc0_attr_f_k32steady" : "enc0_attr_f_k32steady";
+    const std::string attr_k32s_k = v2_k32_sss_
+        ? (dg ? "d3d_enc0_attr_f_k32sss" : "enc0_attr_f_k32sss")
+        : (dg ? "d3d_enc0_attr_f_k32steady" : "enc0_attr_f_k32steady");
     std::string k32_k = "enc0_stage_32_64_k32" + fx;
     if (v2_l0_mlp_relu && frame_lite_ && lk_ && lk_->has(k32_k + "_relu")) k32_k += "_relu";
-    const bool use_k32_steady = v2_k32_steady_ && pair_e8 && !has_opt_attr && !cap_.enabled &&
+    const bool k32_opt_fallback = v2_k32_sss_ ? (want_wide || f.color_before_transparency) : has_opt_attr;
+    const bool use_k32_steady = v2_k32_steady_ && pair_e8 && !k32_opt_fallback && !cap_.enabled &&
                                 embed_w_k32steady_.addr != 0 && lk_->has(attr_k32s_k) && lk_->has(k32_k);
     const Kernel& attr_kernel = use_k32_steady ? (*lk_)[attr_k32s_k] : (pair_lite ? *lk_ : K)[attr_k];
 
@@ -3367,6 +3372,7 @@ std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std
     const bool use_bundled_defaults = env_v2.empty() && !bundled_v2_path.empty() && bundled_a_pp;
     if (!v2_path.empty()) {
         uint16_t dec0_hid = 96u;
+        bool want_k32_sss = false;
 #ifdef OPENRR_DEV_SAFETENSORS
         bool want_hfa_dec0 = v2_parse_env_bool_default("ONR_RR_V2_HFA_DEC0", use_bundled_defaults);
         bool want_hfa_dec1_only = false;
@@ -3377,13 +3383,17 @@ std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std
             std::string st_err;
             if (probe_v2_safetensors_meta(v2_path, st_meta, st_err)) {
                 dec0_hid = st_meta.dec0_hid;
+                want_k32_sss = st_meta.k32_sss && !gfx11;
                 want_hfa_dec0 = st_meta.hfa_dec0;
                 want_hfa_dec1_only = st_meta.hfa_dec1_only;
                 want_enc2_relu = st_meta.enc2_relu;
                 want_l0_mlp_relu = st_meta.l0_mlp_relu;
             }
         } else {
-            probe_onrv2c1_dec0_hid(v2_path, dec0_hid);
+            uint32_t v2_flags = 0u;
+            if (probe_onrv2c1_dec0_hid(v2_path, dec0_hid, &v2_flags)) {
+                want_k32_sss = ((v2_flags & kV2FlagK32Steady) != 0u) && ((v2_flags & kV2FlagK32Sss) != 0u) && !gfx11;
+            }
         }
         const int env_l2 = v2_parse_env_int("ONR_RR_V2_L2_1P");
         if (env_l2 == 1) {
@@ -3398,7 +3408,10 @@ std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std
         bool want_hfa_dec1_only = false;
         bool want_enc2_relu = false;
         bool want_l0_mlp_relu = false;
-        probe_onrv2c1_dec0_hid(v2_path, dec0_hid);
+        uint32_t v2_flags = 0u;
+        if (probe_onrv2c1_dec0_hid(v2_path, dec0_hid, &v2_flags)) {
+            want_k32_sss = ((v2_flags & kV2FlagK32Steady) != 0u) && ((v2_flags & kV2FlagK32Sss) != 0u) && !gfx11;
+        }
         add_unique("enc_l2_1p_2w");
         add_unique("dec_l2_1p_2w");
 #endif
@@ -3409,9 +3422,9 @@ std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std
         add_unique("dec_up_160_256_160_f_relu");
         add_unique("dec_dfn_160_256_f_relu");
         add_unique(dec0_hid == 64u ? "dec0_half_1p_4w_h64" : "dec0_half_1p_4w_h96");
-        if (!gfx11) {
-            add_unique("enc0_attr_f_k32steady");
-            if (direct_guides) add_unique("d3d_enc0_attr_f_k32steady");
+        if (!gfx11 && want_k32_sss) {
+            add_unique("enc0_attr_f_k32sss");
+            if (direct_guides) add_unique("d3d_enc0_attr_f_k32sss");
         }
         add_unique("enc_slim_1p_4w_shqk");
         add_unique("dec_slim_1p_4w_nolf_shqk");
@@ -3457,8 +3470,7 @@ std::vector<std::string> Engine::v2_required_stems(bool direct_guides, const std
         add_unique(v2_dec0_hid_env() == 64u ? "dec0_half_1p_4w_h64" : "dec0_half_1p_4w_h96");
     }
     if (!gfx11 && v2_k32_steady_env_enabled()) {
-        add_unique("enc0_attr_f_k32steady");
-        if (direct_guides) add_unique("d3d_enc0_attr_f_k32steady");
+        // Legacy k32steady kernels are not shipped; only require K32+SSS when dev metadata enables it.
     }
     if (v2_l1_qk_env_enabled()) {
         add_unique("enc_slim_1p_4w_shqk");
@@ -3496,6 +3508,7 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
     v2_stock_enc2_ = v2_stock_enc3_ = v2_stock_dec0_ = false;
     v2_hfa_dec0_ = v2_hfa_dec1_only_ = false;
     v2_enc2_relu_ = v2_l0_mlp_relu_ = false;
+    v2_k32_sss_ = false;
     v2_l2_wb_ = {};
     v2_l3_wb_ = {};
     v2_l2e_addr_ = v2_l2d_addr_ = 0;
@@ -3596,6 +3609,7 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
 #endif
         v2_deep_relu_ = (hdr.flags & kV2FlagDeepReluL45) != 0u;
         v2_k32_steady_ = (hdr.flags & kV2FlagK32Steady) != 0u;
+        v2_k32_sss_ = v2_k32_steady_ && ((hdr.flags & kV2FlagK32Sss) != 0u);
         v2_l1_qk_ = (hdr.flags & kV2FlagL1Shqk) != 0u;
         v2_dec0_half_ = ((hdr.flags & kV2FlagDec0Half) != 0u) && !v2_stock_dec0_;
         v2_dec0_hid_ = hdr.dec0_hid;
@@ -3744,7 +3758,7 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
 
         v2_loaded_ = true;
         v2_profile_tag_ = v2w.profile_tag;
-        diag_log("[openrr v2] loaded %s profile=%s dec0_hid=%u l2_mode=%d inplace=%d l3_mode=%d stock=%d/%d/%d hfa_dec0=%d hfa_dec1_only=%d enc2_relu=%d l0_mlp_relu=%d payload=%lluB payload_sha256=%s file_sha256=%s base_sha_ok=%d",
+        diag_log("[openrr v2] loaded %s profile=%s dec0_hid=%u l2_mode=%d inplace=%d l3_mode=%d stock=%d/%d/%d k32=%d k32_sss=%d dr=%d hfa_dec0=%d hfa_dec1_only=%d enc2_relu=%d l0_mlp_relu=%d payload=%lluB payload_sha256=%s file_sha256=%s base_sha_ok=%d",
 #ifdef OPENRR_DEV_SAFETENSORS
                  is_st ? "SAFETENSORS" : "ONRV2C1",
 #else
@@ -3753,6 +3767,7 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
                  v2_profile_tag_.empty() ? "<unnamed>" : v2_profile_tag_.c_str(),
                  v2_dec0_hid_, v2_l2_mode_, v2_l2_inplace_ ? 1 : 0, v2_l3_mode_,
                  v2_stock_enc2_ ? 1 : 0, v2_stock_enc3_ ? 1 : 0, v2_stock_dec0_ ? 1 : 0,
+                 v2_k32_steady_ ? 1 : 0, v2_k32_sss_ ? 1 : 0, v2_deep_relu_ ? 1 : 0,
                  v2_hfa_dec0_ ? 1 : 0, v2_hfa_dec1_only_ ? 1 : 0,
                  v2_enc2_relu_ ? 1 : 0, v2_l0_mlp_relu_ ? 1 : 0,
                  (unsigned long long)v2w.payload.size(),
@@ -4004,9 +4019,9 @@ bool Engine::v2_init_weights(const Weights& w, bool pack_fp8) {
     }
 
     if (v2_dec0_half_ || v2_k32_steady_ || v2_l1_qk_) {
-        diag_log("[openrr v2] shallow flags: dec0_half=%d(hid=%u,wb=%lluB) k32_steady=%d(emb=%lluB,embb=%lluB) l1_qk=%d",
+        diag_log("[openrr v2] shallow flags: dec0_half=%d(hid=%u,wb=%lluB) k32_steady=%d(k32_sss=%d,emb=%lluB,embb=%lluB) l1_qk=%d",
                  v2_dec0_half_ ? 1 : 0, v2_dec0_hid_, (unsigned long long)v2_dec0_wb_.size,
-                 v2_k32_steady_ ? 1 : 0, (unsigned long long)embed_w_k32steady_.size,
+                 v2_k32_steady_ ? 1 : 0, v2_k32_sss_ ? 1 : 0, (unsigned long long)embed_w_k32steady_.size,
                  (unsigned long long)embed_b_k32steady_.size,
                  v2_l1_qk_ ? 1 : 0);
     }

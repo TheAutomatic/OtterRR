@@ -1926,7 +1926,7 @@ bool load_onrv2c1(const std::wstring& path,
     }
 }
 
-bool probe_onrv2c1_dec0_hid(const std::wstring& path, uint16_t& out_dec0_hid) {
+bool probe_onrv2c1_dec0_hid(const std::wstring& path, uint16_t& out_dec0_hid, uint32_t* out_flags) {
     try {
         std::ifstream f(std::filesystem::path(path), std::ios::binary);
         if (!f) return false;
@@ -1936,6 +1936,7 @@ bool probe_onrv2c1_dec0_hid(const std::wstring& path, uint16_t& out_dec0_hid) {
         if (std::memcmp(hdr.magic, "ONRV2C1\0", 8) != 0 || hdr.format_ver != 1u) return false;
         if (hdr.dec0_hid != 96u && hdr.dec0_hid != 64u) return false;
         out_dec0_hid = hdr.dec0_hid;
+        if (out_flags) *out_flags = hdr.flags;
         return true;
     } catch (...) {
         return false;

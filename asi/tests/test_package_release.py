@@ -70,6 +70,7 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
         payload = b"V2PAYLOAD" * 16
         hdr = bytearray(256)
         hdr[:8] = b"ONRV2C1\x00"
+        struct.pack_into("<I", hdr, 12, 0xFF)
         struct.pack_into("<I", hdr, 56, 256)
         struct.pack_into("<QQ", hdr, 64, 2048, len(payload))
         hdr[96:128] = hashlib.sha256(dir_pad + payload).digest()
@@ -106,6 +107,24 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
                 "layout": "sampled",
                 "record": f"{key}.nrp",
                 "record_sha256": nrp_sha,
+            },
+        )
+    for kidx, k32_name in enumerate(("enc0_attr_f_k32sss_lt.spv", "d3d_enc0_attr_f_k32sss_lt.spv"), start=shader_count):
+        spv = struct.pack("<5I", 0x07230203, 0x00010300, 0, 10 + kidx, 0) + struct.pack("<I", kidx)
+        (stage / "OtterRR" / "shaders" / k32_name).write_bytes(spv)
+        key = f"{fnv(spv):016x}"
+        nrp_body = bytearray(104)
+        struct.pack_into("<8sQQ", nrp_body, 0, b"NRPAL002", int(key, 16), 0x1234 + kidx)
+        records_by_hash[key] = (
+            bytes(nrp_body),
+            {
+                "spv": k32_name,
+                "spv_hash": key,
+                "code_hash": f"{0x1234 + kidx:016x}",
+                "workgroup": [8, 8, 1],
+                "layout": "sampled",
+                "record": f"{key}.nrp",
+                "record_sha256": hashlib.sha256(nrp_body).hexdigest(),
             },
         )
 
@@ -155,7 +174,7 @@ class PackageReleaseTests(unittest.TestCase):
             out2 = root / "out2"
             z1, s1, h1, count, _ = package_release.package_release(stage, out1, "OtterRR-test")
             z2, s2, h2, _, _ = package_release.package_release(stage, out2, "OtterRR-test")
-            expected_count = 392 + len(package_release.PATCH_FILES) + len(package_release.SLIM_FILES) + len(package_release.V2_FILES) + len(package_release.TOOL_FILES)
+            expected_count = 392 + 6 + len(package_release.PATCH_FILES) + len(package_release.SLIM_FILES) + len(package_release.V2_FILES) + len(package_release.TOOL_FILES)
             self.assertEqual(count, expected_count)
             self.assertEqual(h1, h2)
             self.assertEqual(z1.read_bytes(), z2.read_bytes())
@@ -438,7 +457,6 @@ class PackageReleaseTests(unittest.TestCase):
                 "enc_stage_160_256_160_f_relu_lt.spv",
             ]
             excluded_gfx11 = [
-                "enc0_attr_f_k32steady_lt.spv",
                 "dec_up_32_64_64_f_hfa_relu_lt.spv",
                 "enc0_stage_32_64_f_relu_lt.spv",
             ]
@@ -493,11 +511,56 @@ class PackageReleaseTests(unittest.TestCase):
                 (gfx_dir / name).write_bytes(saved)
 
             # Placing any excluded RDNA4-only shader into shaders-gfx11/ must fail validation.
-            for name in excluded_gfx11:
+            for name in excluded_gfx11 + ["enc0_attr_f_k32sss_lt.spv", "d3d_enc0_attr_f_k32sss_lt.spv"]:
                 (gfx_dir / name).write_bytes((spv_dir / name).read_bytes())
                 with self.subTest(unexpected=name), self.assertRaisesRegex(RuntimeError, "Shader filename set mismatch"):
                     package_release.validate_stage(stage)
                 (gfx_dir / name).unlink()
+
+    def test_k32sss_required_and_obsolete_k32steady_rejected(self):
+        def _rewrite_manifest(pkg: Path, mani: dict) -> None:
+            mani_bytes = json.dumps(mani, indent=2).encode("utf-8")
+            (pkg / "manifest.json").write_bytes(mani_bytes)
+            idx_mpk = {k: mani[k] for k in ("schema", "target", "layout_version", "wave_size", "layout_push_bytes", "mesa_commit", "patch_version")}
+            idx_mpk["manifest_hash"] = fnv(mani_bytes)
+            idx_mpk["records"] = {
+                k: {f: r[f] for f in ("spv_hash", "code_hash", "workgroup", "layout", "record")}
+                for k, r in mani["records"].items()
+            }
+            (pkg / "manifest.msgpack").write_bytes(msgpack(idx_mpk))
+
+        for missing in ("enc0_attr_f_k32sss_lt.spv", "d3d_enc0_attr_f_k32sss_lt.spv"):
+            with tempfile.TemporaryDirectory() as tmp:
+                stage = _build_valid_stage(Path(tmp))
+                spv_path = stage / "OtterRR" / "shaders" / missing
+                spv_hash = f"{fnv(spv_path.read_bytes()):016x}"
+                spv_path.unlink()
+                for tgt in package_release.ACO_TARGETS:
+                    pkg = stage / "OtterRR" / "aco" / tgt / "openrr-d3d12-v1"
+                    mani = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
+                    row = mani["records"].pop(spv_hash)
+                    (pkg / row["record"]).unlink()
+                    _rewrite_manifest(pkg, mani)
+                with self.subTest(missing_spv=missing), self.assertRaisesRegex(RuntimeError, f"K32\\+SSS flag requires {missing}"):
+                    package_release.validate_stage(stage)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = _build_valid_stage(Path(tmp))
+            spv_path = stage / "OtterRR" / "shaders" / "d3d_enc0_attr_f_k32sss_lt.spv"
+            spv_hash = f"{fnv(spv_path.read_bytes()):016x}"
+            pkg = stage / "OtterRR" / "aco" / "gfx1201" / "openrr-d3d12-v1"
+            mani = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
+            row = mani["records"].pop(spv_hash)
+            (pkg / row["record"]).unlink()
+            _rewrite_manifest(pkg, mani)
+            with self.assertRaisesRegex(RuntimeError, r"ACO manifest SPV hash coverage mismatch|Missing required K32\+SSS ACO record"):
+                package_release.validate_stage(stage)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = _build_valid_stage(Path(tmp))
+            (stage / "OtterRR" / "shaders" / "enc0_attr_f_k32steady_lt.spv").write_bytes(b"\x03\x02\x23\x07" + b"\x00" * 16)
+            with self.assertRaisesRegex(RuntimeError, "Obsolete k32steady shader"):
+                package_release.validate_stage(stage)
 
     def test_default_archive_name_drops_optiscaler_suffix(self):
         with tempfile.TemporaryDirectory() as tmp:

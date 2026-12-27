@@ -191,10 +191,13 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
     expected_gfx11_spv_names = {
         p.name
         for p in spvs
-        if "_k32steady_" not in p.name
+        if "_k32sss_" not in p.name
         and "_hfa_relu_" not in p.name
         and not (p.name.startswith("enc0_stage_32_64_") and p.name.endswith("_relu_lt.spv"))
     }
+    obsolete_spvs = sorted(p.name for p in spvs + gfx11_spvs if "_k32steady_" in p.name)
+    if obsolete_spvs:
+        raise RuntimeError(f"Obsolete k32steady shader must not be packaged: {obsolete_spvs}")
     if expected_gfx11_spv_names != {p.name for p in gfx11_spvs}:
         raise RuntimeError("Shader filename set mismatch between shaders/ (non-RDNA4-only) and shaders-gfx11/")
     for p in spvs:
@@ -222,6 +225,8 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
         expected.add(mani_json.relative_to(stage).as_posix())
         expected.add(mani_mpk.relative_to(stage).as_posix())
         for row in records.values():
+            if "_k32steady_" in row.get("spv", ""):
+                raise RuntimeError(f"Obsolete k32steady ACO record must not be packaged for {target}: {row['spv']}")
             rec_file = _require_exact_child(pkg_dir, row["record"], expect_dir=False, dir_cache=dir_cache)
             nrp_checks.append((rec_file, row["record_sha256"]))
             expected.add(rec_file.relative_to(stage).as_posix())
@@ -357,6 +362,16 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
         diff_base = prefetched[diff][64:96]  # OnrwDiffHeader::base_payload_sha256
         if not any(model_base) or model_base != diff_base:
             raise RuntimeError(f"Missing or mismatched base_payload_sha256: {vf} and {diff}")
+        v2_flags = struct.unpack_from("<I", vbytes, 12)[0]
+        if (v2_flags & 0x20) != 0 and (v2_flags & 0x80) != 0:
+            for req_name in ("enc0_attr_f_k32sss_lt.spv", "d3d_enc0_attr_f_k32sss_lt.spv"):
+                req_path = shaders_dir / req_name
+                if req_path not in prefetched:
+                    raise RuntimeError(f"ONRV2C1 K32+SSS flag requires {req_name} in shaders/")
+                req_hash = _fnv64_hex(prefetched[req_path])
+                for tgt_name, _, key_set in manifest_record_keys:
+                    if req_hash not in key_set:
+                        raise RuntimeError(f"Missing required K32+SSS ACO record for {req_name} ({req_hash}) in {tgt_name}")
         prefetched[vf] = vbytes
         expected.add(vf.relative_to(stage).as_posix())
 

@@ -756,7 +756,7 @@ bool slim_spvs_present(const std::wstring& shader_dir) {
     return true;
 }
 
-bool v2_spvs_present(const std::wstring& shader_dir, bool gfx11) {
+bool v2_spvs_present(const std::wstring& shader_dir, bool gfx11, const std::wstring& v2_c1_path = {}) {
     static const char* kV2Spvs[] = {
         "enc_slim_1p_4w_shqk_lt.spv",
         "dec_slim_1p_4w_nolf_shqk_lt.spv",
@@ -777,7 +777,15 @@ bool v2_spvs_present(const std::wstring& shader_dir, bool gfx11) {
     for (const char* f : kV2Spvs) {
         if (!std::filesystem::is_regular_file(dir / f, ec)) return false;
     }
-    if (!gfx11 && !std::filesystem::is_regular_file(dir / "enc0_attr_f_k32steady_lt.spv", ec)) return false;
+    if (!gfx11 && !v2_c1_path.empty()) {
+        uint16_t hid = 0u;
+        uint32_t flags = 0u;
+        const bool need_k32_sss = probe_onrv2c1_dec0_hid(v2_c1_path, hid, &flags) &&
+                                  ((flags & kV2FlagK32Steady) != 0u) && ((flags & kV2FlagK32Sss) != 0u);
+        if (need_k32_sss &&
+            (!std::filesystem::is_regular_file(dir / "enc0_attr_f_k32sss_lt.spv", ec) ||
+             !std::filesystem::is_regular_file(dir / "d3d_enc0_attr_f_k32sss_lt.spv", ec))) return false;
+    }
     return true;
 }
 
@@ -928,7 +936,7 @@ void build_network(Ctx* c) {
                         (std::filesystem::path(c->data_dir) / L"patches" / L"v2.onrv2c1").wstring();
                     const std::wstring bundled_v2_diff =
                         (std::filesystem::path(c->data_dir) / L"patches" / L"v2.onrwdiff").wstring();
-                    if (!v2_spvs_present(c->shader_dir, c->gfx11_shaders)) {
+                    if (!v2_spvs_present(c->shader_dir, c->gfx11_shaders, env_v2 ? std::wstring{} : bundled_v2)) {
                         v2_fail_reason = "v2 shaders missing";
                         g_log("preset v2_experimental unavailable (v2 shaders missing); falling back");
                     } else if (!env_v2 && (!std::filesystem::is_regular_file(bundled_v2, v2_ec) ||
@@ -2020,7 +2028,7 @@ void log_vram(Ctx* c);
 // uploads) and sized; idle() makes sure nothing of ours still runs before buffers change. Whether the network runs.
 template <class F>
 bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = false, DfnEdit planned_edit = DfnEdit::none,
-                     bool tight_rgba16f_out = false) {
+                     bool tight_rgba16f_out = false, bool has_sss = false) {
     if (c->state != ONR_RR_STATE_FAILED && c->built && !c->engine_ready) {
         c->engine.set_diag_log_cb([](const char* msg) { g_log("%s", msg); });
         {
@@ -2140,7 +2148,7 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
         }
     }
     if (network) {
-        if (has_opt_attr) c->engine.note_wide_attr();
+        if (has_opt_attr || has_sss) c->engine.note_wide_attr(has_sss && !has_opt_attr);
         c->engine.set_planned_edit(planned_edit);
     }
     if (network && (c->engine.render().x != render.x || c->engine.render().y != render.y || c->engine.output().x != c->out_size.x ||
@@ -2205,7 +2213,8 @@ int32_t enqueue(Ctx* c, Job& j, ID3D12CommandQueue* q, uint32_t* exported = null
     j.input->import(c->dev, c->fn, c->d3d);
     j.output->import(c->dev, c->fn, c->d3d);
     // nothing of ours may run while the buffers change
-    const bool has_opt_attr = j.in[G_SSS].present || j.in[G_RESP].present || j.in[G_CBT].present || j.in[G_DOF].present;
+    const bool has_non_sss_opt_attr = j.in[G_RESP].present || j.in[G_CBT].present || j.in[G_DOF].present;
+    const bool has_sss = j.in[G_SSS].present;
     const DfnEdit planned_edit = (exported && j.edit != ONR_RR_EDIT_OFF && j.image)
                                      ? (j.edit == ONR_RR_EDIT_LOOP ? DfnEdit::loop : DfnEdit::display)
                                      : DfnEdit::none;
@@ -2215,7 +2224,7 @@ int32_t enqueue(Ctx* c, Job& j, ID3D12CommandQueue* q, uint32_t* exported = null
     }
     const bool network = prepare_network(c, c->dev, render, [&] {
         for (int k = 0; k < kSlots; ++k) retire_slot(c, k);
-    }, has_opt_attr, planned_edit, is_tight_rgba16f_output(c, j));
+    }, has_non_sss_opt_attr, planned_edit, is_tight_rgba16f_output(c, j), has_sss);
 
     const bool split = network && exported && j.edit != ONR_RR_EDIT_OFF && j.image;
     if (split) {
@@ -4180,12 +4189,13 @@ int32_t record_d3d12_frame(void* ctx, const OnrRrFrame* f, void* list, uint32_t 
                   static_cast<unsigned long long>(j->seq), static_cast<void*>(cl), int(c->built.load()), int(c->engine_ready));
             g_log.flush();
         }
-        const bool has_opt_attr = j->in[G_SSS].present || j->in[G_RESP].present || j->in[G_CBT].present || j->in[G_DOF].present;
+        const bool has_non_sss_opt_attr = j->in[G_RESP].present || j->in[G_CBT].present || j->in[G_DOF].present;
+        const bool has_sss = j->in[G_SSS].present;
         const DfnEdit planned_edit = (was_ready && image && (edit == ONR_RR_EDIT_LOOP || edit == ONR_RR_EDIT_DISPLAY))
                                          ? (edit == ONR_RR_EDIT_LOOP ? DfnEdit::loop : DfnEdit::display)
                                          : DfnEdit::none;
         if (c->engine_ready && c->engine.display_history() && planned_edit != DfnEdit::display) c->engine.drop_display_history();
-        const bool network = prepare_network(c, d, render, [] {}, has_opt_attr, planned_edit, is_tight_rgba16f_output(c, *j));
+        const bool network = prepare_network(c, d, render, [] {}, has_non_sss_opt_attr, planned_edit, is_tight_rgba16f_output(c, *j), has_sss);
 #ifdef ONR_RR_STATIC
         trace = trace || (network && !was_ready && openrr::pe::d3d12_diagnostics_enabled());
 #endif
@@ -4915,8 +4925,9 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
         if (int32_t rc = plan_job(c, f, j, nullptr, in_bytes, out_bytes)) return rc;
         I2 render{int32_t(j->f.render_width), int32_t(j->f.render_height)};
         // buffers replaced here outlive the recordings that use them (the device's grave), so nothing waits
-        const bool has_opt_attr = j->in[G_SSS].present || j->in[G_RESP].present || j->in[G_CBT].present || j->in[G_DOF].present;
-        const bool network = prepare_network(c, d, render, [] {}, has_opt_attr, DfnEdit::none, is_tight_rgba16f_output(c, *j));
+        const bool has_non_sss_opt_attr = j->in[G_RESP].present || j->in[G_CBT].present || j->in[G_DOF].present;
+        const bool has_sss = j->in[G_SSS].present;
+        const bool network = prepare_network(c, d, render, [] {}, has_non_sss_opt_attr, DfnEdit::none, is_tight_rgba16f_output(c, *j), has_sss);
         // vinput and voutput are allocated on demand below only when a texture is not read/written directly.
         (void)in_bytes;
         d.sweep_retired();

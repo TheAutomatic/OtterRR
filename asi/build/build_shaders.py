@@ -148,9 +148,14 @@ def main():
                 lite_spv("d3d_enc0_attr_f", src, ["-DD3D_GUIDES=1", "-DENC_F32=1"] + ltd)
                 lite_spv("d3d_enc0_attr_f_w", src, ["-DD3D_GUIDES=1", "-DENC_F32=1", "-DATTR_WIDE=1"] + ltd)
                 if not gfx11:
-                    ltd_k32s = [d for d in ltd if d != "-DLT_ATTR_K32=1"] + ["-DLT_ATTR_K32_STEADY=1", "-DLT_ATTR_NODS2=1", "-DLT_ATTR_HID1=1"]
-                    lite_spv("enc0_attr_f_k32steady", src, ["-DENC_F32=1"] + ltd_k32s)
-                    lite_spv("d3d_enc0_attr_f_k32steady", src, ["-DD3D_GUIDES=1", "-DENC_F32=1"] + ltd_k32s)
+                    ltd_k32sss = [d for d in ltd if d != "-DLT_ATTR_K32=1"] + [
+                        "-DLT_ATTR_K32_STEADY=1",
+                        "-DLT_ATTR_NODS2=1",
+                        "-DLT_ATTR_HID1=1",
+                        "-DLT_ATTR_K32_SSS=1",
+                    ]
+                    lite_spv("enc0_attr_f_k32sss", src, ["-DENC_F32=1"] + ltd_k32sss)
+                    lite_spv("d3d_enc0_attr_f_k32sss", src, ["-DD3D_GUIDES=1", "-DENC_F32=1"] + ltd_k32sss)
             elif name in ("dfn_export", "dfn_import", "pooled_history2"):
                 lite_spv(name, src, ltd)
             elif name in ("downsample", "downsample_tl"):
