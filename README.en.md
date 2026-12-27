@@ -20,7 +20,7 @@
 
 Derived from **[OpenRR](https://github.com/OpenNeuralRendering/OpenRR)** by [Matheus Ferreira (`@MatheusFerreiraS`)](https://github.com/MatheusFerreiraS), **OtterRR** builds upon its baseline Ray Reconstruction implementation with extensively rewritten and custom-built GPU compute kernels, low-level operator tuning, an RDNA 4 offline ACO & native FP8 acceleration pipeline, and the v2.0 high-speed inference architecture—packaged as a native `.asi` plugin for **[OptiScaler](https://github.com/optiscaler/OptiScaler)** (ready out of the box with **[RedOtter](https://github.com/TheAutomatic/dlss-5-amd-project)**).
 
-**The v2.0 series (currently `v2.0.1`)** is crafted around real-world ray-traced gaming on AMD GPUs: pair **`Fidelity (Best Quality)`** mode—reproducing model output beyond stock hardware precision—with **accelerated presets** spanning an NVIDIA-equivalent precision baseline (`Full`) and multiple high-speed tiers for fast, low-VRAM high-refresh gaming.
+**The v2.1 series (currently `v2.1.0`)** is crafted around real-world ray-traced gaming on AMD GPUs: pair **`Fidelity (Best Quality)`** mode—reproducing model output beyond stock hardware precision—with **accelerated presets** spanning an NVIDIA-equivalent precision baseline (`Full`) and multiple high-speed tiers for fast, low-VRAM high-refresh gaming.
 
 **Quick Links**: [1. Key Highlights](#1-key-highlights) · **[2. ⚡ Installation & Upgrade](#2--installation--upgrade)** · [3. Presets & Performance Overview](#3-presets--performance-overview) · [4. FAQ & Troubleshooting](#4-faq--troubleshooting) · [5. Building from Source](#5-building-from-source) · [License](#license)
 
@@ -48,7 +48,7 @@ Derived from **[OpenRR](https://github.com/OpenNeuralRendering/OpenRR)** by [Mat
 
 - **Supported GPUs**:
   - **AMD Radeon RX 9000 series (RDNA 4)**: Full primary support with native RDNA 4 FP8 hardware acceleration and offline ACO pipelines across all 7 presets.
-  - **AMD Radeon RX 7000 series / 780M / 800M (RDNA 3 / 3.5)**: Automatically selects the dedicated `shaders-gfx11/` (FP16 WMMA) pipeline path and now supports all 7 presets (including 4-Dec HeadFA, L1 Slim, and `v2.0`; only `v2.0` skips the RDNA 4 FP8-specific `k32steady` path).
+  - **AMD Radeon RX 7000 series / 780M / 800M (RDNA 3 / 3.5)**: Automatically selects the dedicated `shaders-gfx11/` (FP16 WMMA) pipeline path and now supports all 7 presets (including 4-Dec HeadFA, L1 Slim, and `v2.1`; only `v2.1` skips the RDNA 4 FP8-specific `k32sss` path).
 - **Supported Operating Systems** (single unified archive):
   - **Windows x64**: Recent AMD Adrenalin driver with Vulkan 1.3 and D3D12 Direct / native Vulkan support.
   - **Linux / SteamOS (Wine / Proton)**: Runs directly on system **Mesa RADV >= 26.2.8** (verified on **26.2.8** and **26.3.0**)—no custom driver builds or wrapper scripts needed.
@@ -62,7 +62,7 @@ Use the **[RedOtter (`dlss-5-amd-project`)](https://github.com/TheAutomatic/dlss
 ### 2.3 Option 2: Manual Archive Installation (Unified Windows & Linux Package)
 
 1. Make sure official **OptiScaler Nightly (v0.10+)** is installed in your game directory (the folder containing the game `.exe`, `dxgi.dll`, and `OptiScaler.ini`).
-2. Extract `OtterRR-v2.0.1.zip` directly into the game root directory and verify the folder layout:
+2. Extract `OtterRR-v2.1.0.zip` directly into the game root directory and verify the folder layout:
 
 ```text
 <Game Root Directory> (folder containing the game .exe and OptiScaler.ini)
@@ -96,7 +96,7 @@ LoadAsiPlugins=true
 <details>
 <summary>Expand: Upgrading from Older Releases & Verifying <code>SHA256SUMS.txt</code></summary>
 
-- **Upgrading from `v1.0.x`**: v2.0 standardized patch filenames and shader manifests. Before extracting v2.0.1, **empty your existing `OtterRR/patches/`, `OtterRR/shaders/`, `OtterRR/shaders-gfx11/`, and `OtterRR/aco/` folders** so older `v1.0.x` patch filenames or stale shaders do not remain mixed in. Your existing `OtterRR.ini` can be kept as-is.
+- **Upgrading from `v1.0.x` / `v2.0.x`**: v2.1 updates the `v2.1` preset weights and removes obsolete `k32steady` shaders. Before extracting v2.1.0, **empty your existing `OtterRR/patches/`, `OtterRR/shaders/`, `OtterRR/shaders-gfx11/`, and `OtterRR/aco/` folders** so older patch filenames or stale shaders do not remain mixed in. Your existing `OtterRR.ini` can be kept as-is.
 - **Upgrading from `v0.1.x` (`openrr-amd.asi`)**: **Delete** legacy `OptiScaler/plugins/openrr-amd.asi`, the `openrr-amd/` folder, and any leftover `openrr-ngx-host.dll` (plus any manual `[Libraries] NvngxPath` override in `OptiScaler.ini`) to avoid duplicate plugin loading. Legacy `openrr-amd.ini` settings migrate automatically on first save.
 - **Verifying Archive Integrity (`SHA256SUMS.txt`)**:
   - **Linux / WSL**: `sha256sum -c SHA256SUMS.txt`
@@ -110,7 +110,7 @@ LoadAsiPlugins=true
 
 ### 3.1 In-Game Preset Dropdown & INI Mapping
 
-Press `Insert` in-game to open OptiScaler -> **`PLUGINS -> OtterRR`** and choose directly from the **preset dropdown** to apply immediately without restarting (click `Re-init Upscaler` after changing backend or depth type): by default it lists `Full`, `Balanced` *(Default)*, `Ultra Performance`, and `v2.0 (Not Recommended)`; enable **`More Presets`** to reveal the remaining tiers.
+Press `Insert` in-game to open OptiScaler -> **`PLUGINS -> OtterRR`** and choose directly from the **preset dropdown** to apply immediately without restarting (click `Re-init Upscaler` after changing backend or depth type): by default it lists `Full`, `Balanced` *(Default)*, `Ultra Performance`, and `v2.1 (Not Recommended)`; enable **`More Presets`** to reveal the remaining tiers.
 
 You can also edit `[OtterRR]` in [OtterRR.ini](asi/OtterRR.ini) (~0.5 s auto hot-reload; other than `Mode = fidelity` for best quality, all 6 presets below pair `Mode = standard` with the corresponding `Preset` in INI):
 
@@ -122,7 +122,7 @@ You can also edit `[OtterRR]` in [OtterRR.ini](asi/OtterRR.ini) (~0.5 s auto hot
 | **Balanced** *(Default)* | `Preset = balanced` | Recommended default balancing high FPS, low VRAM, and visual stability |
 | **Performance** | `Preset = performance` | Further speedup, tying RTX 5070 at 4K Quality |
 | **Ultra Performance** | `Preset = ultra_performance` | High-speed, low-VRAM preset staying under 8 ms at 4K Quality |
-| **v2.0 (Not Recommended)** | `Preset = v2.0` | Experimental speed-focused tier with noticeably lower visual quality than Ultra Performance; not recommended for daily use |
+| **v2.1 (Not Recommended)** | `Preset = v2.1` | Experimental speed-focused tier with noticeably lower visual quality than Ultra Performance; not recommended for daily use |
 
 ### 3.2 RX 9070 XT Performance, VRAM & Quality Overview (240-Frame Thermal Steady State)
 
@@ -201,7 +201,7 @@ Install `x86_64-w64-mingw32-g++`, `python3`, and `glslangValidator`, then run:
 bash asi/build/build_asi.sh
 ```
 
-Staged build artifacts are placed in `build/asi/stage/` (split debug symbols at `build/asi/OtterRR.debug`, unit tests at `build/asi/test_asi_units.exe`). When both offline ACO targets (`gfx1201` / `gfx1200`) are present or `OPENRR_PACKAGE_ZIP=1` is set, the build validates the stage tree and emits `dist/OtterRR-v<version>.zip` (currently `OtterRR-v2.0.1.zip`; or run `python asi/build/package_release.py` directly). See [`asi/build/mesa/README.md`](asi/build/mesa/README.md) for offline ACO record generation and [`.github/workflows/package.yml`](.github/workflows/package.yml) for CI packaging.
+Staged build artifacts are placed in `build/asi/stage/` (split debug symbols at `build/asi/OtterRR.debug`, unit tests at `build/asi/test_asi_units.exe`). When both offline ACO targets (`gfx1201` / `gfx1200`) are present or `OPENRR_PACKAGE_ZIP=1` is set, the build validates the stage tree and emits `dist/OtterRR-v<version>.zip` (currently `OtterRR-v2.1.0.zip`; or run `python asi/build/package_release.py` directly). See [`asi/build/mesa/README.md`](asi/build/mesa/README.md) for offline ACO record generation and [`.github/workflows/package.yml`](.github/workflows/package.yml) for CI packaging.
 
 > **Hardware Validation Scope**: Runtime hardware validation is performed on AMD Radeon RX 9070 XT (RDNA 4, `gfx1201`); RDNA 3 (`gfx1103`, AMD Radeon 780M) is hardware-verified across all 7 presets on D3D12 plus Vulkan spot-checks (no fallbacks, `direct_guides=1 direct_output=1 sampler=1`), and `gfx1200` offline ACO records are verified via offline builds and static gates. Tested games include *Cyberpunk 2077*, *Portal with RTX*, *Resident Evil Requiem (`re9.exe`)*, *007 First Light*, *Phantom Blade Zero*, and *Indiana Jones and the Great Circle* (Vulkan).
 

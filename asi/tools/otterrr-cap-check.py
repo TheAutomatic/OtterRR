@@ -64,7 +64,7 @@ def preset_name(p: int) -> str:
         2: "Balanced",
         3: "Performance",
         4: "Ultra Performance",
-        5: "v2.0 (Exp)",
+        5: "v2.1 (Exp)",
     }.get(p, "Unknown")
 
 

@@ -20,7 +20,7 @@
 
 本项目衍生自 [Matheus Ferreira (`@MatheusFerreiraS`)](https://github.com/MatheusFerreiraS) 的 **[OpenRR](https://github.com/OpenNeuralRendering/OpenRR)**，在其基础光线重建网络实现之上，深度重构并新增定制了大量 GPU 计算内核，完成了底层算子调优、RDNA 4 离线 ACO 与原生 FP8 硬件加速管线及 v2.0 高速推理架构，并封装为面向 **[OptiScaler](https://github.com/optiscaler/OptiScaler)** 的原生 `.asi` 插件（配套 **[RedOtter](https://github.com/TheAutomatic/dlss-5-amd-project)** 生态开箱即用）。
 
-**v2.0 系列（当前版本 `v2.0.1`）** 围绕 AMD 显卡的实际光追游戏体验全面打磨：既提供以超越原厂硬件精度还原模型效果的 **`Fidelity (Best Quality)` 高保真模式**，也提供涵盖 NVIDIA 同款运算精度基线（`Full`）与多级高速预设的**加速模式**，兼顾高规格画面还原度与轻快省显存的高帧体验。
+**v2.1 系列（当前版本 `v2.1.0`）** 围绕 AMD 显卡的实际光追游戏体验全面打磨：既提供以超越原厂硬件精度还原模型效果的 **`Fidelity (Best Quality)` 高保真模式**，也提供涵盖 NVIDIA 同款运算精度基线（`Full`）与多级高速预设的**加速模式**，兼顾高规格画面还原度与轻快省显存的高帧体验。
 
 **快速导航**：[1. 核心亮点](#1-核心亮点) · **[2. ⚡ 安装与升级](#2--安装与升级)** · [3. 预设档位与性能速查](#3-预设档位与性能速查) · [4. 常见问题与排查](#4-常见问题与排查) · [5. 从源码构建](#5-从源码构建) · [许可证](#许可证)
 
@@ -48,7 +48,7 @@
 
 - **支持显卡**：
   - **AMD Radeon RX 9000 系列（RDNA 4）**：主力完整支持，启用 RDNA 4 原生 FP8 硬件加速与离线 ACO 优化管线，支持全部 7 个预设档位。
-  - **AMD Radeon RX 7000 系列 / 780M / 800M 等（RDNA 3 / 3.5）**：运行时自动切换至独立的 `shaders-gfx11/`（FP16 WMMA）管线路径，现已支持全部 7 个预设档位（含 4-Dec HeadFA、L1 Slim 与 `v2.0`；仅 `v2.0` 跳过 RDNA 4 FP8 专属 `k32steady` 路径）。
+  - **AMD Radeon RX 7000 系列 / 780M / 800M 等（RDNA 3 / 3.5）**：运行时自动切换至独立的 `shaders-gfx11/`（FP16 WMMA）管线路径，现已支持全部 7 个预设档位（含 4-Dec HeadFA、L1 Slim 与 `v2.1`；仅 `v2.1` 跳过 RDNA 4 FP8 专属 `k32sss` 路径）。
 - **支持操作系统**（同一份通用压缩包）：
   - **Windows x64**：需近期 AMD Adrenalin 驱动（支持 Vulkan 1.3 与 D3D12 直通 / 原生 Vulkan）。
   - **Linux / SteamOS（Wine / Proton）**：系统安装 **Mesa RADV >= 26.2.8**（实测 **26.2.8** 及 **26.3.0** 可用）即可直接运行，无需替换系统驱动或配置启动包装脚本。
@@ -62,7 +62,7 @@
 ### 2.3 方式二：手动解压安装（Windows & Linux 通用包）
 
 1. 确保游戏目录（游戏 `.exe` 所在目录）已部署好官方 **OptiScaler Nightly（v0.10+）**（目录内有 `dxgi.dll` 等代理 DLL 与 `OptiScaler.ini`）。
-2. 将 `OtterRR-v2.0.1.zip` 直接解压到游戏根目录，确认文件结构如下：
+2. 将 `OtterRR-v2.1.0.zip` 直接解压到游戏根目录，确认文件结构如下：
 
 ```text
 <游戏根目录>（即游戏 .exe 与 OptiScaler.ini 所在目录）
@@ -96,7 +96,7 @@ LoadAsiPlugins=true
 <details>
 <summary>展开查看：从旧版升级注意事项与 <code>SHA256SUMS.txt</code> 完整性校验</summary>
 
-- **从 `v1.0.x` 升级**：v2.0 已统一补丁命名与着色器清单。解压覆盖前，请**先清空旧的 `OtterRR/patches/`、`OtterRR/shaders/`、`OtterRR/shaders-gfx11/` 与 `OtterRR/aco/` 文件夹**再解压 v2.0.1，避免旧版命名补丁或旧着色器混留；原有的 `OtterRR.ini` 可直接保留。
+- **从 `v1.0.x` / `v2.0.x` 升级**：v2.1 已更新 `v2.1` 预设权重并移除旧版 `k32steady` 着色器。解压覆盖前，请**先清空旧的 `OtterRR/patches/`、`OtterRR/shaders/`、`OtterRR/shaders-gfx11/` 与 `OtterRR/aco/` 文件夹**再解压 v2.1.0，避免旧版命名补丁或旧着色器混留；原有的 `OtterRR.ini` 可直接保留。
 - **从 `v0.1.x`（`openrr-amd.asi`）升级**：请**务必删除**旧版 `OptiScaler/plugins/openrr-amd.asi`、`openrr-amd/` 文件夹及早期遗留的 `openrr-ngx-host.dll`（并清理 `OptiScaler.ini` 中手动填写的 `[Libraries] NvngxPath`），防止新旧插件重复加载；旧 `openrr-amd.ini` 会自动兼容读取并在首次保存时迁移。
 - **校验发布包完整性（`SHA256SUMS.txt`）**：
   - **Linux / WSL**：`sha256sum -c SHA256SUMS.txt`
@@ -110,7 +110,7 @@ LoadAsiPlugins=true
 
 ### 3.1 游戏内预设下拉菜单与 INI 配置说明
 
-进游戏后按 `Insert` 打开 OptiScaler 菜单 → **`PLUGINS -> OtterRR`**，在**预设下拉框**中选择即自动免重启生效（切换后端或深度类型时点击 `Re-init Upscaler`）：默认展示 `Full`、`Balanced`（默认）、`Ultra Performance`、`v2.0（仅实验）`（英文：`v2.0 (Not Recommended)`）四个常用档位；勾选下方的 **`More Presets`（更多预设）** 可展开其余档位。
+进游戏后按 `Insert` 打开 OptiScaler 菜单 → **`PLUGINS -> OtterRR`**，在**预设下拉框**中选择即自动免重启生效（切换后端或深度类型时点击 `Re-init Upscaler`）：默认展示 `Full`、`Balanced`（默认）、`Ultra Performance`、`v2.1（仅实验）`（英文：`v2.1 (Not Recommended)`）四个常用档位；勾选下方的 **`More Presets`（更多预设）** 可展开其余档位。
 
 也可直接编辑 [OtterRR.ini](asi/OtterRR.ini) 的 `[OtterRR]` 节（约 0.5 秒自动热重载；除高保真设 `Mode = fidelity` 外，其余 6 档在 INI 中均为 `Mode = standard` 搭配对应 `Preset`）：
 
@@ -122,7 +122,7 @@ LoadAsiPlugins=true
 | **平衡** (`Balanced`，默认) | `Preset = balanced` | 默认推荐，兼顾高帧率、低显存与画面稳定性 |
 | **性能** (`Performance`) | `Preset = performance` | 进一步提速，4K 质量档耗时与 RTX 5070 基本持平 |
 | **超性能** (`Ultra Performance`) | `Preset = ultra_performance` | 高速低显存档，4K 质量档稳态落在 8 ms 以内 |
-| **v2.0（仅实验）** (`v2.0 (Not Recommended)`) | `Preset = v2.0` | 实验性极限提速档，画质明显低于超性能，不推荐日常使用 |
+| **v2.1（仅实验）** (`v2.1 (Not Recommended)`) | `Preset = v2.1` | 实验性极限提速档，画质明显低于超性能，不推荐日常使用 |
 
 ### 3.2 RX 9070 XT 性能、显存与画质速查（240 帧热稳态）
 
@@ -201,7 +201,7 @@ LoadAsiPlugins=true
 bash asi/build/build_asi.sh
 ```
 
-编译打包目录生成于 `build/asi/stage/`（分离调试符号位于 `build/asi/OtterRR.debug`，自检单测位于 `build/asi/test_asi_units.exe`）。当双目标（`gfx1201` / `gfx1200`）离线 ACO 记录就绪或指定 `OPENRR_PACKAGE_ZIP=1` 时，自动校验目录结构并在 `dist/` 下生成 `OtterRR-v<version>.zip`（当前为 `OtterRR-v2.0.1.zip`，也可运行 `python asi/build/package_release.py`）。离线 ACO 构建说明见 [`asi/build/mesa/README.md`](asi/build/mesa/README.md)，GitHub Actions 流程见 [`.github/workflows/package.yml`](.github/workflows/package.yml)。
+编译打包目录生成于 `build/asi/stage/`（分离调试符号位于 `build/asi/OtterRR.debug`，自检单测位于 `build/asi/test_asi_units.exe`）。当双目标（`gfx1201` / `gfx1200`）离线 ACO 记录就绪或指定 `OPENRR_PACKAGE_ZIP=1` 时，自动校验目录结构并在 `dist/` 下生成 `OtterRR-v<version>.zip`（当前为 `OtterRR-v2.1.0.zip`，也可运行 `python asi/build/package_release.py`）。离线 ACO 构建说明见 [`asi/build/mesa/README.md`](asi/build/mesa/README.md)，GitHub Actions 流程见 [`.github/workflows/package.yml`](.github/workflows/package.yml)。
 
 > **硬件验证与支持说明**：运行期实机闭环测试基于 AMD Radeon RX 9070 XT（RDNA 4，`gfx1201`），RDNA 3（`gfx1103`，AMD Radeon 780M）已完成全 7 档 D3D12 及 Vulkan 抽查实机验证（无回退、`direct_guides=1 direct_output=1 sampler=1`），`gfx1200` 离线 ACO 记录通过离线构建与静态门禁校验。已实测游戏包括《赛博朋克 2077》《传送门 RTX》《生化危机 9 (`re9.exe`)》《007 First Light》《影之刃零》《夺宝奇兵：古老之圈 (Vulkan)》等。
 

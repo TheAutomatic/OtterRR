@@ -66,8 +66,8 @@ extern "C" {
 #define ONR_RR_ABI_VERSION_4 4
 #define ONR_RR_ABI_VERSION_5 5
 
-#define ONR_RR_RUNTIME_VERSION "2.0.7"
-#define ONR_RR_RUNTIME_VERSION_RC 2, 0, 7, 0
+#define ONR_RR_RUNTIME_VERSION "2.1.0"
+#define ONR_RR_RUNTIME_VERSION_RC 2, 1, 0, 0
 
 enum OnrRrResult {
     ONR_RR_OK = 0,
@@ -91,7 +91,7 @@ enum OnrRrPreset {
     ONR_RR_PRESET_BALANCED = 2,          // Balanced (Default): balanced.onrwdiff + 4-Dec HeadFA + Mode 5 L4+L5 (fail-closed to Full)
     ONR_RR_PRESET_PERFORMANCE = 3,       // Performance: performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (fail-closed to Full)
     ONR_RR_PRESET_ULTRA_PERFORMANCE = 4, // Ultra Performance: ultra_perf.onrslim1 + performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (compat fallback: ultra_perf_compat.onrwdiff if L1 Slim unavailable)
-    ONR_RR_PRESET_V2_EXPERIMENTAL = 5,   // v2.0 (Not Recommended): bundled v2.onrv2c1 + v2.onrwdiff + Mode 5 L4+L5 on RDNA4 & RDNA3 shaders-gfx11 (fallback to Balanced/Full if unavailable)
+    ONR_RR_PRESET_V2_EXPERIMENTAL = 5,   // v2.1 (Not Recommended): bundled v2.onrv2c1 + v2.onrwdiff + Mode 5 L4+L5 on RDNA4 & RDNA3 shaders-gfx11 (fallback to Balanced/Full if unavailable)
 };
 
 enum OnrRrState {

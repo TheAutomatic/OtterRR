@@ -133,7 +133,7 @@ const char kDefaultIni[] =
     ";   balanced          = Recommended balance of quality & speed (+0 MB VRAM, default)\n"
     ";   performance       = Higher speedup (+22 MB VRAM)\n"
     ";   ultra_performance = Maximum speed & lower VRAM (L1 Slim; compat fallback if unavailable)\n"
-    ";   v2_experimental   = Experimental speed-focused OtterRR v2.0 model (not recommended for daily use; lower visual quality)\n"
+    ";   v2_experimental   = Experimental speed-focused OtterRR v2.1 model (not recommended for daily use; lower visual quality)\n"
     "Preset = balanced\n\n"
     "; Show additional presets (Fidelity, Quality, Performance) in the UI dropdown:\n"
     "MorePresets = false\n\n"
@@ -421,7 +421,7 @@ int performance_preset_level(const std::string& value) {
     if (p == "balanced" || p == "default" || p == "2") return 2;
     if (p == "performance" || p == "perf" || p == "3") return 3;
     if (p == "ultra_performance" || p == "ultra-performance" || p == "ultra" || p == "4") return 4;
-    if (p == "v2_experimental" || p == "v2-experimental" || p == "v2" || p == "v2.0" || p == "5") return 5;
+    if (p == "v2_experimental" || p == "v2-experimental" || p == "v2" || p == "v2.0" || p == "v2.1" || p == "5") return 5;
     return 2; // default: balanced
 }
 
