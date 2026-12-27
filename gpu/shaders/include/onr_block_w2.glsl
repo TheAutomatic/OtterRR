@@ -114,6 +114,9 @@ void main() {
     bool towna, townb;
     ivec2 tpa = token_pixel(int(ra + (ln & 15u)), win, towna), tpb = token_pixel(int(rb + (ln & 15u)), win, townb);
 #if DEC_UP
+// Channel-group-major U^T [C/8][4][16] uvec4: keeps exact 64*C halves (0 B extra LDS),
+// collapsing all UP4/XIN LDS accesses to a single base VGPR + immediate offsets.
+#define UP_LDS4_IDX(cg_, p_, q_) (((cg_) << 6) | ((p_) << 4) | (q_))
     // U^T [channels][16 low-res pixels] per PixelShuffle position = up_pos A^T + b, A^T straight from the planes below
     // (lane: pixel l % 16); subgroup w does positions 2 w, 2 w + 1 into the LDS [4][16][C], read by both
     {
@@ -141,7 +144,7 @@ void main() {
             coopMatLoad(w_, UP8_W, o_, WT8_LD(ENC_CP), ROW); MMA(u, w_, a0) coopMatLoad(w_, UP8_W, o_ + 1u * WT8_STEP, WT8_LD(ENC_CP), ROW); MMA(u, w_, a1) \
             coopMatLoad(w_, UP8_W, o_ + 2u * WT8_STEP, WT8_LD(ENC_CP), ROW); MMA(u, w_, a2) coopMatLoad(w_, UP8_W, o_ + 3u * WT8_STEP, WT8_LD(ENC_CP), ROW); MMA(u, w_, a3) \
             coopMatLoad(w_, UP8_W, o_ + 4u * WT8_STEP, WT8_LD(ENC_CP), ROW); MMA(u, w_, a4) coopMatLoad(w_, UP8_W, o_ + 5u * WT8_STEP, WT8_LD(ENC_CP), ROW); MMA(u, w_, a5) UP_K3_8(o_) \
-            ROWS8(h_, MH(u)) lds4[(((p) * 16u + (ln & 15u)) * ENC_C + (n) * 16u + 8u * hh) >> 3] = uvec4(packFloat2x16(f16vec2(h_[0], h_[1])), \
+            ROWS8(h_, MH(u)) lds4[UP_LDS4_IDX(2u * uint(n) + hh, (p), ln & 15u)] = uvec4(packFloat2x16(f16vec2(h_[0], h_[1])), \
                 packFloat2x16(f16vec2(h_[2], h_[3])), packFloat2x16(f16vec2(h_[4], h_[5])), packFloat2x16(f16vec2(h_[6], h_[7]))); }
 #else
         MB a0, a1, a2, a3, a4, a5;
@@ -159,7 +162,7 @@ void main() {
             coopMatLoad(w_, pc.up_w.v, o_, ENC_CP, ROW); MMA(u, w_, a0) coopMatLoad(w_, pc.up_w.v, o_ + 16u, ENC_CP, ROW); MMA(u, w_, a1) \
             coopMatLoad(w_, pc.up_w.v, o_ + 32u, ENC_CP, ROW); MMA(u, w_, a2) coopMatLoad(w_, pc.up_w.v, o_ + 48u, ENC_CP, ROW); MMA(u, w_, a3) \
             coopMatLoad(w_, pc.up_w.v, o_ + 64u, ENC_CP, ROW); MMA(u, w_, a4) coopMatLoad(w_, pc.up_w.v, o_ + 80u, ENC_CP, ROW); MMA(u, w_, a5) UP_K3(o_) \
-            ROWS8(h_, MH(u)) lds4[(((p) * 16u + (ln & 15u)) * ENC_C + (n) * 16u + 8u * hh) >> 3] = uvec4(packFloat2x16(f16vec2(h_[0], h_[1])), \
+            ROWS8(h_, MH(u)) lds4[UP_LDS4_IDX(2u * uint(n) + hh, (p), ln & 15u)] = uvec4(packFloat2x16(f16vec2(h_[0], h_[1])), \
                 packFloat2x16(f16vec2(h_[2], h_[3])), packFloat2x16(f16vec2(h_[4], h_[5])), packFloat2x16(f16vec2(h_[6], h_[7]))); }
 #endif
         uint p0 = 2u * w, p1 = p0 + 1u;
@@ -169,18 +172,19 @@ void main() {
 #if WT16_ACTIVE && defined(LT_UP8) && ENC_C == 64 && ENC_CP == 96
         // Four independent output rows per position. Interleave their six products
         // to separate dependent WMMAs without changing the K order of any sum.
+        uint u_w0_ = (hh << 6) | (w << 5) | (ln & 15u);
 #define UP4_INIT(p, n) QC8 r##n = QC8(bias_acc_t(pc.up_b, (p) * 64u + (n) * 16u));
 #define UP4_MMA(p, n, k) { QA8 wt; coopMatLoad(wt, UP8_W, ((p) * 64u + (n) * 16u) * 96u + (k) * 256u, 16u, ROW); \
             MMA(r##n, wt, a##k) }
 #define UP4_K(p, k) UP4_MMA(p, 0, k) UP4_MMA(p, 1, k) UP4_MMA(p, 2, k) UP4_MMA(p, 3, k)
-#define UP4_STORE(p, n) { ROWS8(h_, MH(r##n)) \
-            lds4[(((p) * 16u + (ln & 15u)) * 64u + (n) * 16u + 8u * hh) >> 3] = uvec4( \
+#define UP4_STORE(p_off, n) { ROWS8(h_, MH(r##n)) \
+            lds4[u_w0_ + (p_off) + (uint(n) << 7)] = uvec4( \
                 packFloat2x16(f16vec2(h_[0], h_[1])), packFloat2x16(f16vec2(h_[2], h_[3])), \
                 packFloat2x16(f16vec2(h_[4], h_[5])), packFloat2x16(f16vec2(h_[6], h_[7]))); }
-#define UP4(p) { UP4_INIT(p, 0) UP4_INIT(p, 1) UP4_INIT(p, 2) UP4_INIT(p, 3) \
+#define UP4(p, p_off) { UP4_INIT(p, 0) UP4_INIT(p, 1) UP4_INIT(p, 2) UP4_INIT(p, 3) \
             UP4_K(p, 0) UP4_K(p, 1) UP4_K(p, 2) UP4_K(p, 3) UP4_K(p, 4) UP4_K(p, 5) \
-            UP4_STORE(p, 0) UP4_STORE(p, 1) UP4_STORE(p, 2) UP4_STORE(p, 3) }
-        UP4(p0) UP4(p1)
+            UP4_STORE(p_off, 0) UP4_STORE(p_off, 1) UP4_STORE(p_off, 2) UP4_STORE(p_off, 3) }
+        UP4(p0, 0u) UP4(p1, 16u)
 #undef UP4
 #undef UP4_STORE
 #undef UP4_K
@@ -194,21 +198,24 @@ void main() {
     WG_SYNC();
     // x^T = fma(skip, s, U) per lane: the skip's record bytes as in XIN, U of the token (position, low-res pixel)
     float16_t sc = uint16BitsToFloat16(uint16_t(pc.s_skip));
+    uint u_ra_ = (hh << 6) | (((ln >> 3) & 1u) << 5) | ((ln & 1u) << 4) | (w << 3) | ((ln & 7u) >> 1);
 #define XIN2(xa, xb, tp, t0, pl) XT xa, xb; { ROWV(xa) ROWV(xb) uvec4 w_ = U32x4View(uint64_t(pc.x)).v[plane_index(tp, int(pl) * 32 + int(hh) * 16) >> 4]; \
-        uint t_ = (t0) + (ln & 15u), ua_ = (((((t_ >> 3) & 1u) << 1) + (t_ & 1u)) * 16u * ENC_C + (((t_ >> 4) << 2) + ((t_ & 7u) >> 1)) * ENC_C + (pl) * 32u + 8u * hh) >> 1; \
+        uint u_r_ = u_ra_ + ((t0) == ra ? 0u : 4u) + (pl) * 256u; \
+        uvec4 ua4_ = lds4[u_r_], ub4_ = lds4[u_r_ + 128u]; \
         [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
             f16vec2 a_ = unpackFloat2x16(e4m3_lo(w_[k_])), b_ = unpackFloat2x16(e4m3_hi(w_[k_])); \
-            f16vec2 ua = unpackFloat2x16(lds1[ua_ + uint(k_)]), ubv = unpackFloat2x16(lds1[ua_ + 8u + uint(k_)]); \
+            f16vec2 ua = unpackFloat2x16(ua4_[k_]), ubv = unpackFloat2x16(ub4_[k_]); \
             precise f16vec2 za = fma(a_, f16vec2(sc), ua), zb = fma(b_, f16vec2(sc), ubv); \
             RT(xa)[2 * k_] = za.x, RT(xa)[2 * k_ + 1] = za.y, RT(xb)[2 * k_] = zb.x, RT(xb)[2 * k_ + 1] = zb.y; } XROWSET(xa) XROWSET(xb) }
 #if FP8QV
 // the same read + skip fma, and the fma's fp16 result quantized once into the e4m3 B tiles the
 // heads' QV products read (the same values XOUTQ writes; RDNA4 only - gfx11 strips FP8QV)
 #define XINF(xa, xb, tp, t0, pl) MH xa, xb; { uvec4 w_ = U32x4View(uint64_t(pc.x)).v[plane_index(tp, int(pl) * 32 + int(hh) * 16) >> 4]; \
-        uint t_ = (t0) + (ln & 15u), ua_ = (((((t_ >> 3) & 1u) << 1) + (t_ & 1u)) * 16u * ENC_C + (((t_ >> 4) << 2) + ((t_ & 7u) >> 1)) * ENC_C + (pl) * 32u + 8u * hh) >> 1; \
+        uint u_r_ = u_ra_ + ((t0) == ra ? 0u : 4u) + (pl) * 256u; \
+        uvec4 ua4_ = lds4[u_r_], ub4_ = lds4[u_r_ + 128u]; \
         [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
             f16vec2 a_ = unpackFloat2x16(e4m3_lo(w_[k_])), b_ = unpackFloat2x16(e4m3_hi(w_[k_])); \
-            f16vec2 ua = unpackFloat2x16(lds1[ua_ + uint(k_)]), ubv = unpackFloat2x16(lds1[ua_ + 8u + uint(k_)]); \
+            f16vec2 ua = unpackFloat2x16(ua4_[k_]), ubv = unpackFloat2x16(ub4_[k_]); \
             precise f16vec2 za = fma(a_, f16vec2(sc), ua), zb = fma(b_, f16vec2(sc), ubv); \
             xa[2 * k_] = za.x, xa[2 * k_ + 1] = za.y, xb[2 * k_] = zb.x, xb[2 * k_ + 1] = zb.y; } }
 // D6.0: every channel tile's skip fma first, then ONE quantization sweep over all x tiles, so

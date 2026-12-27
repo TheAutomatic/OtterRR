@@ -139,6 +139,9 @@ void main() {
     ivec2 tp0 = token_pixel(int(ln & 15u), win, town0), tp1 = token_pixel(int(16u + (ln & 15u)), win, town1);
     ivec2 tp2 = token_pixel(int(32u + (ln & 15u)), win, town2), tp3 = token_pixel(int(48u + (ln & 15u)), win, town3);
 #if DEC_UP
+// Channel-group-major U^T [C/8][4][16] uvec4: keeps exact 64*C halves (0 B extra LDS),
+// collapsing all UP_PAIR/XIN1 LDS accesses to a single base VGPR + immediate offsets.
+#define UP_LDS4_IDX(cg_, p_, q_) (((cg_) << 6) | ((p_) << 4) | (q_))
     // U^T [channels][16 low-res pixels] per PixelShuffle position = up_pos A^T + b, with A^T (lane: pixel l % 16) as
     // the B operand straight from the planes below; U goes through a wave-private LDS [4][16][C] for the per-token
     // gather (no barrier: one subgroup)
@@ -152,6 +155,7 @@ void main() {
 #define UP8_W E4View(uint64_t(pc.up_w) + uint64_t(WT8_BASE(2u) * 4u * ENC_C * ENC_CP)).v
         QB8 a0, a1, a2, a3;
         REC2Y(a0, a1, w0) REC2Y(a2, a3, w1)
+        uint u_w0_ = (hh << 6) | (ln & 15u);
 #define UP_PAIR(p) { \
             QC8 u0_ = QC8(bias_acc_t(pc.up_b, (p) * ENC_C)), u1_ = QC8(bias_acc_t(pc.up_b, (p) * ENC_C + 16u)); \
             QA8 w0_, w1_; uint o0_ = ((p) * ENC_C) * ENC_CP, o1_ = ((p) * ENC_C + 16u) * ENC_CP; \
@@ -160,9 +164,9 @@ void main() {
             coopMatLoad(w0_, UP8_W, o0_ + 2u * WT8_STEP, WT8_LD(ENC_CP), ROW); coopMatLoad(w1_, UP8_W, o1_ + 2u * WT8_STEP, WT8_LD(ENC_CP), ROW); MMA(u0_, w0_, a2) MMA(u1_, w1_, a2) \
             coopMatLoad(w0_, UP8_W, o0_ + 3u * WT8_STEP, WT8_LD(ENC_CP), ROW); coopMatLoad(w1_, UP8_W, o1_ + 3u * WT8_STEP, WT8_LD(ENC_CP), ROW); MMA(u0_, w0_, a3) MMA(u1_, w1_, a3) \
             ROWS8(h0_, MH(u0_)) ROWS8(h1_, MH(u1_)) \
-            lds4[(((p) * 16u + (ln & 15u)) * ENC_C + 8u * hh) >> 3] = uvec4(packFloat2x16(f16vec2(h0_[0], h0_[1])), \
+            lds4[u_w0_ + ((p) << 4)] = uvec4(packFloat2x16(f16vec2(h0_[0], h0_[1])), \
                 packFloat2x16(f16vec2(h0_[2], h0_[3])), packFloat2x16(f16vec2(h0_[4], h0_[5])), packFloat2x16(f16vec2(h0_[6], h0_[7]))); \
-            lds4[(((p) * 16u + (ln & 15u)) * ENC_C + 16u + 8u * hh) >> 3] = uvec4(packFloat2x16(f16vec2(h1_[0], h1_[1])), \
+            lds4[u_w0_ + ((p) << 4) + 128u] = uvec4(packFloat2x16(f16vec2(h1_[0], h1_[1])), \
                 packFloat2x16(f16vec2(h1_[2], h1_[3])), packFloat2x16(f16vec2(h1_[4], h1_[5])), packFloat2x16(f16vec2(h1_[6], h1_[7]))); }
         UP_PAIR(0u) UP_PAIR(1u) UP_PAIR(2u) UP_PAIR(3u)
 #else
@@ -171,7 +175,7 @@ void main() {
 #define UP_T(p, n) { ACC u = bias_acc_t(pc.up_b, (p) * ENC_C + (n) * 16u); MA w_; uint o_ = ((p) * ENC_C + (n) * 16u) * ENC_CP; \
             coopMatLoad(w_, pc.up_w.v, o_, ENC_CP, ROW); MMA(u, w_, a0) coopMatLoad(w_, pc.up_w.v, o_ + 16u, ENC_CP, ROW); MMA(u, w_, a1) \
             coopMatLoad(w_, pc.up_w.v, o_ + 32u, ENC_CP, ROW); MMA(u, w_, a2) coopMatLoad(w_, pc.up_w.v, o_ + 48u, ENC_CP, ROW); MMA(u, w_, a3) \
-            ROWS8(h_, MH(u)) lds4[(((p) * 16u + (ln & 15u)) * ENC_C + (n) * 16u + 8u * hh) >> 3] = uvec4(packFloat2x16(f16vec2(h_[0], h_[1])), \
+            ROWS8(h_, MH(u)) lds4[UP_LDS4_IDX(2u * uint(n) + hh, (p), ln & 15u)] = uvec4(packFloat2x16(f16vec2(h_[0], h_[1])), \
                 packFloat2x16(f16vec2(h_[2], h_[3])), packFloat2x16(f16vec2(h_[4], h_[5])), packFloat2x16(f16vec2(h_[6], h_[7]))); }
         UP_T(0u, 0u) UP_T(0u, 1u) UP_T(1u, 0u) UP_T(1u, 1u) UP_T(2u, 0u) UP_T(2u, 1u) UP_T(3u, 0u) UP_T(3u, 1u)
 #endif
@@ -179,11 +183,13 @@ void main() {
     SG_SYNC();
     // x^T = fma(skip, s, U) per lane: the skip's record bytes as in XIN, U of the token (position, low-res pixel)
     float16_t sc = uint16BitsToFloat16(uint16_t(pc.s_skip));
+    uint u_r0_ = (hh << 6) | (((ln >> 3) & 1u) << 5) | ((ln & 1u) << 4) | ((ln & 7u) >> 1);
 #define XIN1(xa, xb, tp, t0) XT xa, xb; { ROWV(xa) ROWV(xb) uvec4 w_ = U32x4View(uint64_t(pc.x)).v[plane_index(tp, int(hh) * 16) >> 4]; \
-        uint t_ = (t0) + (ln & 15u), ua_ = (((((t_ >> 3) & 1u) << 1) + (t_ & 1u)) * 16u * ENC_C + (((t_ >> 4) << 2) + ((t_ & 7u) >> 1)) * ENC_C + 8u * hh) >> 1; \
+        uint u_r_ = u_r0_ + ((t0) >> 2); \
+        uvec4 ua4_ = lds4[u_r_], ub4_ = lds4[u_r_ + 128u]; \
         [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
             f16vec2 a_ = unpackFloat2x16(e4m3_lo(w_[k_])), b_ = unpackFloat2x16(e4m3_hi(w_[k_])); \
-            f16vec2 ua = unpackFloat2x16(lds1[ua_ + uint(k_)]), ubv = unpackFloat2x16(lds1[ua_ + 8u + uint(k_)]); \
+            f16vec2 ua = unpackFloat2x16(ua4_[k_]), ubv = unpackFloat2x16(ub4_[k_]); \
             precise f16vec2 za = fma(a_, f16vec2(sc), ua), zb = fma(b_, f16vec2(sc), ubv); \
             RT(xa)[2 * k_] = za.x, RT(xa)[2 * k_ + 1] = za.y, RT(xb)[2 * k_] = zb.x, RT(xb)[2 * k_ + 1] = zb.y; } XROWSET(xa) XROWSET(xb) }
 #elif ENC_EMBED
