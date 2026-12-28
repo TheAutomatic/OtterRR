@@ -66,8 +66,8 @@ extern "C" {
 #define ONR_RR_ABI_VERSION_4 4
 #define ONR_RR_ABI_VERSION_5 5
 
-#define ONR_RR_RUNTIME_VERSION "2.1.1"
-#define ONR_RR_RUNTIME_VERSION_RC 2, 1, 1, 0
+#define ONR_RR_RUNTIME_VERSION "2.1.2"
+#define ONR_RR_RUNTIME_VERSION_RC 2, 1, 2, 0
 
 // GetLastError of a Create on an AMD driver older than the ACO records (ONR_RR_UNSUPPORTED).
 #define ONR_RR_OLD_DRIVER "the AMD driver (%s) is too old for OtterRR: install Adrenalin 26.11.2 or newer"
