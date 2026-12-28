@@ -199,7 +199,7 @@ public:
     size_t size() const { return k_.size(); }
     uint64_t generation() const { return gen_; }
     bool has(const std::string& n) const { return k_.count(n) != 0; }
-    void run(Gpu& d, const std::string& n, const void* pc, uint32_t size, uint32_t groups) const;
+    void run(Gpu& d, const std::string& n, const void* pc, uint32_t size, uint32_t groups, uint32_t rows = 1) const;
 #ifdef OPENRR_TEST_HOOKS
     void insert_for_test(const std::string& n) { k_[n] = Kernel{}; ++gen_; }
 #endif

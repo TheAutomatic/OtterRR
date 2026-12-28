@@ -79,9 +79,9 @@
 void block_main(ivec2 win);
 void main() {
 #if DEC_UP
-    int wid_ = pc.nwx * ((pc.size.y + pc.shift.y + 7) / 8) - 1 - int(gl_WorkGroupID.x);
+    int wid_ = pc.nwx * ((pc.size.y + pc.shift.y + 7) / 8) - 1 - WID;
 #else
-    int wid_ = int(gl_WorkGroupID.x);
+    int wid_ = WID;
 #endif
     ivec2 win = ivec2(wid_ % pc.nwx, wid_ / pc.nwx);
     flow_wait(win);
@@ -96,9 +96,9 @@ void main() {
     // dec1_0 / dec2_0 walks the dispatched band backwards, so decN_1 (forwards) starts on the rows written last.
     // Under Mode 5/6 banded dispatch (l >= 2), host passes band row count in pc.live_h (0 = full grid).
     int nwy_ = (pc.live_h > 0) ? pc.live_h : ((pc.size.y + pc.shift.y + 7) / 8);
-    int wid_ = nwx_ * nwy_ - 1 - int(gl_WorkGroupID.x);
+    int wid_ = nwx_ * nwy_ - 1 - WID;
 #else
-    int wid_ = int(gl_WorkGroupID.x);
+    int wid_ = WID;
 #endif
     int wy_raw_ = wid_ / nwx_;
     int wy_ = ((pc.nwx & 0x40000000) != 0)

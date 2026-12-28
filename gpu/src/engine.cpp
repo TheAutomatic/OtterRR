@@ -119,7 +119,10 @@ std::vector<float> value_tables() {
 
 I2 half_up(I2 s) { return {(s.x + 1) / 2, (s.y + 1) / 2}; }
 I2 shr(I2 s, int l) { return {s.x >> l, s.y >> l}; }
-uint32_t windows(const EncBlockPC& b) { return uint32_t(b.nwx * ((b.size.y + b.shift.y + 7) / 8)); }
+// D3D12 caps each Dispatch dimension at 65,535 thread groups: past that, dispatch ny rows of nx groups.
+// Level 0 and 1 kernels reconstruct the linear index (onr_block.glsl WID, enc0_attr.comp).
+I2 grid(int nx, int ny) { return int64_t(nx) * ny > 65535 ? I2{nx, ny} : I2{nx * ny, 1}; }
+I2 windows(const EncBlockPC& b) { return grid(b.nwx, (b.size.y + b.shift.y + 7) / 8); }
 
 std::atomic<void (*)(const char*)> g_cap_log_cb{nullptr};
 
@@ -1479,7 +1482,8 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
     const bool reset_k32 = !use_k32_steady && reset_net && pair_e8 && !wide && lk_->has(k32_k) && !f.sss && !f.color_before_transparency && !f.depth_of_field && !f.responsivity;
     if (reset_k32) a.hist_off |= 4u;
     const uint32_t attr_wg = attr_kernel.local_size_x ? attr_kernel.local_size_x : 64u;
-    d.dispatch(attr_kernel, &a, sizeof a, div_up(uint32_t(pad_.x * pad_.y), attr_wg), 1);
+    const I2 attr_g = grid(pad_.x * 8 / int(attr_wg), pad_.y / 8);
+    d.dispatch(attr_kernel, &a, sizeof a, uint32_t(attr_g.x), uint32_t(attr_g.y));
     d.barrier();
     if (cap_.enabled) {
         const Buffer& cap_attr_src = (wide && !pair_e8) ? attr_wide_ : attr_;
@@ -1498,7 +1502,8 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
                          (use_k32_steady && embed_b_k32steady_.addr) ? embed_b_k32steady_.addr : embed_b_.addr,
                          img_.addr, enc_l_[0].dfn.addr, enc_l_[0].dfn_pool.addr, 0, s.s_dfn, I2{}};
         e.attr = a.attr, e.lut = lut_.addr, e.frame8 = uint32_t(frame_ % 8), e.img_h = f.render.y, e.img_w = f.render.x;
-        d.dispatch((pair_lite ? *lk_ : K)[(reset_k32 || use_k32_steady) ? k32_k : stage_k], &e, sizeof e, windows(e.s.b), 1);
+        const I2 g0 = windows(e.s.b);
+        d.dispatch((pair_lite ? *lk_ : K)[(reset_k32 || use_k32_steady) ? k32_k : stage_k], &e, sizeof e, uint32_t(g0.x), uint32_t(g0.y));
         d.barrier();
     }
     // enc1..enc5
@@ -1512,7 +1517,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         throw std::runtime_error("L1 slim slim weights active but slim kernels are not loaded");
     }
     const bool odd_frame = (frame_ & 1u) != 0u;
-    auto half_patch = [&](EncBlockPC& b, int* out_rows = nullptr) -> uint32_t {
+    auto half_patch = [&](EncBlockPC& b, int* out_rows = nullptr) -> I2 {
         const int nwx_base = b.nwx;
         const int nwy = (b.size.y + b.shift.y + 7) / 8;
         if (!half_active) {
@@ -1526,7 +1531,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         const int rows = std::max(0, wy1 - wy0);
         b.nwx = nwx_base | (wy0 << 16);
         if (out_rows) *out_rows = rows;
-        return uint32_t(nwx_base * rows);
+        return {nwx_base * rows, 1};
     };
     auto enc_k = [&](int s, bool fl) {
         const StageWeights& sw = W.enc[s];
@@ -1541,7 +1546,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
                      sw.s_dfn, s == 1 ? pad_ : I2{}};
         if (fl) p.b.mask = flow_.addr;
         if (deep && deep_mode_ <= 3 && DL == 5 && s == 5) p.b.y = deep_t_[dw].addr, p.dfn_out = deep_d_[dw].addr;
-        const uint32_t groups = (deep_half && s >= DL) ? half_patch(p.b) : windows(p.b);
+        const I2 groups = (deep_half && s >= DL) ? half_patch(p.b) : windows(p.b);
         std::string kn = "enc_stage_" + dims(sw.b) + "_" + std::to_string(sw.Co) + (fl ? "_fl" : fx);
         if (v2_enc2_relu && frame_lite_ && !fl && s == 2 && lk_ && lk_->has(kn + "_relu")) kn += "_relu";
         if (v2_deep_relu_ && frame_lite_ && !fl && s >= 4 && lk_ && lk_->has(kn + "_relu")) kn += "_relu";
@@ -1566,7 +1571,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         }
         if (fl) u.b.mask = flow_.addr;
         int rows = 0;
-        const uint32_t groups = (deep_half && l >= DL) ? half_patch(u.b, &rows) : windows(u.b);
+        const I2 groups = (deep_half && l >= DL) ? half_patch(u.b, &rows) : windows(u.b);
         if (deep_half && l >= DL && half_active && l >= 1) u.live_h = rows;
         std::string kn = "dec_up_" + dims(s0.b) + "_" + std::to_string(s0.Cp) + (fl ? "_fl" : fx);
         if (use_hfa && !fl && l <= 1 && lk_->has(kn + "_hfa")) kn += "_hfa";
@@ -1611,7 +1616,7 @@ void Engine::record_net(const EngineFrame& f, const Guides& g, uint64_t dfn_out,
         }
         if (fl) p.b.mask = flow_.addr;
         if (deep && deep_mode_ <= 3 && l == DL) p.b.y = deep_t_[dw].addr, p.dfn_out = deep_d_[dw].addr;
-        const uint32_t groups = (deep_half && l >= DL) ? half_patch(p.b) : windows(p.b);
+        const I2 groups = (deep_half && l >= DL) ? half_patch(p.b) : windows(p.b);
         run(d, kn, &p, sizeof p, groups);
     };
     int l_next = 4;
