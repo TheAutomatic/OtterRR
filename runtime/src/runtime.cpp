@@ -87,12 +87,20 @@ inline bool flow_env_enabled() {
 
 std::string memory_first(const std::string& what) {
     static constexpr const char* kCodes[] = {
-        "(0x8007000e)", "failed (-1)", "failed (-2)", "bad allocation", "bad_alloc", ONR_RR_OUT_OF_MEMORY
+        "(0x8007000e)", "failed (-1)", "failed (-2)", "bad allocation", "bad_alloc"
     };
-    if (what.rfind(ONR_RR_OUT_OF_MEMORY, 0) != 0) {
-        for (const char* code : kCodes) {
-            if (what.find(code) != std::string::npos) return ONR_RR_OUT_OF_MEMORY + what;
+    const size_t plen = std::strlen(ONR_RR_OUT_OF_MEMORY);
+    if (what.rfind(ONR_RR_OUT_OF_MEMORY, 0) == 0) return what;
+    if (what.find(ONR_RR_OUT_OF_MEMORY) != std::string::npos) {
+        std::string cleaned = what;
+        for (size_t pos = cleaned.find(ONR_RR_OUT_OF_MEMORY); pos != std::string::npos;
+             pos = cleaned.find(ONR_RR_OUT_OF_MEMORY, pos)) {
+            cleaned.erase(pos, plen);
         }
+        return std::string(ONR_RR_OUT_OF_MEMORY) + cleaned;
+    }
+    for (const char* code : kCodes) {
+        if (what.find(code) != std::string::npos) return ONR_RR_OUT_OF_MEMORY + what;
     }
     return what;
 }
@@ -559,7 +567,7 @@ struct Ctx {
     Buffer out16;
     I2 guide_size{};
     uint64_t seq = 0, frames = 0;
-    uint64_t reset_seq = 0;            // sequence number of the last frame planned with a reset
+    uint64_t reset_seq = 0;            // sequence number of the newest frame whose reset was consumed/submitted
     float gpu_last = 0;
     std::vector<float> gpu_hist;
     float gpu_raw_last = 0;
@@ -576,7 +584,7 @@ struct Ctx {
     int logged_more = -1;              // the V4 guides' presence (and the hit distance's absence) last logged
     bool logged_ray = false;
     uint32_t logged_small = 0;         // bitmask of guide slots logged as smaller than render extent
-    bool reset_lost = false;           // reset requested by a refused, cancelled, skipped, or failed frame
+    uint64_t lost_reset_seq = 0;       // earliest unconsumed reset seq from a refused, cancelled, skipped, or failed frame
     GuideStats stats[2];               // disocclusion mask, SSS guide
     std::shared_ptr<std::atomic<bool>> stats_busy = std::make_shared<std::atomic<bool>>(false);   // a summing thread runs
     std::thread stats_thread;
@@ -2284,15 +2292,22 @@ void log_frame(Ctx* c, I2 render) {
 }
 
 // Preserve ONR_RR_FRAME_RESET from a frame that never finished (refused, cancelled, skipped, or failed),
-// unless a newer frame has already taken over reset ownership.
-void lose_reset(Ctx* c, const Job& j) {
-    if ((j.f.flags & ONR_RR_FRAME_RESET) && !j.enqueued && j.seq >= c->reset_seq) c->reset_lost = true;
+// unless a newer frame has already consumed/submitted a reset.
+void record_lost_reset(Ctx* c, uint64_t seq) {
+    if (seq && seq >= c->reset_seq)
+        c->lost_reset_seq = c->lost_reset_seq ? std::min(c->lost_reset_seq, seq) : seq;
 }
 
-// Claim any preserved reset when a job is planned or when an already-planned job is enqueued
-// after an earlier un-enqueued reset job was cancelled or failed.
+void lose_reset(Ctx* c, const Job& j) {
+    if ((j.f.flags & ONR_RR_FRAME_RESET) && !j.enqueued) record_lost_reset(c, j.seq);
+}
+
+// Claim any preserved reset at execution/enqueue time when this frame is at or after the lost reset's seq.
 void apply_lost_reset(Ctx* c, Job& j) {
-    if (std::exchange(c->reset_lost, false)) j.f.flags |= ONR_RR_FRAME_RESET;
+    if (c->lost_reset_seq && j.seq >= c->lost_reset_seq) {
+        j.f.flags |= ONR_RR_FRAME_RESET;
+        c->lost_reset_seq = 0;
+    }
     if (j.f.flags & ONR_RR_FRAME_RESET) c->reset_seq = std::max(c->reset_seq, j.seq);
 }
 
@@ -3173,7 +3188,12 @@ int32_t refuse_guide(Ctx* c, const char* name, const char* kind, uint32_t format
 int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp, UINT64& off, UINT64& obytes) {
     j = std::make_unique<Job>();
     j->seq = ++c->seq;
-    c->reset_lost |= (f->flags & ONR_RR_FRAME_RESET) != 0;   // preserved if this frame is refused below
+    // Preserve this frame's reset if plan_job refuses or throws before handing ownership to j.
+    struct PlanResetGuard {
+        Ctx* c;
+        uint64_t seq;
+        ~PlanResetGuard() { if (seq) record_lost_reset(c, seq); }
+    } reset_guard{c, (f->flags & ONR_RR_FRAME_RESET) ? j->seq : 0};
     memcpy(&j->f, f, std::min<size_t>(f->size, sizeof(OnrRrFrame)));
     j->f.size = sizeof(OnrRrFrame);
     // a host from before the V4 tail gave the layer's opacity knowing it was not read: it stays unread
@@ -3346,7 +3366,7 @@ int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLA
         j->out_bytes = obytes;
         j->out_pitch = ofp.Footprint.RowPitch;
     }
-    apply_lost_reset(c, *j);
+    reset_guard.seq = 0;
     return ONR_RR_OK;
 }
 
@@ -4439,6 +4459,7 @@ int32_t record_d3d12_frame(void* ctx, const OnrRrFrame* f, void* list, uint32_t 
             return ONR_RR_BUSY;
         }
         host_bound = true;
+        apply_lost_reset(c, *j);
         const uint32_t slot = d.bound_slot();
         const bool overflow = d.using_overflow();
         uint32_t dummy_qnet[2] = {};
@@ -5215,6 +5236,7 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
             qi.queryCount = kMaxQueries;
             check_vk(vkCreateQueryPool(d.vk(), &qi, nullptr, &c->hqp[slot]), "vkCreateQueryPool");
         }
+        apply_lost_reset(c, *j);
         const uint64_t seq = ++c->hq_seq_gen;
         if (slot < Ctx::kHostSlots) c->hq_expect[slot] = seq;
         bool bound = false;
@@ -5693,95 +5715,142 @@ extern "C" int onr_test_cancel_reset_integrity() {
     f.output.resource = &out;
     UINT64 off = 0, obytes = 0;
 
-    // 1. Refused frame with RESET leaves reset_lost for the next valid frame.
+    // 1. Refused frame with RESET records lost_reset_seq for the next executed frame.
     f.flags = ONR_RR_FRAME_RESET;
     f.output.x = 1u << 20;
     std::unique_ptr<Job> j_refused;
-    if (plan_job(c, &f, j_refused, nullptr, off, obytes) == ONR_RR_OK || !c->reset_lost) {
+    if (plan_job(c, &f, j_refused, nullptr, off, obytes) == ONR_RR_OK || c->lost_reset_seq != j_refused->seq) {
         destroy_ctx(c);
         return 1;
     }
 
-    // 2. Next valid frame (without RESET) inherits reset_lost; cancelling it preserves reset_lost.
+    // 2. Next valid frame (without RESET) does NOT consume lost_reset_seq at plan time;
+    //    it claims it at enqueue/execute time, and cancelling before enqueue keeps lost_reset_seq intact.
     f.flags = 0;
     f.output.x = 0;
     std::unique_ptr<Job> j1;
-    if (plan_job(c, &f, j1, nullptr, off, obytes) != ONR_RR_OK || !(j1->f.flags & ONR_RR_FRAME_RESET) || c->reset_lost) {
+    if (plan_job(c, &f, j1, nullptr, off, obytes) != ONR_RR_OK || (j1->f.flags & ONR_RR_FRAME_RESET) || !c->lost_reset_seq) {
         destroy_ctx(c);
         return 2;
     }
     Job* p1 = j1.get();
     c->jobs[p1] = std::move(j1);
     Cancel(c, p1);
-    if (!c->reset_lost) {
+    if (!c->lost_reset_seq) {
         destroy_ctx(c);
         return 3;
     }
 
-    // 3. Next valid frame takes the propagated reset; once enqueued, cancelling does NOT duplicate reset.
+    // 3. Next valid frame claims the lost reset at enqueue; once enqueued, cancelling does NOT duplicate reset.
     std::unique_ptr<Job> j2;
-    if (plan_job(c, &f, j2, nullptr, off, obytes) != ONR_RR_OK || !(j2->f.flags & ONR_RR_FRAME_RESET) || c->reset_lost) {
+    if (plan_job(c, &f, j2, nullptr, off, obytes) != ONR_RR_OK || (j2->f.flags & ONR_RR_FRAME_RESET)) {
         destroy_ctx(c);
         return 4;
+    }
+    apply_lost_reset(c, *j2);
+    if (!(j2->f.flags & ONR_RR_FRAME_RESET) || c->lost_reset_seq != 0 || c->reset_seq != j2->seq) {
+        destroy_ctx(c);
+        return 5;
     }
     j2->enqueued = true;
     Job* p2 = j2.get();
     c->jobs[p2] = std::move(j2);
     Cancel(c, p2);
-    if (c->reset_lost) {
-        destroy_ctx(c);
-        return 5;
-    }
-
-    // 4. Older un-enqueued reset job cancelled AFTER a newer reset frame does NOT spuriously re-arm reset_lost.
-    f.flags = ONR_RR_FRAME_RESET;
-    std::unique_ptr<Job> j_old, j_new;
-    if (plan_job(c, &f, j_old, nullptr, off, obytes) != ONR_RR_OK ||
-        plan_job(c, &f, j_new, nullptr, off, obytes) != ONR_RR_OK) {
+    if (c->lost_reset_seq != 0) {
         destroy_ctx(c);
         return 6;
     }
-    Job* p_old = j_old.get();
-    c->jobs[p_old] = std::move(j_old);
-    Cancel(c, p_old);
-    if (c->reset_lost) {
-        destroy_ctx(c);
-        return 7;
+
+    // 4. Older un-enqueued reset job cancelled AFTER a newer reset frame was submitted does NOT re-arm lost_reset_seq.
+    {
+        f.flags = ONR_RR_FRAME_RESET;
+        std::unique_ptr<Job> j_old, j_new;
+        if (plan_job(c, &f, j_old, nullptr, off, obytes) != ONR_RR_OK ||
+            plan_job(c, &f, j_new, nullptr, off, obytes) != ONR_RR_OK) {
+            destroy_ctx(c);
+            return 7;
+        }
+        apply_lost_reset(c, *j_new);
+        j_new->enqueued = true;
+        Job* p_old = j_old.get();
+        c->jobs[p_old] = std::move(j_old);
+        Cancel(c, p_old);
+        if (c->lost_reset_seq != 0) {
+            destroy_ctx(c);
+            return 8;
+        }
     }
 
-    // 5. Interleaved Record(A with RESET) -> Record(B without RESET) -> Cancel(A) -> EnqueueNetwork(B):
-    //    B was planned before Cancel(A), so apply_lost_reset() at enqueue time delivers A's reset to B.
+    // 5a. Interleaving #1: Record A(RESET), B(0) -> Cancel A -> Enqueue B => B resets.
     {
         f.flags = ONR_RR_FRAME_RESET;
         std::unique_ptr<Job> jA, jB;
-        if (plan_job(c, &f, jA, nullptr, off, obytes) != ONR_RR_OK || !(jA->f.flags & ONR_RR_FRAME_RESET) || c->reset_lost) {
-            destroy_ctx(c);
-            return 9;
-        }
+        if (plan_job(c, &f, jA, nullptr, off, obytes) != ONR_RR_OK) { destroy_ctx(c); return 9; }
         f.flags = 0;
-        if (plan_job(c, &f, jB, nullptr, off, obytes) != ONR_RR_OK || (jB->f.flags & ONR_RR_FRAME_RESET) || c->reset_lost) {
-            destroy_ctx(c);
-            return 10;
-        }
+        if (plan_job(c, &f, jB, nullptr, off, obytes) != ONR_RR_OK) { destroy_ctx(c); return 10; }
+        const uint64_t a_seq = jA->seq;
         Job* pA = jA.get();
         c->jobs[pA] = std::move(jA);
         Cancel(c, pA);
-        if (!c->reset_lost) {
-            destroy_ctx(c);
-            return 11;
-        }
+        if (c->lost_reset_seq != a_seq) { destroy_ctx(c); return 11; }
         apply_lost_reset(c, *jB);
-        if (!(jB->f.flags & ONR_RR_FRAME_RESET) || c->reset_lost || c->reset_seq != jB->seq) {
+        if (!(jB->f.flags & ONR_RR_FRAME_RESET) || c->lost_reset_seq != 0 || c->reset_seq != jB->seq) {
             destroy_ctx(c);
             return 12;
         }
-        // If B fails before finishing enqueue, lose_reset restores reset_lost cleanly.
+        // If B fails after inheriting reset -> next frame C inherits it cleanly.
         lose_reset(c, *jB);
-        if (!c->reset_lost) {
+        if (c->lost_reset_seq != jB->seq) { destroy_ctx(c); return 13; }
+        std::unique_ptr<Job> jC;
+        if (plan_job(c, &f, jC, nullptr, off, obytes) != ONR_RR_OK) { destroy_ctx(c); return 14; }
+        apply_lost_reset(c, *jC);
+        if (!(jC->f.flags & ONR_RR_FRAME_RESET) || c->lost_reset_seq != 0) { destroy_ctx(c); return 15; }
+    }
+
+    // 5b. Interleaving #2: Record A(RESET), B(0) -> Cancel A -> Record C(0) -> Enqueue B, C => B resets, C does NOT.
+    {
+        f.flags = ONR_RR_FRAME_RESET;
+        std::unique_ptr<Job> jA, jB, jC;
+        if (plan_job(c, &f, jA, nullptr, off, obytes) != ONR_RR_OK) { destroy_ctx(c); return 16; }
+        f.flags = 0;
+        if (plan_job(c, &f, jB, nullptr, off, obytes) != ONR_RR_OK) { destroy_ctx(c); return 17; }
+        Job* pA = jA.get();
+        c->jobs[pA] = std::move(jA);
+        Cancel(c, pA);
+        if (plan_job(c, &f, jC, nullptr, off, obytes) != ONR_RR_OK) { destroy_ctx(c); return 18; }
+        // C must NOT have stolen lost_reset_seq at plan time.
+        if ((jC->f.flags & ONR_RR_FRAME_RESET) || c->lost_reset_seq == 0) { destroy_ctx(c); return 19; }
+        apply_lost_reset(c, *jB);
+        apply_lost_reset(c, *jC);
+        if (!(jB->f.flags & ONR_RR_FRAME_RESET) || (jC->f.flags & ONR_RR_FRAME_RESET) || c->lost_reset_seq != 0) {
             destroy_ctx(c);
-            return 13;
+            return 20;
         }
-        c->reset_lost = false;
+    }
+
+    // 5c. Interleaving #3: Record A(0), B(RESET) -> Cancel B -> Enqueue A -> Record & Enqueue C(0) => A does NOT reset, C resets.
+    {
+        f.flags = 0;
+        std::unique_ptr<Job> jA, jB, jC;
+        if (plan_job(c, &f, jA, nullptr, off, obytes) != ONR_RR_OK) { destroy_ctx(c); return 21; }
+        f.flags = ONR_RR_FRAME_RESET;
+        if (plan_job(c, &f, jB, nullptr, off, obytes) != ONR_RR_OK) { destroy_ctx(c); return 22; }
+        const uint64_t b_seq = jB->seq;
+        Job* pB = jB.get();
+        c->jobs[pB] = std::move(jB);
+        Cancel(c, pB);
+        if (c->lost_reset_seq != b_seq) { destroy_ctx(c); return 23; }
+        // Enqueue A (earlier than B): must NOT reset and must preserve lost_reset_seq = b_seq.
+        apply_lost_reset(c, *jA);
+        if ((jA->f.flags & ONR_RR_FRAME_RESET) || c->lost_reset_seq != b_seq) { destroy_ctx(c); return 24; }
+        // Record & Enqueue C (newer than B): must reset and clear lost_reset_seq.
+        f.flags = 0;
+        if (plan_job(c, &f, jC, nullptr, off, obytes) != ONR_RR_OK) { destroy_ctx(c); return 25; }
+        apply_lost_reset(c, *jC);
+        if (!(jC->f.flags & ONR_RR_FRAME_RESET) || c->lost_reset_seq != 0 || c->reset_seq != jC->seq) {
+            destroy_ctx(c);
+            return 26;
+        }
     }
 
     // 6. Smaller-than-render guide on VK Host is accepted with padded=true and expanded pitch/rows.
@@ -5796,7 +5865,7 @@ extern "C" int onr_test_cancel_reset_integrity() {
         j_small->in[G_ALBEDO].rows != 368u ||
         j_small->in[G_ALBEDO].pitch < ((656u * 8u + 255u) & ~255u)) {
         destroy_ctx(c);
-        return 8;
+        return 27;
     }
 
     destroy_ctx(c);

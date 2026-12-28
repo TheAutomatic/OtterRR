@@ -14871,6 +14871,19 @@ static int test_v024_compat_hardening() {
             std::fprintf(stderr, "FAIL: exception_what did not tag custom std::bad_alloc subclass (got '%s')\n", buf);
             return 1;
         }
+        // Wrapping exception_what(bad_alloc) inside "frame failed: " must produce ONR_RR_OUT_OF_MEMORY exactly once at index 0.
+        {
+            char inner[256]{};
+            onr_test_exception_what_bad_alloc(0, inner, sizeof(inner));
+            const std::string wrapped = std::string("frame failed: ") + inner;
+            onr_test_memory_first(wrapped.c_str(), buf, sizeof(buf));
+            const std::string res(buf);
+            const std::string pfx(ONR_RR_OUT_OF_MEMORY);
+            if (res.rfind(pfx, 0) != 0 || res.find(pfx, pfx.size()) != std::string::npos) {
+                std::fprintf(stderr, "FAIL: memory_first duplicated OOM prefix on wrapped exception (got '%s')\n", buf);
+                return 1;
+            }
+        }
         // Idempotent when already prefixed; non-OOM stays unprefixed and blocks session.
         onr_test_memory_first(ONR_RR_OUT_OF_MEMORY "already tagged (0x8007000e)", buf, sizeof(buf));
         if (std::strcmp(buf, ONR_RR_OUT_OF_MEMORY "already tagged (0x8007000e)") != 0) {
