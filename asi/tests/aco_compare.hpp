@@ -10,6 +10,7 @@ struct D3dTestAccess {
     static uint64_t sampled_table_writes(const D3dDevice& d) { return d.sampled_table_writes_; }
     static uint64_t root_const_dwords(const D3dDevice& d) { return d.root_const_dwords_; }
     static uint64_t rc61_writes(const D3dDevice& d) { return d.rc61_writes_; }
+    static void* clear_range_pso(const D3dDevice& d) { return d.clear_range_.pso; }
     static void reset_counters(D3dDevice& d) { d.sampled_table_writes_ = d.root_const_dwords_ = d.rc61_writes_ = 0; }
 #endif
 };

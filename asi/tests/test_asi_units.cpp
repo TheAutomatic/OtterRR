@@ -14212,6 +14212,34 @@ static int test_six_lossless_optimizations() try {
 
         // Opt #4: ACO partial root constants + uses_set0 / bound_rc61_ skip + 0-ULP readback + LLPC switch
         auto k_clr = d3d.load(spv_dir + "/clear_range.spv");
+        // Switching rs_pso_ must invalidate cached clear_range_ PSO (so fallback never reuses a stale PSO).
+        void* const cr_pso_rs = onr::D3dTestAccess::clear_range_pso(d3d);
+        if (!cr_pso_rs) {
+            std::fprintf(stderr, "FAIL: clear_range_ PSO not cached after load(clear_range.spv)\n");
+            return 1;
+        }
+        d3d.set_rs_pso(d3d.rs_pso());
+        if (onr::D3dTestAccess::clear_range_pso(d3d) != cr_pso_rs) {
+            std::fprintf(stderr, "FAIL: no-op set_rs_pso unexpectedly invalidated clear_range_\n");
+            return 1;
+        }
+        d3d.set_rs_pso(!d3d.rs_pso());
+        if (onr::D3dTestAccess::clear_range_pso(d3d) != nullptr) {
+            std::fprintf(stderr, "FAIL: set_rs_pso toggle left stale clear_range_ PSO cached\n");
+            return 1;
+        }
+        auto k_clr_plain = d3d.load(spv_dir + "/clear_range.spv");
+        void* const cr_pso_plain = onr::D3dTestAccess::clear_range_pso(d3d);
+        if (!cr_pso_plain || cr_pso_plain == cr_pso_rs) {
+            std::fprintf(stderr, "FAIL: clear_range_ did not rebuild fresh PSO after set_rs_pso toggle\n");
+            return 1;
+        }
+        d3d.destroy(k_clr_plain);
+        d3d.set_rs_pso(!d3d.rs_pso());
+        if (onr::D3dTestAccess::clear_range_pso(d3d) != nullptr) {
+            std::fprintf(stderr, "FAIL: set_rs_pso restore left stale clear_range_ PSO cached\n");
+            return 1;
+        }
         auto k_lane = d3d.load(spv_dir + "/selftest.spv");
         auto k_tex = d3d.load(spv_dir + "/selftest_tex.spv");
         d3d.set_compiler(false);
@@ -14785,6 +14813,7 @@ int test_ngx_handle_and_hardening_guards() {
 }
 
 extern "C" void onr_test_memory_first(const char* in, char* out, size_t cap);
+extern "C" void onr_test_exception_what_bad_alloc(int custom_msg, char* out, size_t cap);
 extern "C" int onr_test_cancel_reset_integrity();
 extern "C" int onr_test_ctx_retired_d3d_disabled(void* d3d12_dev);
 extern "C" int onr_test_quality_rollback_guard();
@@ -14813,8 +14842,33 @@ static int test_v024_compat_hardening() {
             return 1;
         }
         onr_test_memory_first("bad allocation", buf, sizeof(buf));
-        if (std::strncmp(buf, ONR_RR_OUT_OF_MEMORY, std::strlen(ONR_RR_OUT_OF_MEMORY)) != 0) {
-            std::fprintf(stderr, "FAIL: memory_first did not tag std::bad_alloc (got '%s')\n", buf);
+        if (std::strncmp(buf, ONR_RR_OUT_OF_MEMORY, std::strlen(ONR_RR_OUT_OF_MEMORY)) != 0 ||
+            !openrr::pe::is_transient_oom_reason(buf)) {
+            std::fprintf(stderr, "FAIL: memory_first did not tag MSVC bad allocation (got '%s')\n", buf);
+            return 1;
+        }
+        // Real thrown std::bad_alloc (MinGW/libstdc++ what() == "std::bad_alloc") + custom subclass by type.
+        try {
+            throw std::bad_alloc{};
+        } catch (const std::exception& e) {
+            onr_test_memory_first(e.what(), buf, sizeof(buf));
+            if (std::strncmp(buf, ONR_RR_OUT_OF_MEMORY, std::strlen(ONR_RR_OUT_OF_MEMORY)) != 0 ||
+                !openrr::pe::is_transient_oom_reason(buf)) {
+                std::fprintf(stderr, "FAIL: memory_first did not tag real std::bad_alloc (what='%s', got='%s')\n",
+                             e.what(), buf);
+                return 1;
+            }
+        }
+        onr_test_exception_what_bad_alloc(0, buf, sizeof(buf));
+        if (std::strncmp(buf, ONR_RR_OUT_OF_MEMORY, std::strlen(ONR_RR_OUT_OF_MEMORY)) != 0 ||
+            !openrr::pe::is_transient_oom_reason(buf)) {
+            std::fprintf(stderr, "FAIL: exception_what did not tag std::bad_alloc (got '%s')\n", buf);
+            return 1;
+        }
+        onr_test_exception_what_bad_alloc(1, buf, sizeof(buf));
+        if (std::strncmp(buf, ONR_RR_OUT_OF_MEMORY, std::strlen(ONR_RR_OUT_OF_MEMORY)) != 0 ||
+            !openrr::pe::is_transient_oom_reason(buf)) {
+            std::fprintf(stderr, "FAIL: exception_what did not tag custom std::bad_alloc subclass (got '%s')\n", buf);
             return 1;
         }
         // Idempotent when already prefixed; non-OOM stays unprefixed and blocks session.

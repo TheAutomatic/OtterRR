@@ -32,6 +32,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -85,13 +86,22 @@ inline bool flow_env_enabled() {
 }
 
 std::string memory_first(const std::string& what) {
-    static constexpr const char* kCodes[] = {"(0x8007000e)", "failed (-1)", "failed (-2)", "bad allocation"};
+    static constexpr const char* kCodes[] = {
+        "(0x8007000e)", "failed (-1)", "failed (-2)", "bad allocation", "bad_alloc", ONR_RR_OUT_OF_MEMORY
+    };
     if (what.rfind(ONR_RR_OUT_OF_MEMORY, 0) != 0) {
         for (const char* code : kCodes) {
             if (what.find(code) != std::string::npos) return ONR_RR_OUT_OF_MEMORY + what;
         }
     }
     return what;
+}
+
+std::string exception_what(const std::exception& e) {
+    const std::string w = e.what() ? e.what() : "";
+    if (dynamic_cast<const std::bad_alloc*>(&e))
+        return w.rfind(ONR_RR_OUT_OF_MEMORY, 0) == 0 ? w : (std::string(ONR_RR_OUT_OF_MEMORY) + (w.empty() ? "bad_alloc" : w));
+    return memory_first(w);
 }
 
 void check_hr(HRESULT hr, const char* what) {
@@ -657,7 +667,7 @@ void load_named(Ctx* c, Kernels& k, Gpu& d, const char* backend, const char* sta
         try {
             lite ? k.load_required_variants(d, utf8(c->shader_dir), {n}, lite) : k.load(d, utf8(c->shader_dir), {n});
         } catch (const std::exception& e) {
-            throw std::runtime_error(format_pipeline_error(c, backend, stage, lite ? (n + lite) : n, e.what()));
+            throw std::runtime_error(format_pipeline_error(c, backend, stage, lite ? (n + lite) : n, exception_what(e)));
         }
     }
 }
@@ -1248,7 +1258,7 @@ void build_network(Ctx* c) {
     } catch (const std::exception& e) {
         std::lock_guard l(c->m);
         c->state = ONR_RR_STATE_FAILED;
-        c->set_message(std::string("network not built: ") + e.what());
+        c->set_message(std::string("network not built: ") + exception_what(e));
     }
     c->building = false;
 }
@@ -2273,8 +2283,22 @@ void log_frame(Ctx* c, I2 render) {
     }
 }
 
+// Preserve ONR_RR_FRAME_RESET from a frame that never finished (refused, cancelled, skipped, or failed),
+// unless a newer frame has already taken over reset ownership.
+void lose_reset(Ctx* c, const Job& j) {
+    if ((j.f.flags & ONR_RR_FRAME_RESET) && !j.enqueued && j.seq >= c->reset_seq) c->reset_lost = true;
+}
+
+// Claim any preserved reset when a job is planned or when an already-planned job is enqueued
+// after an earlier un-enqueued reset job was cancelled or failed.
+void apply_lost_reset(Ctx* c, Job& j) {
+    if (std::exchange(c->reset_lost, false)) j.f.flags |= ONR_RR_FRAME_RESET;
+    if (j.f.flags & ONR_RR_FRAME_RESET) c->reset_seq = std::max(c->reset_seq, j.seq);
+}
+
 // a prepared job (ABI 2): the network stops at the denoised image and exports it; exported says whether it did
 int32_t enqueue(Ctx* c, Job& j, ID3D12CommandQueue* q, uint32_t* exported = nullptr) {
+    apply_lost_reset(c, j);
     I2 render{int32_t(j.f.render_width), int32_t(j.f.render_height)};
     const int s = int(j.seq % kSlots);
     retire_slot(c, s);
@@ -2674,7 +2698,7 @@ int32_t Check(const void* luid, const wchar_t* dlssd) {
         }
         return ONR_RR_OK;
     } catch (const std::exception& e) {
-        return fail(ONR_RR_FAILED, e.what());
+        return fail(ONR_RR_FAILED, exception_what(e));
     }
 }
 
@@ -2757,7 +2781,7 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
     try {
         vk_selftest(c);
     } catch (const std::exception& e) {
-        throw std::runtime_error(format_pipeline_error(c, "vulkan-host", "selftest", "selftest", e.what()));
+        throw std::runtime_error(format_pipeline_error(c, "vulkan-host", "selftest", "selftest", exception_what(e)));
     }
     // Direct view path (d3d_ kernels, set 0 = per-recording retired views): enabled per ONR_RR_DIRECT after self-test.
     if (!try_direct_vk) {
@@ -2947,16 +2971,17 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
         *out = c;
         return ONR_RR_OK;
     } catch (const std::exception& e) {
-        g_log("create failed: %s", e.what());
+        const std::string what = exception_what(e);
+        g_log("create failed: %s", what.c_str());
         const std::string driver = c->dev.info().driver_info;
         destroy_ctx(c);
-        if (std::strstr(e.what(), pal::kOldDriver)) {
+        if (std::strstr(what.c_str(), pal::kOldDriver)) {
             char b[200];
             const std::string ver = driver.empty() ? std::string("unknown") : driver.substr(0, driver.find(" ("));
             snprintf(b, sizeof b, ONR_RR_OLD_DRIVER, ver.c_str());
             return fail(ONR_RR_UNSUPPORTED, b);
         }
-        return fail(ONR_RR_FAILED, e.what());
+        return fail(ONR_RR_FAILED, what);
     }
 }
 
@@ -3143,12 +3168,6 @@ int32_t refuse_guide(Ctx* c, const char* name, const char* kind, uint32_t format
     return fail(ONR_RR_UNSUPPORTED, std::string(name) + " has " + kind + " " + std::to_string(format) + ", which is not read");
 }
 
-// Preserve ONR_RR_FRAME_RESET from a frame that never finished (refused, cancelled, skipped, or failed),
-// unless a newer frame has already taken over reset ownership.
-void lose_reset(Ctx* c, const Job& j) {
-    if ((j.f.flags & ONR_RR_FRAME_RESET) && !j.enqueued && j.seq >= c->reset_seq) c->reset_lost = true;
-}
-
 // a frame's job: the guides laid out as placed footprints of one buffer from offset 0 (in_bytes in all) and the
 // output's rows (out_bytes); ONR_RR_UNSUPPORTED for an output format that is not written or a required guide not read
 int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp, UINT64& off, UINT64& obytes) {
@@ -3327,8 +3346,7 @@ int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLA
         j->out_bytes = obytes;
         j->out_pitch = ofp.Footprint.RowPitch;
     }
-    if (std::exchange(c->reset_lost, false)) j->f.flags |= ONR_RR_FRAME_RESET;
-    if (j->f.flags & ONR_RR_FRAME_RESET) c->reset_seq = j->seq;
+    apply_lost_reset(c, *j);
     return ONR_RR_OK;
 }
 
@@ -3427,9 +3445,10 @@ int32_t RecordInputs(void* ctx, const OnrRrFrame* f, void* list, void** job) {
         *job = p;
         return ONR_RR_OK;
     } catch (const std::exception& e) {
-        g_log("RecordInputs: %s", e.what());
+        const std::string what = exception_what(e);
+        g_log("RecordInputs: %s", what.c_str());
         if (j) lose_reset(c, *j);
-        return fail(ONR_RR_FAILED, e.what());
+        return fail(ONR_RR_FAILED, what);
     }
 }
 
@@ -4064,7 +4083,7 @@ void d3d_run_selftest(Ctx* c, D3dDevice& dx, std::string& direct) {
     } catch (const std::exception& e) {
         for (auto& b : out) dx.destroy(b);
         dx.destroy(args);
-        throw std::runtime_error(format_pipeline_error(c, "d3d12", "selftest", "selftest", e.what()));
+        throw std::runtime_error(format_pipeline_error(c, "d3d12", "selftest", "selftest", exception_what(e)));
     } catch (...) {
         for (auto& b : out) dx.destroy(b);
         dx.destroy(args);
@@ -4529,11 +4548,12 @@ int32_t record_d3d12_frame(void* ctx, const OnrRrFrame* f, void* list, uint32_t 
         return ONR_RR_OK;
     } catch (const std::exception& e) {
         if (j) lose_reset(c, *j);
+        const std::string what = exception_what(e);
         if (c->state != ONR_RR_STATE_FAILED) {
             c->state = ONR_RR_STATE_FAILED;
-            c->set_message(std::string("frame failed: ") + e.what());
+            c->set_message(std::string("frame failed: ") + what);
         }
-        return fail(ONR_RR_FAILED, e.what());
+        return fail(ONR_RR_FAILED, what);
     }
 }
 
@@ -4599,11 +4619,12 @@ int32_t RecordPost(void* ctx, void* job, void* list, uint32_t format) {
         d.unbind();
     } catch (const std::exception& e) {
         lose_reset(c, j);
+        const std::string what = exception_what(e);
         if (c->state != ONR_RR_STATE_FAILED) {
             c->state = ONR_RR_STATE_FAILED;
-            c->set_message(std::string("frame failed: ") + e.what());
+            c->set_message(std::string("frame failed: ") + what);
         }
-        rc = fail(ONR_RR_FAILED, e.what());
+        rc = fail(ONR_RR_FAILED, what);
     }
     c->jobs.erase(it);
     return rc;
@@ -4633,8 +4654,9 @@ int32_t PrepareDenoised(void* ctx, void* job, uint32_t edit, OnrRrDenoisedImage*
             g_log("denoised image buffer: %llu MB", (unsigned long long)(c->image->size >> 20));
         }
     } catch (const std::exception& e) {
-        g_log("PrepareDenoised: %s", e.what());
-        return fail(ONR_RR_FAILED, e.what());
+        const std::string what = exception_what(e);
+        g_log("PrepareDenoised: %s", what.c_str());
+        return fail(ONR_RR_FAILED, what);
     }
     j.image = c->image;
     j.edit = edit;
@@ -4664,11 +4686,12 @@ int32_t EnqueueNetwork(void* ctx, void* job, void* queue, uint32_t* exported) {
         j.enqueued = !j.post_pending;
     } catch (const std::exception& e) {
         lose_reset(c, j);
+        const std::string what = exception_what(e);
         if (c->state != ONR_RR_STATE_FAILED) {
             c->state = ONR_RR_STATE_FAILED;
-            c->set_message(std::string("frame failed: ") + e.what());
+            c->set_message(std::string("frame failed: ") + what);
         }
-        rc = fail(ONR_RR_FAILED, e.what());
+        rc = fail(ONR_RR_FAILED, what);
         j.post_pending = false;
         if (exported) *exported = 0;
     }
@@ -4708,11 +4731,12 @@ int32_t EnqueuePost(void* ctx, void* job, void* queue, uint32_t format) {
         j.enqueued = true;
     } catch (const std::exception& e) {
         lose_reset(c, j);
+        const std::string what = exception_what(e);
         if (c->state != ONR_RR_STATE_FAILED) {
             c->state = ONR_RR_STATE_FAILED;
-            c->set_message(std::string("frame failed: ") + e.what());
+            c->set_message(std::string("frame failed: ") + what);
         }
-        rc = fail(ONR_RR_FAILED, e.what());
+        rc = fail(ONR_RR_FAILED, what);
     }
     if (j.output_recorded) c->jobs.erase(it);
     return rc;
@@ -5249,11 +5273,12 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
         return ONR_RR_OK;
     } catch (const std::exception& e) {
         if (j) lose_reset(c, *j);
+        const std::string what = exception_what(e);
         if (c->state != ONR_RR_STATE_FAILED) {
             c->state = ONR_RR_STATE_FAILED;
-            c->set_message(std::string("frame failed: ") + e.what());
+            c->set_message(std::string("frame failed: ") + what);
         }
-        return fail(ONR_RR_FAILED, e.what());
+        return fail(ONR_RR_FAILED, what);
     }
 }
 
@@ -5271,7 +5296,7 @@ int32_t PrepareVkDevice(void* phys, const void* info, void* out, void** setup) {
         return ONR_RR_OK;
     } catch (const std::exception& e) {
         *static_cast<VkDeviceCreateInfo*>(out) = *static_cast<const VkDeviceCreateInfo*>(info);
-        return fail(ONR_RR_FAILED, e.what());
+        return fail(ONR_RR_FAILED, exception_what(e));
     }
 }
 
@@ -5640,6 +5665,20 @@ extern "C" void onr_test_memory_first(const char* in, char* out, size_t cap) {
     std::snprintf(out, cap, "%s", s.c_str());
 }
 
+extern "C" void onr_test_exception_what_bad_alloc(int custom_msg, char* out, size_t cap) {
+    if (!out || !cap) return;
+    struct CustomBadAlloc final : std::bad_alloc {
+        const char* what() const noexcept override { return "custom_allocator_exhausted"; }
+    };
+    try {
+        if (custom_msg) throw CustomBadAlloc{};
+        throw std::bad_alloc{};
+    } catch (const std::exception& e) {
+        const std::string s = exception_what(e);
+        std::snprintf(out, cap, "%s", s.c_str());
+    }
+}
+
 extern "C" int onr_test_cancel_reset_integrity() {
     auto* c = new Ctx;
     c->vk_host = true;
@@ -5710,7 +5749,42 @@ extern "C" int onr_test_cancel_reset_integrity() {
         return 7;
     }
 
-    // 5. Smaller-than-render guide on VK Host is accepted with padded=true and expanded pitch/rows.
+    // 5. Interleaved Record(A with RESET) -> Record(B without RESET) -> Cancel(A) -> EnqueueNetwork(B):
+    //    B was planned before Cancel(A), so apply_lost_reset() at enqueue time delivers A's reset to B.
+    {
+        f.flags = ONR_RR_FRAME_RESET;
+        std::unique_ptr<Job> jA, jB;
+        if (plan_job(c, &f, jA, nullptr, off, obytes) != ONR_RR_OK || !(jA->f.flags & ONR_RR_FRAME_RESET) || c->reset_lost) {
+            destroy_ctx(c);
+            return 9;
+        }
+        f.flags = 0;
+        if (plan_job(c, &f, jB, nullptr, off, obytes) != ONR_RR_OK || (jB->f.flags & ONR_RR_FRAME_RESET) || c->reset_lost) {
+            destroy_ctx(c);
+            return 10;
+        }
+        Job* pA = jA.get();
+        c->jobs[pA] = std::move(jA);
+        Cancel(c, pA);
+        if (!c->reset_lost) {
+            destroy_ctx(c);
+            return 11;
+        }
+        apply_lost_reset(c, *jB);
+        if (!(jB->f.flags & ONR_RR_FRAME_RESET) || c->reset_lost || c->reset_seq != jB->seq) {
+            destroy_ctx(c);
+            return 12;
+        }
+        // If B fails before finishing enqueue, lose_reset restores reset_lost cleanly.
+        lose_reset(c, *jB);
+        if (!c->reset_lost) {
+            destroy_ctx(c);
+            return 13;
+        }
+        c->reset_lost = false;
+    }
+
+    // 6. Smaller-than-render guide on VK Host is accepted with padded=true and expanded pitch/rows.
     OnrRrVkImage small_g{3, 0, uint32_t(VK_FORMAT_R16G16B16A16_SFLOAT), 320, 180, 0, 0, 0};
     f.flags = 0;
     f.diffuse_albedo.resource = &small_g;

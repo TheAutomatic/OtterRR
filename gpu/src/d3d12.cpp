@@ -1332,6 +1332,15 @@ std::vector<uint8_t> D3dDevice::elf_of(const std::string& spv_path, uint32_t sub
     return elf;
 }
 
+void D3dDevice::set_rs_pso(bool on) {
+    if (on != rs_pso_ && clear_range_.pso) {
+        if (bound_ == &clear_range_) bound_ = nullptr;
+        bury(static_cast<ID3D12PipelineState*>(clear_range_.pso));
+        clear_range_ = Kernel{};
+    }
+    rs_pso_ = on;
+}
+
 void D3dDevice::set_compiler(bool aco, bool strict) {
     const bool enabled = aco || strict;
     if (enabled != aco_enabled_ && clear_range_.pso) {

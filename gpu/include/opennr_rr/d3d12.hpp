@@ -88,7 +88,7 @@ public:
     uint32_t cache_hits() const { return hits_; }
     uint32_t cache_misses() const { return misses_; }
     const std::wstring& cache_dir() const { return cache_; }
-    void set_rs_pso(bool on) { rs_pso_ = on; }
+    void set_rs_pso(bool on);
     bool rs_pso() const { return rs_pso_; }
     uint32_t plain_psos() const { return plain_; }
     void set_compiler(bool aco, bool strict = false);
