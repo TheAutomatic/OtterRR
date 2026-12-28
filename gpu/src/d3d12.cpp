@@ -8,6 +8,7 @@
 
 #include "opennr_rr/d3d12.hpp"
 #include "rr_pal_binary.hpp"
+#include "selftest_mark.hpp"
 #include "rr_radv_spirv.hpp"
 
 #include <algorithm>
@@ -49,7 +50,17 @@ struct AmdDevice5 : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE CreateComputePipelineFromElf(AmdElfInfo*, REFIID, void**) = 0;
 };
 
+constexpr uint8_t kNopCs[] = {
+#include "nop_cs.inc"
+};
+
 namespace {
+
+HMODULE pin_d3d12_module() {
+    HMODULE m = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"d3d12.dll", &m) && m) return m;
+    return GetModuleHandleW(L"d3d12.dll");
+}
 
 void check(HRESULT hr, const char* what) {
     if (FAILED(hr)) {
@@ -112,12 +123,21 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
         auto k = reinterpret_cast<const uint8_t*>(key);
         auto it = std::search(e.begin(), e.end(), k, k + n);
         if (it == e.end() || std::search(it + 1, e.end(), k, k + n) != e.end()) throw std::runtime_error(std::string("ELF: one ") + (key + 1) + " expected");
-        return size_t(it - e.begin()) + n;
+        const size_t at = size_t(it - e.begin()) + n;
+        if (at + 5 > e.size()) throw std::runtime_error("ELF: truncated");
+        return at;
     };
+    // Refuse layouts newer than 3.6 before the driver or GPU sees the ELF unless OPENNR_DRIVER_PATH=trust.
+    {
+        const size_t v = find("\xae" "amdpal.version", 15);
+        if (e[v] != 0x92) throw std::runtime_error("ELF: unexpected amdpal.version encoding");
+        if (e[v + 1] != 3 || (e[v + 2] > 6 && !driver_path("trust")))
+            throw std::runtime_error("PAL metadata version " + std::to_string(e[v + 1]) + "." + std::to_string(e[v + 2]) + ", 3.6 expected");
+    }
     // Entries 1..3 at or past the spill threshold could be read from the spill table, where D3D12 keeps its own
-    // entries 0..3. With such a threshold the code may hold no scalar load at offsets 4..15 from any base (a
-    // conservative test: a buffer read there refuses the kernel too). Kernels whose push constants spill from the
-    // start keep their first three dwords unused (ingest).
+    // entries 0..3. With such a threshold the code may hold no scalar load at offsets 4..15 (or with a non-null
+    // SGPR offset SOFFSET != 0x7c, whose effective offset cannot be statically bounded) from any base. Kernels
+    // whose push constants spill from the start keep their first three dwords unused (ingest).
     size_t t = find("\xb0.spill_threshold", 17);
     const uint32_t thr = e[t] < 0x80 ? e[t] : e[t] == 0xcc ? e[t + 1] : e[t] == 0xcd ? uint32_t(e[t + 1] << 8 | e[t + 2]) : 0;
     if (thr <= 3) {
@@ -139,8 +159,11 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
             const uint64_t off = rd(h + 0x18, 8), size = rd(h + 0x20, 8);
             for (uint64_t a = off; a + 8 <= off + size; a += 4) {
                 const uint32_t w0 = uint32_t(rd(a, 4)), w1 = uint32_t(rd(a + 4, 4));
-                const uint32_t imm = w1 & 0xffffff;
-                if ((w0 & 0xfc000000u) == 0xf4000000u && imm >= 4 * std::max(thr, 1u) && imm < 16)
+                const uint32_t imm = w1 & 0xffffffu;
+                const uint32_t soff = (w1 >> 25) & 0x7fu;
+                if ((w0 & 0xfc000000u) == 0xf4000000u &&
+                    ((imm >= 4 * std::max(thr, 1u) && imm < 16) ||
+                     ((w1 & 0x01000000u) == 0 && soff != 0x7cu)))
                     throw std::runtime_error("ELF: a scalar load may read push constant dwords 0..2 through the spill table");
             }
         }
@@ -150,8 +173,17 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
     if (e[i] != 0xdc) throw std::runtime_error("ELF: reg map is not an array16");
     uint32_t n = (e[i + 1] << 8) | e[i + 2];
     i += 3;
+    if (n > 64) throw std::runtime_error("ELF: unexpected reg map size");
     for (uint32_t s = 0; s < n; ++s) {
-        if (e[i] == 0xce) { i += 5; continue; }   // special entry (global table, spill table, workgroup count) or unused
+        if (i >= e.size()) throw std::runtime_error("ELF: truncated");
+        if (e[i] == 0xce) {   // global table, spill table, workgroup count or unused
+            if (i + 5 > e.size()) throw std::runtime_error("ELF: truncated");
+            const uint32_t x = uint32_t(e[i + 1]) << 24 | uint32_t(e[i + 2]) << 16 | uint32_t(e[i + 3]) << 8 | e[i + 4];
+            if (x != 0xffffffffu && x != 0x10000000u && x != 0x10000002u && x != 0x10000006u)
+                throw std::runtime_error("ELF: unknown user data in the reg map");
+            i += 5;
+            continue;
+        }
         uint8_t v = e[i];
         if (v >= 0x80) throw std::runtime_error("ELF: reg map entry is not a fixint");
         if (v >= 1 && v <= 3) e[i] = uint8_t(62 + (v - 1));
@@ -215,7 +247,7 @@ bool create_carrier_root_signature(ID3D12Device* dev, uint32_t dwords, ID3D12Roo
     D3D12_ROOT_SIGNATURE_DESC rsd{1, &rp};
     ID3DBlob* blob = nullptr;
     ID3DBlob* msg = nullptr;
-    HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+    HMODULE d3d12 = pin_d3d12_module();
     if (!d3d12) return fail("GetModuleHandleW(d3d12.dll)", HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND));
     auto serialize = reinterpret_cast<decltype(&D3D12SerializeRootSignature)>(
         GetProcAddress(d3d12, "D3D12SerializeRootSignature"));
@@ -558,6 +590,7 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
         signal_failed_.store(false, std::memory_order_relaxed);
         dev_ = unwrap_d3d12_device(dev, /*allow_heap_fallback=*/true);
         if (!dev_) throw std::runtime_error("D3dDevice::init: null ID3D12Device");
+        pin_d3d12_module();
         {
             std::lock_guard<std::mutex> lock(g_alloc_track_m);
             ++g_live_d3d_devices;
@@ -571,6 +604,14 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
         AmdDevice5* x = nullptr;
         HRESULT hr = f->CreateInterface(dev_, kIID_AmdDevice5, (void**)&x);
         f->Release();
+        if (hr == E_NOINTERFACE) {
+            const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 65536, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+            ID3D12Resource* probe = nullptr;
+            if (dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&probe)) == E_OUTOFMEMORY)
+                hr = E_OUTOFMEMORY;
+            if (probe) probe->Release();
+        }
         check(hr, "IAmdExtD3DDevice5");
         ext_ = x;
 
@@ -1214,6 +1255,7 @@ void D3dDevice::copy_textures_to_buffer(const TexCopy* c, uint32_t n, const Buff
     cl_->ResourceBarrier(UINT(bar.size()), bar.data());
     for (uint32_t i = 0; i < n; ++i) {
         D3D12_RESOURCE_DESC rd = c[i].tex->GetDesc();
+        rd.Alignment = 0;   // D3D12 rejects USE_TIGHT_ALIGNMENT with non-zero Alignment
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         dev_->GetCopyableFootprints(&rd, 0, 1, c[i].off, &fp, nullptr, nullptr, nullptr);
         fp.Footprint.RowPitch = c[i].pitch;
@@ -1318,6 +1360,29 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
         std::fputs(line.c_str(), stderr);
         if (compiler_log_) compiler_log_(line.substr(0, line.size() - 1));
     };
+    auto create_elf_pso = [&](AmdElfInfo& info, const char* fallback_what) -> ID3D12PipelineState* {
+        // Chain the PAL ELF to IAmdExtD3DDevice5::CreateComputePipelineState with our root signature
+        // and minimal empty DXIL compute shader so the D3D12 runtime/debug layer knows the PSO's root
+        // signature. Falls back cleanly to CreateComputePipelineFromElf if unsupported.
+        auto* x = static_cast<AmdDevice5*>(ext_);
+        ID3D12PipelineState* pso = nullptr;
+        if (rs_pso_ && rs_) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+            d.pRootSignature = rs_;
+            d.CS = {kNopCs, sizeof kNopCs};
+            if (FAILED(x->CreateComputePipelineState(&info, &d, IID_PPV_ARGS(&pso))) || !pso) {
+                release(pso);
+                ++plain_;
+            }
+        }
+        if (!pso) {
+            const HRESULT hr = x->CreateComputePipelineFromElf(&info, IID_PPV_ARGS(&pso));
+            if (FAILED(hr)) { release(pso); check(hr, fallback_what); }
+        }
+        pal::require(pso != nullptr, "ELF import returned no pipeline");
+        pso->SetName(u8_to_path(stem).c_str());
+        return pso;
+    };
     if (aco_enabled_) {
         try {
             const char* env_target = nullptr;
@@ -1402,10 +1467,7 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
             AmdElfInfo info;
             info.elf = binary.data(); info.size = binary.size();
             std::copy(wg.begin(), wg.end(), info.threads);
-            ID3D12PipelineState* pso = nullptr;
-            const auto hr = static_cast<AmdDevice5*>(ext_)->CreateComputePipelineFromElf(&info, IID_PPV_ARGS(&pso));
-            if (FAILED(hr)) { release(pso); check(hr, "ACO CreateComputePipelineFromElf"); }
-            pal::require(pso != nullptr, "ACO import returned no pipeline");
+            ID3D12PipelineState* pso = create_elf_pso(info, "ACO CreateComputePipelineFromElf");
             k.pso = pso; k.aco = true;
             k.uses_set0 = (record.set0 >= 0);
             k.push_dwords = uint8_t((record.push_bytes + 3) / 4);
@@ -1433,7 +1495,7 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
     }
     // the C = 160 levels run fewer windows than there are CUs: WGP mode gives each workgroup all four SIMDs of a WGP, same code
     // (not on the RX 7000 set: measured there in CU mode)
-    if (std::filesystem::path(spv_path).stem().string().find("160_256") != std::string::npos && spv_path.find("-gfx11") == std::string::npos) {
+    if (stem.find("160_256") != std::string::npos && spv_path.find("-gfx11") == std::string::npos) {
         const uint8_t* key = reinterpret_cast<const uint8_t*>("\xa9.wgp_mode");
         auto it = std::search(patched.begin(), patched.end(), key, key + 10);
         if (it != patched.end() && it[10] == 0xc2) it[10] = 0xc3;
@@ -1442,8 +1504,7 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
     info.elf = patched.data();
     info.size = patched.size();
     elf_threads(elf, info.threads);
-    ID3D12PipelineState* pso = nullptr;
-    check(static_cast<AmdDevice5*>(ext_)->CreateComputePipelineFromElf(&info, IID_PPV_ARGS(&pso)), "CreateComputePipelineFromElf");
+    ID3D12PipelineState* pso = create_elf_pso(info, "CreateComputePipelineFromElf");
     k.pso = pso;
     if (stem == "clear_range" && !clear_range_.pso && pso) {
         pso->AddRef();

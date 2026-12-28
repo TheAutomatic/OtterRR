@@ -722,7 +722,7 @@ bool build_weights_onrw(const std::wstring& onrw_path, Weights& w, std::string& 
         std::ifstream f(std::filesystem::path(onrw_path), std::ios::binary);
         if (!f) throw std::runtime_error("cannot read ONRW01 file");
         std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), {});
-        return parse_onrw01_buffer(raw.data(), raw.size(), std::filesystem::path(onrw_path).string(), w, err);
+        return parse_onrw01_buffer(raw.data(), raw.size(), wide_to_utf8(onrw_path), w, err);
     } catch (const std::exception& e) {
         err = e.what();
         return false;

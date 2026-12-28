@@ -66,7 +66,21 @@ static void check_prologue(const Record& r) {
     if(r.rsrc2&(1<<10))require(s[r.user]==tgsize,"overwritten threadgroup size");
     require(s[125]==0x1234,"wrong address32 high word");
 }
+static std::string version_error(unsigned major, unsigned minor) {
+    Value v;v.kind=Value::Array;v.items={Value(major),Value(minor)};
+    Value m;m.kind=Value::Map;m.set("amdpal.version",v);
+    try { xgl_layout(m); } catch(const std::exception& e) { return e.what(); }
+    return {};
+}
+static void version_test() {
+    auto old=[](unsigned a,unsigned b){return version_error(a,b).find(kOldDriver)!=std::string::npos;};
+    require(old(3,5) && old(3,0) && old(2,9),"older driver metadata not classified as old");
+    require(!old(3,6) && version_error(3,6).find("PAL metadata version")==std::string::npos,"3.6 refused");
+    require(!old(3,7) && version_error(3,7).find("PAL metadata version 3.7")==0,"3.7 misclassified");
+    require(!old(4,0) && version_error(4,0).find("PAL metadata version 4.0")==0,"4.0 misclassified");
+}
 static void selftest() {
+    version_test();
     unsigned cases=0;
     for(bool set:{false,true})for(bool pointer:{false,true})for(bool grid:{false,true})
     for(bool tg:{false,true})for(unsigned n=0;n<=24;++n) {

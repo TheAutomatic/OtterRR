@@ -87,6 +87,10 @@ public:
     // ELFs taken from the cache / built since init
     uint32_t cache_hits() const { return hits_; }
     uint32_t cache_misses() const { return misses_; }
+    const std::wstring& cache_dir() const { return cache_; }
+    void set_rs_pso(bool on) { rs_pso_ = on; }
+    bool rs_pso() const { return rs_pso_; }
+    uint32_t plain_psos() const { return plain_; }
     void set_compiler(bool aco, bool strict = false);
     void set_compiler_log(std::function<void(const std::string&)> log) { compiler_log_ = std::move(log); }
 
@@ -258,6 +262,8 @@ private:
     uint32_t bound_rc61_ = 0;
     bool aco_enabled_ = false;
     bool aco_strict_ = false;
+    bool rs_pso_ = true;
+    uint32_t plain_ = 0;
     uint8_t tex_table_[8][48] = {};
     uint8_t tex_smp_[16] = {};
     struct RwView { ID3D12Resource* res = nullptr; uint32_t fmt = 0; };
