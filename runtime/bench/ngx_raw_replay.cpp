@@ -856,9 +856,18 @@ struct NgxHost {
             const std::string name = openrr::u8::narrow(fp.filename().wstring());
             std::string low = name;
             for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
-            if (low.find("otterrr") != std::string::npos || low.find("wronggpu") != std::string::npos ||
-                low.find("d4r") != std::string::npos || low.find("nvngx") != std::string::npos ||
-                low.find("dlssnr") != std::string::npos) {
+            std::string full_low = openrr::u8::narrow(fp.wstring());
+            for (char& c : full_low) {
+                if (c == '/') c = '\\';
+                else c = char(std::tolower(static_cast<unsigned char>(c)));
+            }
+            const bool is_asi = (low.size() >= 4 && low.compare(low.size() - 4, 4, ".asi") == 0);
+            const bool in_plugin_dir =
+                (full_low.find("\\plugins\\") != std::string::npos ||
+                 full_low.find("\\custom\\") != std::string::npos);
+            if (is_asi || in_plugin_dir ||
+                low.find("otterrr") != std::string::npos || low.find("openrr") != std::string::npos ||
+                low.find("nvngx") != std::string::npos || low.find("dlss") != std::string::npos) {
                 out.push_back(LoadedModuleInfo{name, openrr::u8::narrow(fp.wstring()), sha256_file_hex(fp)});
             }
         }

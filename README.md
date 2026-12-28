@@ -141,12 +141,11 @@ LoadAsiPlugins=true
 > 口径说明：显存列为独立第 1 轮（r1）DXGI 进程本地显存净增（MiB），非内部特征字段估算值；`PSNR_01` 为 24 帧 RTX 5090（`310.9.1.0`）输出参照下非 DRS 抽样均值（全 7 档全部实现 0 非有限值与 98/98 输入哈希门禁通过）。经逐段核验，OtterRR 提取使用的全部 186 项 Preset F 权重、24 项标量与噪声表在 `310.9.1.0` 与 `310.9.16.0` 间 100% 逐字节一致（数据采自 `v2.0.0-alpha` 定版性能/画质基准，`v2.0.1` 的 D3D12 直通主干与渲染算子不变）。
 
 <details>
-<summary>展开查看：OptiScaler 完整游戏链路开销、跨卡/跨方案对比参考与 DRS 动态分辨率显存稳定性</summary>
+<summary>展开查看：OptiScaler 完整游戏链路开销、跨卡参照与 DRS 动态分辨率显存稳定性</summary>
 
-- **OptiScaler 完整游戏链路观测差**：经 `OptiScaler (dxgi.dll)` 挂载运行（含状态保存/恢复与交换链集成），RX 9070 XT 在 4K Quality 下相对原生直调的观测差值为 **+0.004 ~ +0.087 ms**（`v2.0` 7.208 ms、`Ultra Performance` 7.873 ms、`Balanced` 8.993 ms、`Full` 9.416 ms、`Fidelity` 13.044 ms）；因宿主进程与交换链差异，第 1 轮进程显存净增相对原生直调约高 +100.3 MiB。同挂载路径下 **`Ultra Performance`（7.873 ms）较 WrongGPU v0.6.5 Fast（13.733 ms）耗时低 42.7%**。
-- **跨显卡速度参照（4K Quality 统一 240 帧双中项 P50）**：
+- **OptiScaler 完整游戏链路观测差**：经 `OptiScaler (dxgi.dll)` 挂载运行（含状态保存/恢复与交换链集成），RX 9070 XT 在 4K Quality 下相对原生直调的观测差值为 **+0.004 ~ +0.087 ms**（`v2.0` 7.208 ms、`Ultra Performance` 7.873 ms、`Balanced` 8.993 ms、`Full` 9.416 ms、`Fidelity` 13.044 ms）；因宿主进程与交换链差异，第 1 轮进程显存净增相对原生直调约高 +100.3 MiB。
+- **跨显卡与官方方案参照（4K Quality 统一 240 帧双中项 P50）**：
   - NVIDIA 参照平台：RTX 5090 2.918 ms、RTX 5080 FE 5.155 ms、RTX 4080 5.805 ms、RTX 5070 Ti 6.161 / 6.352 ms（两张零售样卡独立测得）、RTX 5070 8.671 ms。RX 9070 XT 上 **`OtterRR v2.0`（7.121 ms）与 `Ultra Performance`（7.847 ms）分别较 RTX 5070 耗时低 17.9% 与 9.5%**，`Performance` 在 4K Performance（5.482 vs 5.658 ms）低 3.1%。
-  - RX 9070 XT 同类第三方方案：**`OtterRR Full`（9.355 ms）较 d4r（`windows.11.30` 默认 1.5×，11.855 ms）耗时低 21.1%**、第 1 轮进程显存净增低 156.4 MiB；`v2.0` 较 d4r 1.25× 耗时低 38.4% 且运动一致性接近（36.66 vs 36.78 dB）；WrongGPU v0.6.5（OptiScaler 插件）Fast / Accurate 为 13.733 / 15.057 ms（第 1 轮进程显存净增 1573.3–1575.3 MiB）。
   - 合成解析场景 16-spp 目标参考（vs 官方 FSR-RR 1.2.1 + FSR 4.1.2）：在 24 组同轮配对中，OtterRR 相对 16-spp 参考的亮度 SNR 均高出 **+1.23 ~ +4.85 dB**；在 4K Quality 与 4K Native AA 下，`v2.0` 平均重建耗时为 6.962 ms 与 14.202 ms，较同轮 FSR-RR + FSR 4（7.323 与 15.450 ms）分别低 **4.9%** 与 **8.1%**。
 - **DRS 动态分辨率显存稳定性（4K Quality · 60 帧稳态 + 64 帧含 16 次动态 reset 切分辨率）**：`Full`（653.0 → 653.0 MB）、`Ultra Performance`（653.0 → 653.0 MB）、`v2.0`（654.0 → 654.0 MB）测试器特征显存读数均维持 **0 MB 增量**，避免切分辨率导致显存翻倍，并在容量内保留 1.5× 内部历史与曝光防止画面瞬闪。
 
