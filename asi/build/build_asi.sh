@@ -243,6 +243,7 @@ pool_wait
 
 python3 asi/build/build_shaders.py "$glslang" gpu "$stage/OtterRR/shaders" --jobs "$jobs"
 python3 asi/build/build_shaders.py "$glslang" gpu "$stage/OtterRR/shaders-gfx11" --gfx11 --jobs "$jobs"
+python3 tools/fp8_mix_check.py "$stage/OtterRR/shaders" "$stage/OtterRR/shaders-gfx11"
 cp -- asi/tools/otterrr-cap-check.py "$stage/OtterRR/tools/otterrr-cap-check.py"
 chmod 755 "$stage/OtterRR/tools/otterrr-cap-check.py"
 cp asi/OtterRR.ini "$stage/OtterRR.ini"
@@ -292,6 +293,9 @@ if [[ "${OPENRR_BUILD_ACO:-1}" == "1" ]]; then
             --target "$aco_target" --capture-dir "$out/aco-capture-$aco_target" \
             "${aco_common_args[@]}"
     done
+fi
+if [[ -f "$stage/OtterRR/aco/gfx1201/openrr-d3d12-v1/manifest.json" && -f "$stage/OtterRR/aco/gfx1200/openrr-d3d12-v1/manifest.json" ]]; then
+    python3 tools/check_aco_set.py "$stage/OtterRR"
 fi
 cp -- asi/ngx_raw_capture.ini "$nv_stage/ngx_raw_capture.ini"
 python3 - "$nv_stage" <<'PY'

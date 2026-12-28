@@ -319,6 +319,12 @@ def main():
                     f"got 0.0810={n_emb} 0.31={n_mlp}"
                 )
         print("fail-closed shader gate PASS (6 _relu_lt hashes distinct, embed GELU & MLP ReLU constants verified)")
+        fp8_gate = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "fp8_mix_check.py"))
+        if os.path.isfile(fp8_gate):
+            rc_fp8 = subprocess.run([sys.executable, fp8_gate, out_dir], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if rc_fp8.returncode != 0:
+                raise RuntimeError(f"fail-closed FP8 mix gate failed:\n{rc_fp8.stdout}")
+            print(rc_fp8.stdout.strip())
 
     print(f"built {len(jobs)} runtime SPIR-V shaders in {out_dir}")
     return 0
