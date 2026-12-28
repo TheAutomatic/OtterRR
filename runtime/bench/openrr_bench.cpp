@@ -160,6 +160,7 @@ std::vector<uint16_t> ReadbackTextureHalf(ID3D12Device* dev, ID3D12CommandQueue*
                                           void (*notifyListReset)(void*, void*) = nullptr)
 {
     D3D12_RESOURCE_DESC desc = tex.res->GetDesc();
+    desc.Alignment = 0;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp {};
     UINT64 total = 0;
     dev->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &total);
@@ -257,6 +258,7 @@ void UploadPattern(ID3D12Device* dev, ID3D12CommandQueue* q, ID3D12CommandAlloca
 
     auto uploadOne = [&](GpuTex& t, const void* raw, uint32_t bpp) {
         D3D12_RESOURCE_DESC desc = t.res->GetDesc();
+        desc.Alignment = 0;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp {};
         UINT64 total = 0;
         dev->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &total);

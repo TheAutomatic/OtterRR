@@ -1354,7 +1354,8 @@ int main(int argc, char** argv) {
 
             for (auto& [k, ub] : batches) {
                 auto& te = *ub.entry;
-                const D3D12_RESOURCE_DESC fp_desc = te.res->GetDesc();
+                D3D12_RESOURCE_DESC fp_desc = te.res->GetDesc();
+                fp_desc.Alignment = 0;
                 D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
                 UINT num_rows = 0;
                 UINT64 row_bytes = 0, total_bytes = 0;
@@ -1483,6 +1484,7 @@ int main(int argc, char** argv) {
             UINT64 out_row_bytes = 0, out_total = 0;
             if (frame_output_res && want_readback) {
                 D3D12_RESOURCE_DESC od = frame_output_res->GetDesc();
+                od.Alignment = 0;
                 dx.dev->GetCopyableFootprints(&od, 0, 1, 0, &out_fp, &out_nr, &out_row_bytes, &out_total);
                 require(out_total > 0 && out_total != UINT64_MAX && out_row_bytes > 0 &&
                         out_nr >= out_sub_y + out_h &&

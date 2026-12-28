@@ -315,6 +315,7 @@ static void UploadTextures(Dev& dev, const std::vector<std::pair<GpuTex*, const 
     for (auto& [t, data] : items)
     {
         D3D12_RESOURCE_DESC desc = t->res->GetDesc();
+        desc.Alignment = 0;
         Foot f { t, data, {}, 0 };
         UINT64 thisTotal = 0;
         d->GetCopyableFootprints(&desc, 0, 1, 0, &f.fp, nullptr, nullptr, &thisTotal);
@@ -371,6 +372,7 @@ static std::vector<uint16_t> ReadbackOutput(Dev& dev, GpuTex& tex)
 {
     ID3D12Device* d = dev.device.Get();
     D3D12_RESOURCE_DESC desc = tex.res->GetDesc();
+    desc.Alignment = 0;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp {};
     UINT64 total = 0;
     d->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &total);

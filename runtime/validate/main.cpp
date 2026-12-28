@@ -332,6 +332,7 @@ int wmain(int argc, wchar_t** argv) {
                            : make_tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (re9) {
             D3D12_RESOURCE_DESC dd = tex[5].res->GetDesc();
+            dd.Alignment = 0;
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
             dev->GetCopyableFootprints(&dd, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
             printf("RE9 formats (%s): colour %d, albedos %d, depth %d (plane 0 footprint: format %d, row pitch %u), hit %d, output %d%s\n",

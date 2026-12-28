@@ -41,6 +41,8 @@
 #include "opennr_rr/d3d12.hpp"
 #include "opennr_rr/engine.hpp"
 #include "opennr_rr/gpu_arch.hpp"
+#include "rr_pal_binary.hpp"
+#include "selftest_mark.hpp"
 #include "opennr_rr_api.h"
 #include "vk_host.hpp"
 #include "aco_runtime_trace.hpp"
@@ -82,8 +84,30 @@ inline bool flow_env_enabled() {
     return e && strcmp(e, "0") != 0;
 }
 
+std::string memory_first(const std::string& what) {
+    static constexpr const char* kCodes[] = {"(0x8007000e)", "failed (-1)", "failed (-2)", "bad allocation"};
+    if (what.rfind(ONR_RR_OUT_OF_MEMORY, 0) != 0) {
+        for (const char* code : kCodes) {
+            if (what.find(code) != std::string::npos) return ONR_RR_OUT_OF_MEMORY + what;
+        }
+    }
+    return what;
+}
+
+void check_hr(HRESULT hr, const char* what) {
+    if (SUCCEEDED(hr)) return;
+    char b[200];
+    snprintf(b, sizeof b, "%s failed (0x%08lx)", what, static_cast<unsigned long>(hr));
+    throw std::runtime_error(b);
+}
+
+void check_vk(VkResult r, const char* what) {
+    if (r == VK_SUCCESS) return;
+    throw std::runtime_error(std::string(what) + " failed (" + std::to_string(int(r)) + ")");
+}
+
 int32_t fail(int32_t code, const std::string& what) {
-    std::snprintf(t_error, sizeof(t_error), "%s", what.c_str());
+    std::snprintf(t_error, sizeof(t_error), "%s", memory_first(what).c_str());
     return code;
 }
 
@@ -303,9 +327,9 @@ struct SharedBuffer {
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         HRESULT hr = d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res));
-        if (FAILED(hr)) throw std::runtime_error("shared buffer: CreateCommittedResource 0x" + std::to_string(unsigned(hr)));
+        check_hr(hr, "shared buffer: CreateCommittedResource");
         hr = d->CreateSharedHandle(res, nullptr, GENERIC_ALL, nullptr, &handle);
-        if (FAILED(hr)) throw std::runtime_error("shared buffer: CreateSharedHandle 0x" + std::to_string(unsigned(hr)));
+        check_hr(hr, "shared buffer: CreateSharedHandle");
         size = rd.Width;
     }
 
@@ -317,7 +341,7 @@ struct SharedBuffer {
         bi.size = size;
         bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        if (vkCreateBuffer(dev.vk(), &bi, nullptr, &buf) != VK_SUCCESS) throw std::runtime_error("vkCreateBuffer (shared)");
+        check_vk(vkCreateBuffer(dev.vk(), &bi, nullptr, &buf), "vkCreateBuffer (shared)");
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(dev.vk(), buf, &req);
         VkMemoryWin32HandlePropertiesKHR props{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
@@ -334,7 +358,7 @@ struct SharedBuffer {
         D3D12_RESOURCE_DESC rd = res->GetDesc();
         ai.allocationSize = std::max<UINT64>(req.size, d->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes);
         ai.memoryTypeIndex = dev.mem_type_index(req.memoryTypeBits & props.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (vkAllocateMemory(dev.vk(), &ai, nullptr, &mem) != VK_SUCCESS) throw std::runtime_error("import of a D3D12 buffer");
+        check_vk(vkAllocateMemory(dev.vk(), &ai, nullptr, &mem), "import of a D3D12 buffer");
         vkBindBufferMemory(dev.vk(), buf, mem, 0);
         VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         da.buffer = buf;
@@ -357,12 +381,12 @@ struct SharedFence {
     VkSemaphore sem = VK_NULL_HANDLE;
 
     void create(ID3D12Device* d, Device& dev, const VkFns& fn) {
-        if (FAILED(d->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence)))) throw std::runtime_error("shared fence");
-        if (FAILED(d->CreateSharedHandle(fence, nullptr, GENERIC_ALL, nullptr, &handle))) throw std::runtime_error("shared fence handle");
+        check_hr(d->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence)), "shared fence");
+        check_hr(d->CreateSharedHandle(fence, nullptr, GENERIC_ALL, nullptr, &handle), "shared fence handle");
         VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
         ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
-        if (vkCreateSemaphore(dev.vk(), &si, nullptr, &sem) != VK_SUCCESS) throw std::runtime_error("vkCreateSemaphore");
+        check_vk(vkCreateSemaphore(dev.vk(), &si, nullptr, &sem), "vkCreateSemaphore");
         VkImportSemaphoreWin32HandleInfoKHR im{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR};
         im.semaphore = sem;
         im.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
@@ -410,6 +434,8 @@ struct Copy {
     bool direct = false;     // D3D12: read from the texture itself, view `slot` of the recording's table
     uint32_t tw = 0, th = 0; // the texture's size
     uint32_t fmt = 0;        // its DXGI_FORMAT or VkFormat
+    uint32_t rows = 0;       // row count of the copied/padded buffer region (>= th)
+    bool padded = false;     // subrect read extends past texture bounds; buffer region is zero-padded
 };
 
 struct Job {
@@ -498,6 +524,9 @@ struct Ctx {
     uint64_t value = 0;
     std::shared_ptr<SharedBuffer> input, output, image;
     std::vector<std::shared_ptr<SharedBuffer>> retired;
+    ID3D12Resource* bridge_zeros = nullptr;   // zero-filled DEFAULT buffer for D3D12 bridge padded guide copies
+    UINT64 bridge_zeros_size = 0;
+    std::vector<ID3D12Resource*> retired_d3d;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd[kSubmits] = {};
     VkFence done[kSubmits] = {};
@@ -520,6 +549,7 @@ struct Ctx {
     Buffer out16;
     I2 guide_size{};
     uint64_t seq = 0, frames = 0;
+    uint64_t reset_seq = 0;            // sequence number of the last frame planned with a reset
     float gpu_last = 0;
     std::vector<float> gpu_hist;
     float gpu_raw_last = 0;
@@ -535,6 +565,8 @@ struct Ctx {
     float logged_dm_scale = 1.0f;
     int logged_more = -1;              // the V4 guides' presence (and the hit distance's absence) last logged
     bool logged_ray = false;
+    uint32_t logged_small = 0;         // bitmask of guide slots logged as smaller than render extent
+    bool reset_lost = false;           // reset requested by a refused, cancelled, skipped, or failed frame
     GuideStats stats[2];               // disocclusion mask, SSS guide
     std::shared_ptr<std::atomic<bool>> stats_busy = std::make_shared<std::atomic<bool>>(false);   // a summing thread runs
     std::thread stats_thread;
@@ -592,8 +624,8 @@ struct Ctx {
 #endif
 
     void set_message(const std::string& s) {
-        message = s;
-        g_log("%s", s.c_str());
+        message = memory_first(s);
+        g_log("%s", message.c_str());
     }
 };
 
@@ -793,6 +825,12 @@ bool slim_profile_supported(const OnrSlimWeights& sw) {
     return sw.header.c_dim == 64 && sw.header.num_heads == 2 && sw.header.mlp_hid == 96 &&
            !sw.lf_on && (sw.header.flags & kSlimFlagOnePass) != 0u &&
            sw.header.shift_dec_even == 0 && sw.header.shift_dec_odd == 0;
+}
+
+bool should_rollback_quality_patch(bool patch_applied, bool custom_diff_applied, bool headfa_want, bool slim_want,
+                                   bool v2_want, bool lite_want, bool lite_built, bool lite_failed) {
+    return patch_applied && !custom_diff_applied && !headfa_want && !slim_want && !v2_want &&
+           lite_want && (!lite_built || lite_failed);
 }
 
 void build_network(Ctx* c) {
@@ -1099,17 +1137,35 @@ void build_network(Ctx* c) {
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         }
         if (c->lite_want && !c->lite_started.exchange(true)) build_lite(c);
-        // Atomic post-build HeadFA / L1 Slim fail-closed check: never upload HeadFA/Slim weights without loaded kernels.
+        // Atomic post-build HeadFA / L1 Slim / Quality fail-closed check: never upload patched weights without their kernels.
         bool need_hfa_rollback = false;
         bool need_slim_rollback = false;
         bool need_v2_rollback = false;
+        bool need_quality_rollback = false;
         bool hfa4_ready_for_v2_fb = false;
         {
             std::lock_guard l(c->m);
             need_hfa_rollback = c->headfa_want && !c->hfa4_ok;
             need_slim_rollback = c->slim_want && !slim_env_requested() && (!c->slim_ok || !c->hfa4_ok);
             need_v2_rollback = c->v2_want && !v2_weights_env_requested() && !c->v2_ok;
+            need_quality_rollback = should_rollback_quality_patch(
+                c->patch_applied, c->custom_diff_applied, c->headfa_want, c->slim_want, c->v2_want,
+                c->lite_want.load(), c->lite_built.load(), c->lite_failed.load());
             hfa4_ready_for_v2_fb = c->hfa4_ok;
+        }
+        if (need_quality_rollback) {
+            std::string serr;
+            if (!build_weights(c->dlssd_path, c->w, serr)) throw std::runtime_error("nvngx_dlssd.dll: " + serr);
+            std::string rollback_note;
+            {
+                std::lock_guard l(c->m);
+                c->patch_applied = false;
+                c->custom_weights = c->w.from_onrw || slim_env_requested() || v2_weights_env_requested();
+                c->active_preset = ONR_RR_PRESET_FULL;
+                c->preset_note = "fallback to Full (fast kernels unavailable)";
+                rollback_note = c->preset_note;
+            }
+            g_log("fast kernels unavailable after build_lite; reloaded stock DLL weights for quality preset (%s)", rollback_note.c_str());
         }
         if (need_v2_rollback) {
             bool bal_ok = false;
@@ -2024,6 +2080,15 @@ void record_submit(Ctx* c, int k, bool timed, F&& record) {
 
 void log_vram(Ctx* c);
 
+void bump_drs_max_render(I2 render, I2 out_size, I2& max_render) {
+    if (render.x > max_render.x || render.y > max_render.y) {
+        const int32_t grow_x = std::min(out_size.x, int32_t(int64_t(render.x) * 5 / 4));
+        const int32_t grow_y = std::min(out_size.y, int32_t(int64_t(render.y) * 5 / 4));
+        max_render = {std::max({max_render.x, render.x, grow_x}),
+                      std::max({max_render.y, render.y, grow_y})};
+    }
+}
+
 // the network for a frame on device d: weights and kernels built in the background, the engine set up here (it
 // uploads) and sized; idle() makes sure nothing of ours still runs before buffers change. Whether the network runs.
 template <class F>
@@ -2154,6 +2219,9 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
     if (network && (c->engine.render().x != render.x || c->engine.render().y != render.y || c->engine.output().x != c->out_size.x ||
                     c->engine.output().y != c->out_size.y || !c->engine.sized_for_mode())) {
         idle();
+        // Dynamic resolution growing past the initial create size: reserve +25% headroom (capped at output)
+        // so consecutive upward DRS steps avoid repeated reallocations and temporal history resets.
+        bump_drs_max_render(render, c->out_size, c->max_render);
         c->engine.resize(render, c->out_size, {std::max(render.x, c->max_render.x), std::max(render.y, c->max_render.y)});
         const bool skip_prealloc_out16 =
             ((((c->use_d3d && c->direct_ok) || (c->vk_host && c->vk_direct_out_ok)) && c->engine.output_image_ok()) ||
@@ -2314,6 +2382,14 @@ bool free_ctx(Ctx* c) {
     if (c->output) c->output->release(v);
     if (c->image) c->image->release(v);
     for (auto& b : c->retired) b->release(v);
+    if (c->bridge_zeros) {
+        c->bridge_zeros->Release();
+        c->bridge_zeros = nullptr;
+        c->bridge_zeros_size = 0;
+    }
+    for (ID3D12Resource* r : c->retired_d3d)
+        if (r) r->Release();
+    c->retired_d3d.clear();
     c->toVk.release(v);
     c->fromVk.release(v);
     for (int k = 0; k < 2; ++k)
@@ -2329,7 +2405,7 @@ bool free_ctx(Ctx* c) {
 bool ctx_retired(Ctx* c) {
     if (c->stats_busy && c->stats_busy->load()) return false;
     if (c->d3d && FAILED(c->d3d->GetDeviceRemovedReason())) return true;
-    if (c->use_d3d && c->dx && !c->dx->all_retired()) return false;
+    if (c->dx && !c->dx->all_retired()) return false;
     if (c->vk_host && c->dev.vk()) {
         if (onr::vk_device_is_destroyed(c->dev.vk())) return true;
         if (!c->dev.all_retired()) return false;
@@ -2432,7 +2508,7 @@ void sweep_retired(VkDevice destroyed_vk = VK_NULL_HANDLE) {
                               static_cast<void*>(r.c), r.sweeps, vram_mb, stats_busy,
                               d.own_fence ? 1 : 0, d.active_queries, d.active_queries_null_pool,
                               d.grave, d.vset_inflight, hqp, d.tracked ? 1 : 0);
-                    } else if (r.c->use_d3d && r.c->dx) {
+                    } else if (r.c->dx) {
                         const auto d = r.c->dx->retire_diag();
                         g_log("sweep_retired: retired context %p still awaiting GPU completion proof after %u sweeps (backend=d3d12, vram=%.0f MB, stats_busy=%d, slots=%u, overflow=%u, grave=%u, d3d_tracked=%d)",
                               static_cast<void*>(r.c), r.sweeps, vram_mb, stats_busy,
@@ -2730,7 +2806,7 @@ void create_vk_host(Ctx* c, const OnrRrVkDevice& v) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
         qi.queryCount = kMaxQueries;
-        if (vkCreateQueryPool(c->dev.vk(), &qi, nullptr, &c->hqp[s]) != VK_SUCCESS) throw std::runtime_error("vkCreateQueryPool");
+        check_vk(vkCreateQueryPool(c->dev.vk(), &qi, nullptr, &c->hqp[s]), "vkCreateQueryPool");
     }
     c->vhq_seq = c->dev.create_host_coherent(Ctx::kHostSlots * sizeof(uint64_t), reinterpret_cast<void**>(&c->vhq_seq_map));
     if (c->vhq_seq_map) memset(c->vhq_seq_map, 0, Ctx::kHostSlots * sizeof(uint64_t));
@@ -2771,6 +2847,10 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
         if (choice == ONR_RR_BACKEND_CHOICE_AUTO) {
             if (const char* e = getenv("ONR_RR_BACKEND"))
                 choice = !_stricmp(e, "vulkan") ? ONR_RR_BACKEND_CHOICE_VULKAN : !_stricmp(e, "d3d12") ? ONR_RR_BACKEND_CHOICE_D3D12 : choice;
+        }
+        if (driver_path("safe")) {
+            choice = ONR_RR_BACKEND_CHOICE_VULKAN;
+            c->d3d_message = "OPENNR_DRIVER_PATH=safe";
         }
         std::wstring dir = module_dir();
         g_log.open(in->log_path ? std::wstring(in->log_path) : dir + L"\\OtterRR.log", g_live.load() == 1);
@@ -2847,19 +2927,19 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         pci.queueFamilyIndex = c->dev.family();
-        if (vkCreateCommandPool(c->dev.vk(), &pci, nullptr, &c->pool) != VK_SUCCESS) throw std::runtime_error("vkCreateCommandPool");
+        check_vk(vkCreateCommandPool(c->dev.vk(), &pci, nullptr, &c->pool), "vkCreateCommandPool");
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cai.commandPool = c->pool;
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cai.commandBufferCount = kSubmits;
-        if (vkAllocateCommandBuffers(c->dev.vk(), &cai, c->cmd) != VK_SUCCESS) throw std::runtime_error("vkAllocateCommandBuffers");
+        check_vk(vkAllocateCommandBuffers(c->dev.vk(), &cai, c->cmd), "vkAllocateCommandBuffers");
         for (int s = 0; s < kSubmits; ++s) {
             VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            vkCreateFence(c->dev.vk(), &fci, nullptr, &c->done[s]);
+            check_vk(vkCreateFence(c->dev.vk(), &fci, nullptr, &c->done[s]), "vkCreateFence");
             VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             q.queryType = VK_QUERY_TYPE_TIMESTAMP;
             q.queryCount = kMaxQueries;
-            vkCreateQueryPool(c->dev.vk(), &q, nullptr, &c->qp[s]);
+            check_vk(vkCreateQueryPool(c->dev.vk(), &q, nullptr, &c->qp[s]), "vkCreateQueryPool");
         }
         c->state = ONR_RR_STATE_BUILDING;
         c->message = "building the network";
@@ -2868,7 +2948,14 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
         return ONR_RR_OK;
     } catch (const std::exception& e) {
         g_log("create failed: %s", e.what());
+        const std::string driver = c->dev.info().driver_info;
         destroy_ctx(c);
+        if (std::strstr(e.what(), pal::kOldDriver)) {
+            char b[200];
+            const std::string ver = driver.empty() ? std::string("unknown") : driver.substr(0, driver.find(" ("));
+            snprintf(b, sizeof b, ONR_RR_OLD_DRIVER, ver.c_str());
+            return fail(ONR_RR_UNSUPPORTED, b);
+        }
         return fail(ONR_RR_FAILED, e.what());
     }
 }
@@ -2995,6 +3082,7 @@ void stats_record(Ctx* c, const Job& j, ID3D12GraphicsCommandList* cl) {
         if (!j.in[slot[k]].present) continue;
         auto* r = static_cast<ID3D12Resource*>(tex[k]->resource);
         D3D12_RESOURCE_DESC rd = r->GetDesc();
+        rd.Alignment = 0;   // D3D12 rejects USE_TIGHT_ALIGNMENT with non-zero Alignment
         GuideStats& s = c->stats[k];
         UINT64 total = 0;
         c->d3d->GetCopyableFootprints(&rd, 0, 1, 0, &s.fp, nullptr, nullptr, &total);
@@ -3055,11 +3143,18 @@ int32_t refuse_guide(Ctx* c, const char* name, const char* kind, uint32_t format
     return fail(ONR_RR_UNSUPPORTED, std::string(name) + " has " + kind + " " + std::to_string(format) + ", which is not read");
 }
 
+// Preserve ONR_RR_FRAME_RESET from a frame that never finished (refused, cancelled, skipped, or failed),
+// unless a newer frame has already taken over reset ownership.
+void lose_reset(Ctx* c, const Job& j) {
+    if ((j.f.flags & ONR_RR_FRAME_RESET) && !j.enqueued && j.seq >= c->reset_seq) c->reset_lost = true;
+}
+
 // a frame's job: the guides laid out as placed footprints of one buffer from offset 0 (in_bytes in all) and the
 // output's rows (out_bytes); ONR_RR_UNSUPPORTED for an output format that is not written or a required guide not read
 int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp, UINT64& off, UINT64& obytes) {
     j = std::make_unique<Job>();
     j->seq = ++c->seq;
+    c->reset_lost |= (f->flags & ONR_RR_FRAME_RESET) != 0;   // preserved if this frame is refused below
     memcpy(&j->f, f, std::min<size_t>(f->size, sizeof(OnrRrFrame)));
     j->f.size = sizeof(OnrRrFrame);
     // a host from before the V4 tail gave the layer's opacity knowing it was not read: it stays unread
@@ -3083,7 +3178,35 @@ int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLA
     const OnrRrTexture* tex[G_COUNT];
     frame_textures(*g, tex);
     off = 0;
+    auto check_small_guide = [&](int slot, uint32_t tw, uint32_t th, uint32_t req_w, uint32_t req_h,
+                                 uint32_t& need_w, uint32_t& need_h, bool& padded) -> int32_t {
+        if (tex[slot]->x > 65535u || tex[slot]->y > 65535u) {
+            return fail(ONR_RR_INVALID_ARGUMENT,
+                        "guide " + std::to_string(slot) + " subrect origin (" + std::to_string(tex[slot]->x) + ", " +
+                            std::to_string(tex[slot]->y) + ") exceeds 16-bit limit");
+        }
+        const uint64_t end_x = uint64_t(tex[slot]->x) + req_w;
+        const uint64_t end_y = uint64_t(tex[slot]->y) + req_h;
+        padded = end_x > tw || end_y > th;
+        const uint64_t nw = std::max<uint64_t>(tw, end_x);
+        const uint64_t nh = std::max<uint64_t>(th, end_y);
+        if (nw > 65535u || nh > 65535u) {
+            return fail(ONR_RR_INVALID_ARGUMENT,
+                        "guide " + std::to_string(slot) + " padded extent " + std::to_string(nw) + "x" +
+                            std::to_string(nh) + " exceeds limit");
+        }
+        need_w = uint32_t(nw);
+        need_h = uint32_t(nh);
+        if (padded && !(c->logged_small & (1u << uint32_t(slot)))) {
+            c->logged_small |= (1u << uint32_t(slot));
+            g_log("guide %d (%ux%u, subrect %u,%u) is smaller than read extent %ux%u: out-of-bounds pixels read as zeros",
+                  slot, tw, th, tex[slot]->x, tex[slot]->y, req_w, req_h);
+        }
+        return ONR_RR_OK;
+    };
     for (int i = 0; i < G_COUNT; ++i) {
+        const uint32_t req_w = i == G_TLMV ? 1u : j->f.render_width;
+        const uint32_t req_h = i == G_TLMV ? 1u : j->f.render_height;
         if (tex[i]->resource && c->vk_host) {
             // Vulkan: the mip level's rows at 256-byte pitch, as the D3D12 footprints
             auto* im = static_cast<const OnrRrVkImage*>(tex[i]->resource);
@@ -3101,25 +3224,18 @@ int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLA
                 }
                 continue;
             }
-            const uint32_t req_w = i == G_TLMV ? 1u : j->f.render_width;
-            const uint32_t req_h = i == G_TLMV ? 1u : j->f.render_height;
-            if (tex[i]->x > 65535u || tex[i]->y > 65535u ||
-                uint64_t(tex[i]->x) + req_w > im->width || uint64_t(tex[i]->y) + req_h > im->height) {
-                return fail(ONR_RR_INVALID_ARGUMENT,
-                            "guide " + std::to_string(i) + " subrect at (" + std::to_string(tex[i]->x) + ", " +
-                                std::to_string(tex[i]->y) + ") of size " + std::to_string(req_w) + "x" +
-                                std::to_string(req_h) + " exceeds texture " + std::to_string(im->width) + "x" +
-                                std::to_string(im->height));
-            }
-            const UINT pitch = (im->width * tf_bytes(tf) + 255) & ~255u;
-            j->in[i] = Copy{true, tf, off, pitch, tex[i]->x, tex[i]->y};
-            j->in[i].tw = im->width, j->in[i].th = im->height, j->in[i].fmt = im->format;
-            off = (off + UINT64(pitch) * im->height + 511) & ~UINT64(511);
+            uint32_t need_w = im->width, need_h = im->height;
+            bool padded = false;
+            if (int32_t rc = check_small_guide(i, im->width, im->height, req_w, req_h, need_w, need_h, padded)) return rc;
+            const UINT pitch = (need_w * tf_bytes(tf) + 255u) & ~255u;
+            j->in[i] = Copy{true, tf, off, pitch, tex[i]->x, tex[i]->y, false, im->width, im->height, im->format, need_h, padded};
+            off = (off + UINT64(pitch) * need_h + 511) & ~UINT64(511);
             continue;
         }
         auto* r = static_cast<ID3D12Resource*>(tex[i]->resource);
         if (!r) continue;
         D3D12_RESOURCE_DESC rd = r->GetDesc();
+        rd.Alignment = 0;   // D3D12 rejects USE_TIGHT_ALIGNMENT with non-zero Alignment
         Tf tf = tf_of(rd.Format);
         if (tf == TF_NONE) {
             if (const char* name = required_guide(i)) return refuse_guide(c, name, "DXGI format", uint32_t(rd.Format));
@@ -3128,17 +3244,25 @@ int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLA
             }
             continue;
         }
+        uint32_t need_w = uint32_t(rd.Width), need_h = rd.Height;
+        bool padded = false;
+        if (int32_t rc = check_small_guide(i, uint32_t(rd.Width), rd.Height, req_w, req_h, need_w, need_h, padded)) return rc;
         auto& fc = c->fps[i];
         if (fc.off != off || memcmp(&fc.desc, &rd, sizeof rd)) {
             fc.desc = rd, fc.off = off;
             c->d3d->GetCopyableFootprints(&rd, 0, 1, off, &fc.fp, nullptr, nullptr, &fc.total);
         }
         fp[i] = fc.fp;
-        const UINT64 total = fc.total;
         // a planar depth-stencil copies its depth plane alone: R32G8X24 gives R32 rows, not 8-byte texels
         if (Tf plane = tf_of(fp[i].Footprint.Format)) tf = plane;
-        j->in[i] = Copy{true, tf, fp[i].Offset, fp[i].Footprint.RowPitch, tex[i]->x, tex[i]->y};
-        j->in[i].tw = uint32_t(rd.Width), j->in[i].th = rd.Height, j->in[i].fmt = uint32_t(rd.Format);
+        UINT pitch = fp[i].Footprint.RowPitch;
+        if (padded) {
+            const UINT need_pitch = (need_w * tf_bytes(tf) + 255u) & ~255u;
+            if (need_pitch > pitch) pitch = need_pitch;
+            fp[i].Footprint.RowPitch = pitch;
+        }
+        const UINT64 total = padded ? UINT64(pitch) * need_h : fc.total;
+        j->in[i] = Copy{true, tf, fp[i].Offset, pitch, tex[i]->x, tex[i]->y, false, uint32_t(rd.Width), rd.Height, uint32_t(rd.Format), need_h, padded};
         off = (fp[i].Offset + total + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~UINT64(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
     }
     if (int(j->in[G_TL].present) != c->logged_tl) {
@@ -3187,21 +3311,24 @@ int32_t plan_job(Ctx* c, const OnrRrFrame* f, std::unique_ptr<Job>& j, D3D12_PLA
         if (int32_t rc = check_output_rect(*c, f->output, oi->width, oi->height)) return rc;
         j->out_pitch = (uint32_t(c->out_size.x) * tf_bytes(j->out_tf) + 255) & ~255u;
         j->out_bytes = obytes = UINT64(j->out_pitch) * uint32_t(c->out_size.y);
-        return ONR_RR_OK;
+    } else {
+        auto* outr = static_cast<ID3D12Resource*>(f->output.resource);
+        D3D12_RESOURCE_DESC od = outr->GetDesc();
+        j->out_tf = tf_of(od.Format);
+        if (!tf_writable(j->out_tf))
+            return fail(ONR_RR_UNSUPPORTED, "output texture format " + std::to_string(int(od.Format)) +
+                                                " is not written (written: RGBA16F/32F, R11G11B10F, RGB10A2, RGBA8/BGRA8 (sRGB too), RGBA16, R9G9B9E5)");
+        if (int32_t rc = check_output_rect(*c, f->output, od.Width, od.Height)) return rc;
+        D3D12_RESOURCE_DESC box = od;
+        box.Alignment = 0;   // D3D12 rejects USE_TIGHT_ALIGNMENT with non-zero Alignment
+        box.Width = UINT64(c->out_size.x), box.Height = UINT(c->out_size.y);
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT ofp{};
+        c->d3d->GetCopyableFootprints(&box, 0, 1, 0, &ofp, nullptr, nullptr, &obytes);
+        j->out_bytes = obytes;
+        j->out_pitch = ofp.Footprint.RowPitch;
     }
-    auto* outr = static_cast<ID3D12Resource*>(f->output.resource);
-    D3D12_RESOURCE_DESC od = outr->GetDesc();
-    j->out_tf = tf_of(od.Format);
-    if (!tf_writable(j->out_tf))
-        return fail(ONR_RR_UNSUPPORTED, "output texture format " + std::to_string(int(od.Format)) +
-                                            " is not written (written: RGBA16F/32F, R11G11B10F, RGB10A2, RGBA8/BGRA8 (sRGB too), RGBA16, R9G9B9E5)");
-    if (int32_t rc = check_output_rect(*c, f->output, od.Width, od.Height)) return rc;
-    D3D12_RESOURCE_DESC box = od;
-    box.Width = UINT64(c->out_size.x), box.Height = UINT(c->out_size.y);
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT ofp{};
-    c->d3d->GetCopyableFootprints(&box, 0, 1, 0, &ofp, nullptr, nullptr, &obytes);
-    j->out_bytes = obytes;
-    j->out_pitch = ofp.Footprint.RowPitch;
+    if (std::exchange(c->reset_lost, false)) j->f.flags |= ONR_RR_FRAME_RESET;
+    if (j->f.flags & ONR_RR_FRAME_RESET) c->reset_seq = j->seq;
     return ONR_RR_OK;
 }
 
@@ -3212,10 +3339,10 @@ int32_t RecordInputs(void* ctx, const OnrRrFrame* f, void* list, void** job) {
     auto* cl = static_cast<ID3D12GraphicsCommandList*>(list);
     if (c->use_d3d) return fail(ONR_RR_UNSUPPORTED, "RecordInputs: the D3D12 backend runs, use Record");
     if (c->vk_host) return fail(ONR_RR_UNSUPPORTED, "RecordInputs: the Vulkan host backend runs, use RecordVk");
+    std::lock_guard l(c->m);
+    std::unique_ptr<Job> j;
     try {
-        std::lock_guard l(c->m);
         if (c->state == ONR_RR_STATE_FAILED) return fail(ONR_RR_FAILED, c->message);
-        std::unique_ptr<Job> j;
         UINT64 off = 0, obytes = 0;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[G_COUNT]{};
         if (int32_t rc = plan_job(c, f, j, fp, off, obytes)) return rc;
@@ -3235,6 +3362,24 @@ int32_t RecordInputs(void* ctx, const OnrRrFrame* f, void* list, void** job) {
             c->output = std::make_shared<SharedBuffer>();
             c->output->create_d3d(c->d3d, obytes);
         }
+        UINT64 max_pad_bytes = 0;
+        for (int i = 0; i < G_COUNT; ++i) {
+            if (j->in[i].present && j->in[i].padded)
+                max_pad_bytes = std::max(max_pad_bytes, UINT64(j->in[i].pitch) * j->in[i].rows);
+        }
+        if (max_pad_bytes > 0 && (!c->bridge_zeros || c->bridge_zeros_size < max_pad_bytes)) {
+            if (c->bridge_zeros) c->retired_d3d.push_back(c->bridge_zeros);
+            c->bridge_zeros = nullptr;
+            c->bridge_zeros_size = 0;
+            const UINT64 alloc_sz = (max_pad_bytes + 65535ull) & ~65535ull;
+            D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, alloc_sz, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                   D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            check_hr(c->d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                     IID_PPV_ARGS(&c->bridge_zeros)),
+                     "bridge zeros: CreateCommittedResource");
+            c->bridge_zeros_size = alloc_sz;
+        }
         j->input = c->input, j->output = c->output;
         // all transitions in one barrier each way, so the copies overlap (a texture given twice is moved once)
         auto* in = c->input->res;
@@ -3251,6 +3396,14 @@ int32_t RecordInputs(void* ctx, const OnrRrFrame* f, void* list, void** job) {
         for (int i = 0; i < G_COUNT; ++i)
             if (j->in[i].present) add(static_cast<ID3D12Resource*>(tex[i]->resource), D3D12_RESOURCE_STATES(tex[i]->state), D3D12_RESOURCE_STATE_COPY_SOURCE);
         if (nb) cl->ResourceBarrier(nb, bar);
+        if (max_pad_bytes > 0) {
+            for (int i = 0; i < G_COUNT; ++i) {
+                if (j->in[i].present && j->in[i].padded)
+                    cl->CopyBufferRegion(in, j->in[i].offset, c->bridge_zeros, 0, UINT64(j->in[i].pitch) * j->in[i].rows);
+            }
+            transition(cl, in, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(cl, in, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         for (int i = 0; i < G_COUNT; ++i) {
             if (!j->in[i].present) continue;
             D3D12_TEXTURE_COPY_LOCATION dst{in, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
@@ -3268,12 +3421,14 @@ int32_t RecordInputs(void* ctx, const OnrRrFrame* f, void* list, void** job) {
             auto oldest = c->jobs.begin();
             for (auto it = c->jobs.begin(); it != c->jobs.end(); ++it)
                 if (it->second->seq < oldest->second->seq) oldest = it;
+            lose_reset(c, *oldest->second);
             c->jobs.erase(oldest);
         }
         *job = p;
         return ONR_RR_OK;
     } catch (const std::exception& e) {
         g_log("RecordInputs: %s", e.what());
+        if (j) lose_reset(c, *j);
         return fail(ONR_RR_FAILED, e.what());
     }
 }
@@ -3449,28 +3604,28 @@ VkDirectCheck vk_check_direct(Ctx* c, bool check_in, bool check_out) {
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
         ici.usage = usage;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (vkCreateImage(d.vk(), &ici, nullptr, &t.img) != VK_SUCCESS) throw std::runtime_error("vkCreateImage");
+        check_vk(vkCreateImage(d.vk(), &ici, nullptr, &t.img), "vkCreateImage");
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(d.vk(), t.img, &req);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = d.mem_type_index(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (vkAllocateMemory(d.vk(), &mai, nullptr, &t.mem) != VK_SUCCESS) {
+        if (const VkResult r = vkAllocateMemory(d.vk(), &mai, nullptr, &t.mem); r != VK_SUCCESS) {
             destroy_temp(t);
-            throw std::runtime_error("vkAllocateMemory");
+            check_vk(r, "vkAllocateMemory");
         }
-        if (vkBindImageMemory(d.vk(), t.img, t.mem, 0) != VK_SUCCESS) {
+        if (const VkResult r = vkBindImageMemory(d.vk(), t.img, t.mem, 0); r != VK_SUCCESS) {
             destroy_temp(t);
-            throw std::runtime_error("vkBindImageMemory");
+            check_vk(r, "vkBindImageMemory");
         }
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = t.img;
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         vci.format = fmt;
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(d.vk(), &vci, nullptr, &t.view) != VK_SUCCESS) {
+        if (const VkResult r = vkCreateImageView(d.vk(), &vci, nullptr, &t.view); r != VK_SUCCESS) {
             destroy_temp(t);
-            throw std::runtime_error("vkCreateImageView");
+            check_vk(r, "vkCreateImageView");
         }
         return t;
     };
@@ -3641,8 +3796,8 @@ std::string d3d_check_direct(Ctx* c, D3dDevice& dx) {
         D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
         ID3D12Resource* r = nullptr;
-        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&r))))
-            throw std::runtime_error("texture");
+        check_hr(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&r)),
+                 "d3d_check_direct: texture");
         own.push_back(r);
         return r;
     };
@@ -3650,10 +3805,10 @@ std::string d3d_check_direct(Ctx* c, D3dDevice& dx) {
         D3D12_HEAP_PROPERTIES hp{t};
         D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, n, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
         ID3D12Resource* r = nullptr;
-        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                t == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                IID_PPV_ARGS(&r))))
-            throw std::runtime_error("buffer");
+        check_hr(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                              t == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(&r)),
+                 "d3d_check_direct: buffer");
         own.push_back(r);
         return r;
     };
@@ -3820,9 +3975,10 @@ std::string d3d_probe_e5(Ctx* c, D3dDevice& dx) {
             D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, {1, 0},
                                    D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
             D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, N * 4, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-            if (FAILED(c->d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tex))) ||
-                FAILED(c->d3d->CreateCommittedResource(&hr, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb))))
-                throw std::runtime_error("probe resources");
+            check_hr(c->d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tex)),
+                     "d3d_probe_e5: texture");
+            check_hr(c->d3d->CreateCommittedResource(&hr, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)),
+                     "d3d_probe_e5: readback");
         }
         dx.begin_own();
         PackPC pk{src.addr, dst.addr, I2{int32_t(W), int32_t(H)}, I2{int32_t(W), int32_t(H)}, W * 4, TF_RGB9E5};
@@ -3876,6 +4032,57 @@ std::string d3d_probe_e5(Ctx* c, D3dDevice& dx) {
     return out;
 }
 
+bool d3d_gone(const Ctx* c, const char* why) {
+    return (c->d3d && FAILED(c->d3d->GetDeviceRemovedReason())) || (why && strstr(why, "did not finish") != nullptr);
+}
+
+void d3d_run_selftest(Ctx* c, D3dDevice& dx, std::string& direct) {
+    load_named(c, c->dkern, dx, "d3d12", "utility", {"ingest", "pack", "selftest", "clear_range"});
+    try {
+        load_named(c, c->dkern, dx, "d3d12", "direct", {"d3d_ingest", "d3d_pack"});
+    } catch (const std::exception& e) {
+        if (c->aco) throw;
+        direct = e.what();
+    }
+    Buffer out[2] = {dx.create(256 * 4), dx.create(256 * 4)}, args = dx.create(16);
+    std::vector<uint32_t> got[2] = {std::vector<uint32_t>(256), std::vector<uint32_t>(256)};
+    SelfTestPC p[2]{};
+    const uint32_t groups[2] = {4, 3};
+    try {
+        const uint32_t a[4] = {groups[1], 1, 1, 0};
+        dx.upload(args, a, 16);
+        for (int t = 0; t < 2; ++t) {
+            p[t].dst[0] = uint32_t(out[t].addr), p[t].dst[1] = uint32_t(out[t].addr >> 32), p[t].k = 3 + 7 * t, p[t].last = 0x5000000u + t;
+            for (uint32_t i = 0; i < 57; ++i) p[t].mid[i] = 1000u * i + 11 * t;
+        }
+        dx.begin_own();
+        dx.dispatch(c->dkern["selftest"], &p[0], sizeof p[0], groups[0]);
+        dx.dispatch_indirect(c->dkern["selftest"], &p[1], sizeof p[1], args);
+        dx.barrier();
+        dx.submit_own();
+        for (int t = 0; t < 2; ++t) dx.download(out[t], got[t].data(), 256 * 4);
+    } catch (const std::exception& e) {
+        for (auto& b : out) dx.destroy(b);
+        dx.destroy(args);
+        throw std::runtime_error(format_pipeline_error(c, "d3d12", "selftest", "selftest", e.what()));
+    } catch (...) {
+        for (auto& b : out) dx.destroy(b);
+        dx.destroy(args);
+        throw;
+    }
+    for (auto& b : out) dx.destroy(b);
+    dx.destroy(args);
+    for (int t = 0; t < 2; ++t)
+        for (uint32_t i = 0; i < groups[t] * 64; ++i) {
+            const uint32_t want = p[t].k * i + p[t].mid[i % 57] + p[t].last + groups[t] * 65536u;
+            if (got[t][i] != want) {
+                char b[160];
+                snprintf(b, sizeof b, "self-test: %s dispatch, element %u is %08x, %08x expected", t ? "indirect" : "direct", i, got[t][i], want);
+                throw std::runtime_error(format_pipeline_error(c, "d3d12", "selftest", "selftest", b));
+            }
+        }
+}
+
 // The D3D12 device on the game's device, ingest / pack / selftest built through it and the self-test run on its own
 // queue: a direct dispatch and an indirect one of selftest.comp, every value checked. Throws why it is not usable.
 void d3d_setup(Ctx* c) {
@@ -3890,64 +4097,45 @@ void d3d_setup(Ctx* c) {
         Ctx* c; D3dDevice* d;
         ~Unload() { if (d) c->dkern.unload(*d); }
     } unload{c, dx.get()};
-    std::string direct;   // the texture paths are optional: without them the guides and the output are copied
-    load_named(c, c->dkern, *dx, "d3d12", "utility", {"ingest", "pack", "selftest", "clear_range"});
-    try {
-        load_named(c, c->dkern, *dx, "d3d12", "direct", {"d3d_ingest", "d3d_pack"});
-    } catch (const std::exception& e) {
-        if (c->aco) throw;
-        direct = e.what();
+    // Chain PSOs with our root signature when the self-test passes that way; fall back to plain ELF PSOs otherwise.
+    dx->set_rs_pso(!getenv("ONR_ELF_ONLY"));
+    std::string plain = dx->rs_pso() ? "" : "ONR_ELF_ONLY", direct;
+    SelfTestMark mark(dx->cache_dir(), c->d3d);
+    if (mark.left) {
+        g_log("to try the D3D12 self-test again delete %s", utf8(mark.run.wstring()).c_str());
+        throw std::runtime_error("the D3D12 self-test never ended on this driver");
     }
-    Buffer out[2] = {dx->create(256 * 4), dx->create(256 * 4)}, args = dx->create(16);
-    std::vector<uint32_t> got[2] = {std::vector<uint32_t>(256), std::vector<uint32_t>(256)};
-    SelfTestPC p[2]{};
-    const uint32_t groups[2] = {4, 3};
-    try {
-        const uint32_t a[4] = {groups[1], 1, 1, 0};
-        dx->upload(args, a, 16);
-        for (int t = 0; t < 2; ++t) {
-            p[t].dst[0] = uint32_t(out[t].addr), p[t].dst[1] = uint32_t(out[t].addr >> 32), p[t].k = 3 + 7 * t, p[t].last = 0x5000000u + t;
-            for (uint32_t i = 0; i < 57; ++i) p[t].mid[i] = 1000u * i + 11 * t;
-        }
-        dx->begin_own();
-        dx->dispatch(c->dkern["selftest"], &p[0], sizeof p[0], groups[0]);
-        dx->dispatch_indirect(c->dkern["selftest"], &p[1], sizeof p[1], args);
-        dx->barrier();
-        dx->submit_own();
-        for (int t = 0; t < 2; ++t) dx->download(out[t], got[t].data(), 256 * 4);
+    for (;;) try {
+        direct.clear();
+        d3d_run_selftest(c, *dx, direct);
+        break;
     } catch (const std::exception& e) {
-        for (auto& b : out) dx->destroy(b);
-        dx->destroy(args);
-        throw std::runtime_error(format_pipeline_error(c, "d3d12", "selftest", "selftest", e.what()));
-    } catch (...) {
-        for (auto& b : out) dx->destroy(b);
-        dx->destroy(args);
-        throw;
+        mark.stuck = d3d_gone(c, e.what()) || dx->stuck();
+        if (mark.stuck || !dx->rs_pso()) throw;
+        plain = e.what();
+        c->dkern.unload(*dx);
+        dx->set_rs_pso(false);
     }
-    for (auto& b : out) dx->destroy(b);
-    dx->destroy(args);
-    for (int t = 0; t < 2; ++t)
-        for (uint32_t i = 0; i < groups[t] * 64; ++i) {
-            const uint32_t want = p[t].k * i + p[t].mid[i % 57] + p[t].last + groups[t] * 65536u;
-            if (got[t][i] != want) {
-                char b[160];
-                snprintf(b, sizeof b, "self-test: %s dispatch, element %u is %08x, %08x expected", t ? "indirect" : "direct", i, got[t][i], want);
-                throw std::runtime_error(format_pipeline_error(c, "d3d12", "selftest", "selftest", b));
-            }
-        }
     g_log("D3D12 backend: self-test passed (root constants, spill table, workgroup count, indirect dispatch); %u ELFs from the cache, "
-          "%u built, in %.0f ms",
-          dx->cache_hits(), dx->cache_misses(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+          "%u built, in %.0f ms%s",
+          dx->cache_hits(), dx->cache_misses(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+          plain.empty() ? "" : ("; PSOs without root signature (" + plain + ")").c_str());
     if (const char* e = getenv("ONR_RR_DIRECT"); e && !strcmp(e, "0")) direct = "turned off (ONR_RR_DIRECT=0)";   // measurements
     std::string why = !direct.empty() ? direct : !dx->views() ? std::string("the D3D12 descriptor size is not 32 bytes") : d3d_check_direct(c, *dx);
-    if (dx->stuck()) throw std::runtime_error(format_pipeline_error(c, "d3d12", "direct", "d3d_ingest", why.empty() ? "own D3D12 queue timed out" : why));
+    if (dx->stuck()) {
+        mark.stuck = true;
+        throw std::runtime_error(format_pipeline_error(c, "d3d12", "direct", "d3d_ingest", why.empty() ? "own D3D12 queue timed out" : why));
+    }
     c->direct_ok = why.empty();
     if (c->direct_ok) g_log("D3D12 backend: the guides are read from the game's textures and the output written in place (check passed)");
     else g_log("D3D12 backend: guides copied, output copied (%s)", why.c_str());
     if (getenv("ONR_RR_E5_PROBE")) {
         const std::string e5 = d3d_probe_e5(c, *dx);
         g_log("D3D12 backend: %s", e5.c_str());   // measurements
-        if (dx->stuck()) throw std::runtime_error(format_pipeline_error(c, "d3d12", "probe", "d3d_pack", e5));
+        if (dx->stuck()) {
+            mark.stuck = true;
+            throw std::runtime_error(format_pipeline_error(c, "d3d12", "probe", "d3d_pack", e5));
+        }
     }
     why.clear();
     if (const char* e = getenv("ONR_RR_NO_SAMPLER")) why = "turned off (ONR_RR_NO_SAMPLER)";   // measurements
@@ -3959,7 +4147,10 @@ void d3d_setup(Ctx* c) {
             if (c->aco) throw;
             why = e.what();
         }
-        if (dx->stuck()) throw std::runtime_error(format_pipeline_error(c, "d3d12", "sampler", "selftest_tex", why.empty() ? "own D3D12 queue timed out" : why));
+        if (dx->stuck()) {
+            mark.stuck = true;
+            throw std::runtime_error(format_pipeline_error(c, "d3d12", "sampler", "selftest_tex", why.empty() ? "own D3D12 queue timed out" : why));
+        }
     }
     if (!why.empty()) dx->sampler_off();
     c->sampler_ok = dx->sampler_ready();
@@ -3967,6 +4158,7 @@ void d3d_setup(Ctx* c) {
     if (c->sampler_ok) g_log("D3D12 backend: the post samples its history through the sampler, as on Vulkan (check passed)");
     else g_log("D3D12 backend: the post blends its history by hand (%s)", why.c_str());
     unload.d = nullptr;
+    mark.passed = true;
     c->dx = std::move(dx);
 }
 
@@ -4092,10 +4284,14 @@ void d3d_copy_inputs(Ctx* c, Job& j) {
         if (!j.in[i].present || j.in[i].direct) continue;
         j.in[i].offset = compact_off;
         cp[n++] = {static_cast<ID3D12Resource*>(tex[i]->resource), tex[i]->state, compact_off, j.in[i].pitch, 0, 0};
-        compact_off = (compact_off + uint64_t(j.in[i].pitch) * j.in[i].th + 511) & ~uint64_t(511);
+        compact_off = (compact_off + uint64_t(j.in[i].pitch) * j.in[i].rows + 511) & ~uint64_t(511);
     }
     if (n) {
         d3d_ensure(c, c->dinput, compact_off);
+        for (int i = 0; i < G_COUNT; ++i) {
+            if (j.in[i].present && !j.in[i].direct && j.in[i].padded)
+                c->dx->fill(c->dinput, j.in[i].offset, uint64_t(j.in[i].pitch) * j.in[i].rows, 0);
+        }
         c->dx->copy_textures_to_buffer(cp, n, c->dinput);
     }
 }
@@ -4173,8 +4369,8 @@ int32_t record_d3d12_frame(void* ctx, const OnrRrFrame* f, void* list, uint32_t 
     if (c->state == ONR_RR_STATE_FAILED) return fail(ONR_RR_FAILED, c->message);
     if (!c->use_d3d) return fail(ONR_RR_UNSUPPORTED, c->vk_host ? "Record: the Vulkan host backend runs, use RecordVk" : "Record: the Vulkan backend runs");
     D3dDevice& d = *c->dx;
+    std::unique_ptr<Job> j;
     try {
-        std::unique_ptr<Job> j;
         UINT64 in_bytes = 0, out_bytes = 0;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[G_COUNT]{};
         if (int32_t rc = plan_job(c, f, j, fp, in_bytes, out_bytes)) return rc;
@@ -4220,6 +4416,7 @@ int32_t record_d3d12_frame(void* ctx, const OnrRrFrame* f, void* list, uint32_t 
             static std::atomic<bool> said_full{false};
             if (!said_full.exchange(true, std::memory_order_relaxed))
                 g_log("Record: all D3D12 recording slots (63 primary + 64 overflow) are in flight; skipping this frame (output not written)");
+            lose_reset(c, *j);
             return ONR_RR_BUSY;
         }
         host_bound = true;
@@ -4321,10 +4518,17 @@ int32_t record_d3d12_frame(void* ctx, const OnrRrFrame* f, void* list, uint32_t 
         image->row_pitch = j->image_pitch;
         Job* p = j.get();
         c->jobs[p] = std::move(j);
-        while (c->jobs.size() > 64) c->jobs.erase(c->jobs.begin());
+        while (c->jobs.size() > 64) {
+            auto oldest = c->jobs.begin();
+            for (auto it = c->jobs.begin(); it != c->jobs.end(); ++it)
+                if (it->second->seq < oldest->second->seq) oldest = it;
+            lose_reset(c, *oldest->second);
+            c->jobs.erase(oldest);
+        }
         *job = p;
         return ONR_RR_OK;
     } catch (const std::exception& e) {
+        if (j) lose_reset(c, *j);
         if (c->state != ONR_RR_STATE_FAILED) {
             c->state = ONR_RR_STATE_FAILED;
             c->set_message(std::string("frame failed: ") + e.what());
@@ -4364,6 +4568,7 @@ int32_t RecordPost(void* ctx, void* job, void* list, uint32_t format) {
             static std::atomic<bool> said_post_full{false};
             if (!said_post_full.exchange(true, std::memory_order_relaxed))
                 g_log("RecordPost: all D3D12 recording slots are in flight; skipping this frame (output not written)");
+            lose_reset(c, j);
             c->jobs.erase(it);
             return ONR_RR_BUSY;
         }
@@ -4393,6 +4598,7 @@ int32_t RecordPost(void* ctx, void* job, void* list, uint32_t format) {
         if (!overflow) c->dq[slot] = d.queries();
         d.unbind();
     } catch (const std::exception& e) {
+        lose_reset(c, j);
         if (c->state != ONR_RR_STATE_FAILED) {
             c->state = ONR_RR_STATE_FAILED;
             c->set_message(std::string("frame failed: ") + e.what());
@@ -4455,7 +4661,9 @@ int32_t EnqueueNetwork(void* ctx, void* job, void* queue, uint32_t* exported) {
     int32_t rc;
     try {
         rc = enqueue(c, j, static_cast<ID3D12CommandQueue*>(queue), exported);
+        j.enqueued = !j.post_pending;
     } catch (const std::exception& e) {
+        lose_reset(c, j);
         if (c->state != ONR_RR_STATE_FAILED) {
             c->state = ONR_RR_STATE_FAILED;
             c->set_message(std::string("frame failed: ") + e.what());
@@ -4464,7 +4672,6 @@ int32_t EnqueueNetwork(void* ctx, void* job, void* queue, uint32_t* exported) {
         j.post_pending = false;
         if (exported) *exported = 0;
     }
-    j.enqueued = !j.post_pending;
     if (j.enqueued && j.output_recorded) c->jobs.erase(it);
     return rc;
 }
@@ -4485,7 +4692,6 @@ int32_t EnqueuePost(void* ctx, void* job, void* queue, uint32_t format) {
     Job& j = *it->second;
     if (!j.post_pending) return ONR_RR_OK;
     j.post_pending = false;
-    j.enqueued = true;
     int32_t rc = ONR_RR_OK;
     try {
         Tf tf = format ? tf_of(DXGI_FORMAT(format)) : TF_NONE;
@@ -4499,7 +4705,9 @@ int32_t EnqueuePost(void* ctx, void* job, void* queue, uint32_t format) {
         record_submit(c, s + kSlots, true, [&] { record_post(c, r, j, tf); });
         c->hop_of[s] = c->hop_of[s + kSlots] = ++c->hops;
         submit(c, int(j.seq % kSlots) + kSlots, static_cast<ID3D12CommandQueue*>(queue));
+        j.enqueued = true;
     } catch (const std::exception& e) {
+        lose_reset(c, j);
         if (c->state != ONR_RR_STATE_FAILED) {
             c->state = ONR_RR_STATE_FAILED;
             c->set_message(std::string("frame failed: ") + e.what());
@@ -4804,10 +5012,12 @@ void vk_copy_inputs(Ctx* c, Job& j, VkCommandBuffer cb) {
     const OnrRrTexture* tex[G_COUNT];
     frame_textures(j.f, tex);
     uint64_t compact_off = 0;
+    bool any_padded = false;
     for (int i = 0; i < G_COUNT; ++i) {
         if (!j.in[i].present || j.in[i].direct) continue;
         j.in[i].offset = compact_off;
-        compact_off = (compact_off + uint64_t(j.in[i].pitch) * j.in[i].th + 511) & ~uint64_t(511);
+        any_padded |= j.in[i].padded;
+        compact_off = (compact_off + uint64_t(j.in[i].pitch) * j.in[i].rows + 511) & ~uint64_t(511);
     }
     if (compact_off) vk_ensure(c, c->vinput, compact_off);
     std::vector<VkImageMemoryBarrier2> to, back;
@@ -4831,10 +5041,24 @@ void vk_copy_inputs(Ctx* c, Job& j, VkCommandBuffer cb) {
     }
     vk_barrier(cb, mb, to);
     bool any_copy = false;
+    if (any_padded) {
+        for (int i = 0; i < G_COUNT; ++i) {
+            const Copy& cp = j.in[i];
+            if (cp.present && !cp.direct && cp.padded) {
+                vkCmdFillBuffer(cb, c->vinput.buf, cp.offset, uint64_t(cp.pitch) * cp.rows, 0);
+                any_copy = true;
+            }
+        }
+        VkMemoryBarrier2 fb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        fb.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        fb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        fb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        fb.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        vk_barrier(cb, fb, {});
+    }
     for (int i = 0; i < G_COUNT; ++i) {
         const Copy& cp = j.in[i];
         if (!cp.present || cp.direct) continue;
-        any_copy = true;
         auto& im = *static_cast<const OnrRrVkImage*>(tex[i]->resource);
         const VkImage img = reinterpret_cast<VkImage>(im.image);
         const VkSubresKey key = vk_subres_of(im);
@@ -4845,25 +5069,32 @@ void vk_copy_inputs(Ctx* c, Job& j, VkCommandBuffer cb) {
         r.imageSubresource = {vk_depth(VkFormat(im.format)) ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
                               im.mip, im.layer, 1};
         r.imageExtent = {im.width, im.height, 1};
-        // Only copy the part the kernels read (render size from the guide's origin, tlmv_extent for layer MVs).
-        // plan_job already rejects subrects exceeding image bounds or 16-bit origin; enforce defensively here so
-        // ingest can never read past the copied region of vinput.
         const I2 tl_ext = i == G_TLMV ? tlmv_extent(c, j) : I2{int32_t(j.f.render_width), int32_t(j.f.render_height)};
         const uint32_t nw = uint32_t(tl_ext.x), nh = uint32_t(tl_ext.y);
-        if (cp.x > 65535u || cp.y > 65535u || uint64_t(cp.x) + nw > im.width || uint64_t(cp.y) + nh > im.height) {
-            throw std::runtime_error("vk_copy_inputs: guide " + std::to_string(i) + " subrect exceeds image bounds");
+        if (cp.x > 65535u || cp.y > 65535u) {
+            throw std::runtime_error("vk_copy_inputs: guide " + std::to_string(i) + " subrect origin exceeds 16-bit limit");
         }
+        if (cp.x >= im.width || cp.y >= im.height) {
+            if (!cp.padded)
+                throw std::runtime_error("vk_copy_inputs: guide " + std::to_string(i) + " subrect exceeds image bounds");
+            continue;   // entire read region lies outside the texture and is already zero-filled
+        }
+        const uint32_t copy_w = std::min<uint32_t>(nw, im.width - cp.x);
+        const uint32_t copy_h = std::min<uint32_t>(nh, im.height - cp.y);
         const UINT64 at = cp.offset + UINT64(cp.y) * cp.pitch + UINT64(cp.x) * tf_bytes(cp.tf);
         if (at % 4 == 0) {
             r.bufferOffset = at;
             r.imageOffset = {int32_t(cp.x), int32_t(cp.y), 0};
-            r.imageExtent = {nw, nh, 1};
+            r.imageExtent = {copy_w, copy_h, 1};
         }
+        any_copy = true;
         vkCmdCopyImageToBuffer(cb, img, here ? vk_layout(c, i, tex[i]->state) : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c->vinput.buf, 1, &r);
     }
     if (any_copy || !back.empty()) {
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT | (any_padded ? VK_PIPELINE_STAGE_2_CLEAR_BIT : 0ull);
+        mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
         vk_barrier(cb, mb, back);
     }
 }
@@ -4919,8 +5150,8 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
     if (c->state == ONR_RR_STATE_FAILED) return fail(ONR_RR_FAILED, c->message);
     if (!c->vk_host) return fail(ONR_RR_UNSUPPORTED, "RecordVk: the runtime was not created on a Vulkan device");
     Device& d = c->dev;
+    std::unique_ptr<Job> j;
     try {
-        std::unique_ptr<Job> j;
         UINT64 in_bytes = 0, out_bytes = 0;
         if (int32_t rc = plan_job(c, f, j, nullptr, in_bytes, out_bytes)) return rc;
         I2 render{int32_t(j->f.render_width), int32_t(j->f.render_height)};
@@ -4951,13 +5182,14 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
             if (!said_vk_full.exchange(true, std::memory_order_relaxed))
                 g_log("RecordVk: all %u Vulkan host recording slots are in flight; skipping this frame (output not written)",
                       Ctx::kHostSlots);
+            lose_reset(c, *j);
             return ONR_RR_BUSY;
         }
         if (!c->hqp[slot]) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
             qi.queryCount = kMaxQueries;
-            if (vkCreateQueryPool(d.vk(), &qi, nullptr, &c->hqp[slot]) != VK_SUCCESS) throw std::runtime_error("vkCreateQueryPool");
+            check_vk(vkCreateQueryPool(d.vk(), &qi, nullptr, &c->hqp[slot]), "vkCreateQueryPool");
         }
         const uint64_t seq = ++c->hq_seq_gen;
         if (slot < Ctx::kHostSlots) c->hq_expect[slot] = seq;
@@ -5016,6 +5248,7 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
         if (network) log_frame(c, render);
         return ONR_RR_OK;
     } catch (const std::exception& e) {
+        if (j) lose_reset(c, *j);
         if (c->state != ONR_RR_STATE_FAILED) {
             c->state = ONR_RR_STATE_FAILED;
             c->set_message(std::string("frame failed: ") + e.what());
@@ -5062,7 +5295,10 @@ int32_t Cancel(void* ctx, void* job) {
     if (!ctx || !job) return ONR_RR_OK;
     auto* c = static_cast<Ctx*>(ctx);
     std::lock_guard l(c->m);
-    c->jobs.erase(static_cast<Job*>(job));
+    if (auto it = c->jobs.find(static_cast<Job*>(job)); it != c->jobs.end()) {
+        lose_reset(c, *it->second);
+        c->jobs.erase(it);
+    }
     return ONR_RR_OK;
 }
 
@@ -5396,6 +5632,237 @@ extern "C" uint64_t onr_test_vk_sweep_count(void* context) {
     auto* c = static_cast<Ctx*>(context);
     std::lock_guard l(c->m);
     return c->dev.sweep_count_for_test();
+}
+
+extern "C" void onr_test_memory_first(const char* in, char* out, size_t cap) {
+    if (!out || !cap) return;
+    const std::string s = memory_first(in ? in : "");
+    std::snprintf(out, cap, "%s", s.c_str());
+}
+
+extern "C" int onr_test_cancel_reset_integrity() {
+    auto* c = new Ctx;
+    c->vk_host = true;
+    c->out_size = {1280, 720};
+    OnrRrVkImage color{1, 0, uint32_t(VK_FORMAT_R16G16B16A16_SFLOAT), 640, 360, 0, 0, 0};
+    OnrRrVkImage out{2, 0, uint32_t(VK_FORMAT_R16G16B16A16_SFLOAT), 1280, 720, 0, 0, 0};
+    OnrRrFrame f{};
+    f.size = sizeof(f);
+    f.render_width = 640;
+    f.render_height = 360;
+    f.color.resource = &color;
+    f.output.resource = &out;
+    UINT64 off = 0, obytes = 0;
+
+    // 1. Refused frame with RESET leaves reset_lost for the next valid frame.
+    f.flags = ONR_RR_FRAME_RESET;
+    f.output.x = 1u << 20;
+    std::unique_ptr<Job> j_refused;
+    if (plan_job(c, &f, j_refused, nullptr, off, obytes) == ONR_RR_OK || !c->reset_lost) {
+        destroy_ctx(c);
+        return 1;
+    }
+
+    // 2. Next valid frame (without RESET) inherits reset_lost; cancelling it preserves reset_lost.
+    f.flags = 0;
+    f.output.x = 0;
+    std::unique_ptr<Job> j1;
+    if (plan_job(c, &f, j1, nullptr, off, obytes) != ONR_RR_OK || !(j1->f.flags & ONR_RR_FRAME_RESET) || c->reset_lost) {
+        destroy_ctx(c);
+        return 2;
+    }
+    Job* p1 = j1.get();
+    c->jobs[p1] = std::move(j1);
+    Cancel(c, p1);
+    if (!c->reset_lost) {
+        destroy_ctx(c);
+        return 3;
+    }
+
+    // 3. Next valid frame takes the propagated reset; once enqueued, cancelling does NOT duplicate reset.
+    std::unique_ptr<Job> j2;
+    if (plan_job(c, &f, j2, nullptr, off, obytes) != ONR_RR_OK || !(j2->f.flags & ONR_RR_FRAME_RESET) || c->reset_lost) {
+        destroy_ctx(c);
+        return 4;
+    }
+    j2->enqueued = true;
+    Job* p2 = j2.get();
+    c->jobs[p2] = std::move(j2);
+    Cancel(c, p2);
+    if (c->reset_lost) {
+        destroy_ctx(c);
+        return 5;
+    }
+
+    // 4. Older un-enqueued reset job cancelled AFTER a newer reset frame does NOT spuriously re-arm reset_lost.
+    f.flags = ONR_RR_FRAME_RESET;
+    std::unique_ptr<Job> j_old, j_new;
+    if (plan_job(c, &f, j_old, nullptr, off, obytes) != ONR_RR_OK ||
+        plan_job(c, &f, j_new, nullptr, off, obytes) != ONR_RR_OK) {
+        destroy_ctx(c);
+        return 6;
+    }
+    Job* p_old = j_old.get();
+    c->jobs[p_old] = std::move(j_old);
+    Cancel(c, p_old);
+    if (c->reset_lost) {
+        destroy_ctx(c);
+        return 7;
+    }
+
+    // 5. Smaller-than-render guide on VK Host is accepted with padded=true and expanded pitch/rows.
+    OnrRrVkImage small_g{3, 0, uint32_t(VK_FORMAT_R16G16B16A16_SFLOAT), 320, 180, 0, 0, 0};
+    f.flags = 0;
+    f.diffuse_albedo.resource = &small_g;
+    f.diffuse_albedo.x = 16;
+    f.diffuse_albedo.y = 8;
+    std::unique_ptr<Job> j_small;
+    if (plan_job(c, &f, j_small, nullptr, off, obytes) != ONR_RR_OK ||
+        !j_small->in[G_ALBEDO].padded ||
+        j_small->in[G_ALBEDO].rows != 368u ||
+        j_small->in[G_ALBEDO].pitch < ((656u * 8u + 255u) & ~255u)) {
+        destroy_ctx(c);
+        return 8;
+    }
+
+    destroy_ctx(c);
+    return 0;
+}
+
+extern "C" int onr_test_ctx_retired_d3d_disabled(void* d3d12_dev) {
+    auto* c = new Ctx;
+    c->use_d3d = false;
+    bool ok = ctx_retired(c);
+    if (ok && d3d12_dev) {
+        auto* dev = static_cast<ID3D12Device*>(d3d12_dev);
+        LUID luid = dev->GetAdapterLuid();
+        DeviceOptions opt;
+        opt.luid = reinterpret_cast<const uint8_t*>(&luid);
+        std::string err;
+        auto dx = std::make_unique<D3dDevice>();
+        if (c->dev.init(err, opt) && dx->init(dev, &c->dev, L"", err)) {
+            c->dx = std::move(dx);
+            ID3D12CommandQueue* cq = nullptr;
+            ID3D12CommandAllocator* ca = nullptr;
+            ID3D12GraphicsCommandList* cl = nullptr;
+            ID3D12Fence* fence = nullptr;
+            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            D3D12_COMMAND_QUEUE_DESC qd{};
+            if (ev &&
+                SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&cq))) &&
+                SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca))) &&
+                SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, nullptr, IID_PPV_ARGS(&cl))) &&
+                SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+                onr::d3d12_note_list_reset(cl, ca);
+                // Record a slot on c->dx while c->use_d3d is false (simulating D3D12 -> Vulkan switch).
+                // Before allocator reset proves completion, c->dx->all_retired() is false and ctx_retired() MUST return false.
+                if (c->dx->bind(cl, 0)) {
+                    c->dx->unbind();
+                    ok = ok && !c->dx->all_retired() && !ctx_retired(c);
+                    cl->Close();
+                    ID3D12CommandList* lists[] = {cl};
+                    cq->ExecuteCommandLists(1, lists);
+                    cq->Signal(fence, 1);
+                    fence->SetEventOnCompletion(1, ev);
+                    WaitForSingleObject(ev, 5000);
+                    ca->Reset();
+                    onr::d3d12_note_allocator_reset(ca);
+                    ok = ok && c->dx->all_retired() && ctx_retired(c);
+                } else {
+                    ok = false;
+                }
+            }
+            if (fence) fence->Release();
+            if (cl) cl->Release();
+            if (ca) ca->Release();
+            if (cq) cq->Release();
+            if (ev) CloseHandle(ev);
+        }
+    }
+    destroy_ctx(c);
+    return ok ? 0 : 1;
+}
+
+extern "C" int onr_test_quality_rollback_guard() {
+    // QUALITY preset (patch_applied=1, no hfa/slim/v2, no custom_diff) when build_lite fails -> must roll back.
+    if (!should_rollback_quality_patch(true, false, false, false, false, true, false, true)) return 1;
+    // QUALITY preset when build_lite succeeded -> must NOT roll back.
+    if (should_rollback_quality_patch(true, false, false, false, false, true, true, false)) return 2;
+    // Custom diff override -> must NOT silently roll back.
+    if (should_rollback_quality_patch(true, true, false, false, false, true, false, true)) return 3;
+    // HeadFA / Slim / V2 presets have their own dedicated rollbacks -> must NOT trigger quality rollback.
+    if (should_rollback_quality_patch(true, false, true, false, false, true, false, true)) return 4;
+    if (should_rollback_quality_patch(true, false, false, true, false, true, false, true)) return 5;
+    if (should_rollback_quality_patch(true, false, false, false, true, true, false, true)) return 6;
+    // Stock weights (patch_applied=0) -> no rollback needed.
+    if (should_rollback_quality_patch(false, false, false, false, false, true, false, true)) return 7;
+    return 0;
+}
+
+extern "C" int onr_test_drs_grow_headroom() {
+    I2 max_r{640, 360};
+    const I2 out{1280, 720};
+    // Intra-capacity DRS step: max_render stays unchanged.
+    bump_drs_max_render({512, 288}, out, max_r);
+    if (max_r.x != 640 || max_r.y != 360) return 1;
+    // Upward DRS past initial create size: +25% headroom (960*5/4=1200, 540*5/4=675).
+    bump_drs_max_render({960, 540}, out, max_r);
+    if (max_r.x != 1200 || max_r.y != 675) return 2;
+    // Next upward step within headroom (1152x648): no further bump.
+    bump_drs_max_render({1152, 648}, out, max_r);
+    if (max_r.x != 1200 || max_r.y != 675) return 3;
+    // Step approaching output (1216x684 -> 1520x855 clamped to 1280x720).
+    bump_drs_max_render({1216, 684}, out, max_r);
+    if (max_r.x != 1280 || max_r.y != 720) return 4;
+    // Tile-aligned render slightly exceeding output: max_render covers render cleanly.
+    bump_drs_max_render({1296, 736}, out, max_r);
+    if (max_r.x != 1296 || max_r.y != 736) return 5;
+    return 0;
+}
+
+extern "C" int onr_test_d3d12_smaller_guide_and_tight_alignment(void* d3d12_dev) {
+    if (!d3d12_dev) return 0;
+    auto* dev = static_cast<ID3D12Device*>(d3d12_dev);
+    auto* c = new Ctx;
+    c->d3d = dev;
+    dev->AddRef();
+    c->out_size = {128, 128};
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC rd_color{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    D3D12_RESOURCE_DESC rd_small{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 32, 32, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    D3D12_RESOURCE_DESC rd_out{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 128, 128, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+                               D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ID3D12Resource *t_color = nullptr, *t_small = nullptr, *t_out = nullptr;
+    int rc = 0;
+    if (SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd_color, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t_color))) &&
+        SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd_small, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t_small))) &&
+        SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd_out, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&t_out)))) {
+        OnrRrFrame f{};
+        f.size = sizeof(f);
+        f.render_width = 64;
+        f.render_height = 64;
+        f.color.resource = t_color;
+        f.diffuse_albedo.resource = t_small;
+        f.output.resource = t_out;
+        std::unique_ptr<Job> j;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[G_COUNT]{};
+        UINT64 off = 0, obytes = 0;
+        if (plan_job(c, &f, j, fp, off, obytes) != ONR_RR_OK ||
+            !j->in[G_ALBEDO].padded || j->in[G_ALBEDO].rows != 64u ||
+            j->in[G_ALBEDO].pitch < 256u || fp[G_ALBEDO].Footprint.RowPitch != j->in[G_ALBEDO].pitch ||
+            j->in[G_COLOR].padded || j->in[G_COLOR].rows != 64u || obytes == 0 || obytes == UINT64_MAX) {
+            rc = 1;
+        }
+    } else {
+        rc = 2;
+    }
+    if (t_color) t_color->Release();
+    if (t_small) t_small->Release();
+    if (t_out) t_out->Release();
+    destroy_ctx(c);
+    return rc;
 }
 #endif
 

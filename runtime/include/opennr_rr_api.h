@@ -69,10 +69,16 @@ extern "C" {
 #define ONR_RR_RUNTIME_VERSION "2.1.1"
 #define ONR_RR_RUNTIME_VERSION_RC 2, 1, 1, 0
 
+// GetLastError of a Create on an AMD driver older than the ACO records (ONR_RR_UNSUPPORTED).
+#define ONR_RR_OLD_DRIVER "the AMD driver (%s) is too old for OtterRR: install Adrenalin 26.11.2 or newer"
+// GetLastError and OnrRrInfo::message prefix when a D3D12 or Vulkan allocation runs out of memory
+// (transient condition: callers may retry later without disabling the session).
+#define ONR_RR_OUT_OF_MEMORY "out of memory: "
+
 enum OnrRrResult {
     ONR_RR_OK = 0,
     ONR_RR_INVALID_ARGUMENT = -1,
-    ONR_RR_UNSUPPORTED = -2,   // GPU or nvngx_dlssd.dll not supported; GetLastError says why
+    ONR_RR_UNSUPPORTED = -2,   // GPU, its driver, or nvngx_dlssd.dll not supported; GetLastError says why
     ONR_RR_FAILED = -3,
     ONR_RR_DEVICE_LOST = -4,
     ONR_RR_BUSY = -5,          // all recording slots are in flight; frame was skipped (output not written)

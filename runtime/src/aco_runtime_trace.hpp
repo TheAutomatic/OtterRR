@@ -85,7 +85,7 @@ struct RuntimeTrace {
     ~RuntimeTrace(){clear();}
     void clear(){for(auto& c:copies)c.rb->Release();copies.clear();meta.close();path.clear();}
     void texture(D3dDevice& d,const std::string& name,ID3D12Resource* src,uint32_t state,uint32_t x,uint32_t y,uint32_t w,uint32_t h) {
-        auto desc=src->GetDesc();desc.Width=w;desc.Height=h;
+        auto desc=src->GetDesc();desc.Alignment=0;desc.Width=w;desc.Height=h;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};UINT rows=0;UINT64 row_bytes=0,bytes=0;
         d.d3d()->GetCopyableFootprints(&desc,0,1,0,&fp,&rows,&row_bytes,&bytes);
         D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_READBACK;
@@ -142,7 +142,7 @@ struct RuntimeTrace {
         D3dRuntimeTraceAccess::descriptors(d,meta);
         for(auto& [name,b]:EngineRuntimeTraceAccess::outputs(e,"frame-input"))snapshot(d,"input-"+name,b);
         D3dRuntimeTraceAccess::hook(d)=[this,&d,&e](const Kernel& k,const void* pc,uint32_t size,uint32_t x,uint32_t y,uint32_t z,bool indirect){
-            const auto n=u8_to_path(k.name).stem().string();const auto tag=std::to_string(dispatch++)+"-"+n;
+            const auto n=path_to_u8(u8_to_path(k.name).stem());const auto tag=std::to_string(dispatch++)+"-"+n;
             meta<<"dispatch "<<tag<<" aco="<<k.aco<<" indirect="<<indirect<<" groups="<<x<<','<<y<<','<<z<<" push=";
             constexpr char hex[]="0123456789abcdef";
             for(unsigned i=0;i<size;++i){auto b=static_cast<const uint8_t*>(pc)[i];meta<<hex[b>>4]<<hex[b&15];}meta<<'\n';
