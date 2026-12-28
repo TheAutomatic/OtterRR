@@ -2088,6 +2088,7 @@ bool RawNgxCapturer::begin_evaluate(ID3D12GraphicsCommandList* cmd, const NVSDK_
             // Query D3D12 with the ORIGINAL resource Format so planar depth-stencil formats (D24S8/D32S8)
             // return hardware-exact plane 0 footprint format and row sizes (matches runtime/src/runtime.cpp).
             D3D12_RESOURCE_DESC fp_desc = desc;
+            fp_desc.Alignment = 0;   // D3D12 rejects USE_TIGHT_ALIGNMENT with non-zero Alignment
             fp_desc.Width = tr.copy_w;
             fp_desc.Height = tr.copy_h;
             fp_desc.MipLevels = 1;

@@ -2,6 +2,8 @@
 // Shell adapted from mochi / DLSSNR-AMD (MIT, Copyright (c) 2026 mochizuki0323).
 #include "rr_path_win.hpp"
 #include "rr_ngx_abi.hpp"
+#include "rr_ngx_handle.hpp"
+#include "rr_stack_guard.hpp"
 #include "rr_opti_plugin.hpp"
 #include "rr_pe_config.hpp"
 #include "rr_pe_control.hpp"
@@ -1168,6 +1170,10 @@ std::wstring resolve_log_path() {
 }
 
 void block_session(const std::string& why) {
+    if (openrr::pe::is_transient_oom_reason(why)) {
+        log("[OtterRR] transient out-of-memory (session remains active): %s", why.c_str());
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_rt_mutex);
     if (g_blocked_reason.empty()) {
         g_blocked_reason = why;
@@ -1817,6 +1823,7 @@ struct RrContext {
 std::mutex g_ctx_mutex;
 std::unordered_map<unsigned int, std::unique_ptr<RrContext>> g_d3d12_rr;
 std::unordered_map<unsigned int, std::unique_ptr<RrContext>> g_vk_rr;
+openrr::pe::RetiredHandlePool g_retired_handles;
 std::atomic<int> g_ngx_hw_depth{-1};
 std::atomic<int> g_ngx_roughness_packed{-1};
 
@@ -2606,13 +2613,13 @@ NVSDK_NGX_Result provider_d3d12_init_impl(ID3D12Device* dev) {
 // NVSDK_NGX_Parameter* (not NVSDK_NGX_FeatureCommonInfo*) as its trailing argument on OptiScaler >= b1f7e1f.
 NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_init(unsigned long long, const wchar_t*, ID3D12Device* dev,
                                                   NVSDK_NGX_Version) {
-    try { return provider_d3d12_init_impl(dev); }
+    try { return openrr::pe::run_with_stack_headroom([&] { return provider_d3d12_init_impl(dev); }); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_init_ext(unsigned long long, const wchar_t*, ID3D12Device* dev,
                                                       NVSDK_NGX_Version, NVSDK_NGX_Parameter*) {
-    try { return provider_d3d12_init_impl(dev); }
+    try { return openrr::pe::run_with_stack_headroom([&] { return provider_d3d12_init_impl(dev); }); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
@@ -2856,9 +2863,8 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
 
     const unsigned int id = g_next_rr_handle.fetch_add(1);
     ctx->handle_id = id;
-    if (*out == nullptr) {
-        ctx->allocated_handle = new NVSDK_NGX_Handle{id};
-    }
+    // Always allocate a fresh handle; callers may leave a freed handle pointer in *out across resize.
+    ctx->allocated_handle = openrr::pe::allocate_ngx_handle(id);
 
     uint32_t running_be = ONR_RR_BACKEND_D3D12;
     if (g_api4.GetBackend) g_api4.GetBackend(ctx->runtime_ctx, &running_be);
@@ -2898,11 +2904,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
         sync_watchdog_rr_active_locked();
     }
     cleanup.committed = true;
-    if (allocated_out) {
-        *out = allocated_out;
-    } else {
-        (*out)->Id = id;
-    }
+    openrr::pe::commit_ngx_handle(out, allocated_out);
     return NVSDK_NGX_Result_Success;
 }
 
@@ -3270,27 +3272,37 @@ NVSDK_NGX_Result release_d3d12_rr(NVSDK_NGX_Handle* handle) {
     if (!handle) return NVSDK_NGX_Result_FAIL_InvalidParameter;
     std::unique_ptr<RrContext> gone;
     std::shared_ptr<openrr::pe::vkd3d::InteropSession> gone_vkd3d;
+    NVSDK_NGX_Handle* retired_handle = nullptr;
     bool any_active = false;
     {
         std::lock_guard<std::mutex> lock(g_ctx_mutex);
-        auto it = g_d3d12_rr.find(handle->Id);
-        if (it != g_d3d12_rr.end()) {
-            gone = std::move(it->second);
-            g_d3d12_rr.erase(it);
-        }
-        if (auto vit = g_vkd3d_sessions.find(handle->Id); vit != g_vkd3d_sessions.end()) {
-            gone_vkd3d = std::move(vit->second);
-            g_vkd3d_sessions.erase(vit);
+        if (g_retired_handles.take(handle)) {
+            retired_handle = handle;
+        } else {
+            auto it = g_d3d12_rr.find(handle->Id);
+            if (it != g_d3d12_rr.end()) {
+                gone = std::move(it->second);
+                g_d3d12_rr.erase(it);
+            }
+            if (auto vit = g_vkd3d_sessions.find(handle->Id); vit != g_vkd3d_sessions.end()) {
+                gone_vkd3d = std::move(vit->second);
+                g_vkd3d_sessions.erase(vit);
+            }
         }
         any_active = !g_d3d12_rr.empty() || !g_vk_rr.empty();
         sync_watchdog_rr_active_locked();
+    }
+    if (retired_handle) {
+        delete retired_handle;
+        return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     }
     if (!gone) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     log("[OtterRR] D3D12 Ray Reconstruction feature released (handle=0x%X)", gone->handle_id);
     log_reset_totals_on_release(*gone);
     destroy_d3d12_rr_context(*gone);
     gone_vkd3d.reset();
-    if (gone->allocated_handle == handle) delete gone->allocated_handle;
+    delete gone->allocated_handle;
+    gone->allocated_handle = nullptr;
     if (!any_active) {
         openrr::pe::control::Status st{};
         openrr::pe::control::report(st);
@@ -3315,6 +3327,11 @@ void destroy_all_d3d12_rr(ID3D12Device* filter_dev = nullptr) {
                                    it->second->d3d12_device == native_filter.p))));
             if (match) {
                 const unsigned int id = it->first;
+                if (it->second && it->second->allocated_handle) {
+                    // Keep the handle alive past shutdown until ReleaseFeature frees it.
+                    g_retired_handles.retire(it->second->allocated_handle);
+                    it->second->allocated_handle = nullptr;
+                }
                 list.push_back(std::move(it->second));
                 it = g_d3d12_rr.erase(it);
                 if (auto vit = g_vkd3d_sessions.find(id); vit != g_vkd3d_sessions.end()) {
@@ -3332,7 +3349,6 @@ void destroy_all_d3d12_rr(ID3D12Device* filter_dev = nullptr) {
         if (ctx) {
             log_reset_totals_on_release(*ctx);
             destroy_d3d12_rr_context(*ctx);
-            if (ctx->allocated_handle) delete ctx->allocated_handle;
         }
     }
     vkd3d_list.clear();
@@ -3344,7 +3360,7 @@ void destroy_all_d3d12_rr(ID3D12Device* filter_dev = nullptr) {
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_create(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Feature feature,
                                                     NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) {
-    try { return create_d3d12_rr(cmd, feature, params, out); }
+    try { return openrr::pe::run_with_stack_headroom([&] { return create_d3d12_rr(cmd, feature, params, out); }); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
@@ -3355,18 +3371,22 @@ NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList*
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_release(NVSDK_NGX_Handle* handle) {
-    try { return release_d3d12_rr(handle); }
+    try { return openrr::pe::run_with_stack_headroom([&] { return release_d3d12_rr(handle); }); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_shutdown() {
-    try { destroy_all_d3d12_rr(); return NVSDK_NGX_Result_Success; }
-    catch (...) { return NVSDK_NGX_Result_Fail; }
+    try {
+        openrr::pe::run_with_stack_headroom([&] { destroy_all_d3d12_rr(); });
+        return NVSDK_NGX_Result_Success;
+    } catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_d3d12_shutdown1(ID3D12Device* dev) {
-    try { destroy_all_d3d12_rr(dev); return NVSDK_NGX_Result_Success; }
-    catch (...) { return NVSDK_NGX_Result_Fail; }
+    try {
+        openrr::pe::run_with_stack_headroom([&] { destroy_all_d3d12_rr(dev); });
+        return NVSDK_NGX_Result_Success;
+    } catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 // ---- Vulkan Provider Implementation ----
@@ -3394,14 +3414,14 @@ NVSDK_NGX_Result provider_vk_init_impl(VkInstance inst, VkPhysicalDevice phys, V
 // OpenRR resolves Vulkan symbols via its lazy loader, so GIPA/GDPA in Init_Ext2 are unused positionals.
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_init(unsigned long long, const wchar_t*, VkInstance inst,
                                                VkPhysicalDevice phys, VkDevice dev, NVSDK_NGX_Version) {
-    try { return provider_vk_init_impl(inst, phys, dev); }
+    try { return openrr::pe::run_with_stack_headroom([&] { return provider_vk_init_impl(inst, phys, dev); }); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_init_ext(unsigned long long, const wchar_t*, VkInstance inst,
                                                    VkPhysicalDevice phys, VkDevice dev, NVSDK_NGX_Version,
                                                    NVSDK_NGX_Parameter*) {
-    try { return provider_vk_init_impl(inst, phys, dev); }
+    try { return openrr::pe::run_with_stack_headroom([&] { return provider_vk_init_impl(inst, phys, dev); }); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
@@ -3409,7 +3429,7 @@ NVSDK_NGX_Result RR_NGX_MSABI provider_vk_init_ext2(unsigned long long, const wc
                                                     VkPhysicalDevice phys, VkDevice dev,
                                                     PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr,
                                                     NVSDK_NGX_Version, NVSDK_NGX_Parameter*) {
-    try { return provider_vk_init_impl(inst, phys, dev); }
+    try { return openrr::pe::run_with_stack_headroom([&] { return provider_vk_init_impl(inst, phys, dev); }); }
     catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
@@ -3568,9 +3588,8 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
 
     const unsigned int id = g_next_rr_handle.fetch_add(1);
     ctx->handle_id = id;
-    if (*out == nullptr) {
-        ctx->allocated_handle = new NVSDK_NGX_Handle{id};
-    }
+    // Always allocate a fresh handle; callers may leave a freed handle pointer in *out across resize.
+    ctx->allocated_handle = openrr::pe::allocate_ngx_handle(id);
 
     log("[OtterRR] Vulkan Ray Reconstruction feature created (handle=0x%X, render=%ux%u -> output=%ux%u)",
         id, ctx->max_render_w, ctx->max_render_h, ctx->output_w, ctx->output_h);
@@ -3583,11 +3602,7 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
         sync_watchdog_rr_active_locked();
     }
     cleanup.committed = true;
-    if (allocated_out) {
-        *out = allocated_out;
-    } else {
-        (*out)->Id = id;
-    }
+    openrr::pe::commit_ngx_handle(out, allocated_out);
     return NVSDK_NGX_Result_Success;
 }
 
@@ -3597,7 +3612,7 @@ NVSDK_NGX_Result RR_NGX_MSABI provider_vk_create1(VkDevice dev, VkCommandBuffer,
         if (feature != NVSDK_NGX_Feature_RayReconstruction) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
         if (!params || !out) return NVSDK_NGX_Result_FAIL_InvalidParameter;
         const RrCreateParams create = read_create_params(*params);
-        return create_vk_rr_feature(dev, create, out);
+        return openrr::pe::run_with_stack_headroom([&] { return create_vk_rr_feature(dev, create, out); });
     } catch (...) {
         return NVSDK_NGX_Result_Fail;
     }
@@ -3675,32 +3690,44 @@ NVSDK_NGX_Result RR_NGX_MSABI provider_vk_evaluate(VkCommandBuffer cmd, const NV
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_release(NVSDK_NGX_Handle* handle) {
     try {
-        if (!handle) return NVSDK_NGX_Result_FAIL_InvalidParameter;
-        std::unique_ptr<RrContext> gone;
-        bool any_active = false;
-        {
-            std::lock_guard<std::mutex> lock(g_ctx_mutex);
-            auto it = g_vk_rr.find(handle->Id);
-            if (it != g_vk_rr.end()) {
-                gone = std::move(it->second);
-                g_vk_rr.erase(it);
+        return openrr::pe::run_with_stack_headroom([&]() -> NVSDK_NGX_Result {
+            if (!handle) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+            std::unique_ptr<RrContext> gone;
+            NVSDK_NGX_Handle* retired_handle = nullptr;
+            bool any_active = false;
+            {
+                std::lock_guard<std::mutex> lock(g_ctx_mutex);
+                if (g_retired_handles.take(handle)) {
+                    retired_handle = handle;
+                } else {
+                    auto it = g_vk_rr.find(handle->Id);
+                    if (it != g_vk_rr.end()) {
+                        gone = std::move(it->second);
+                        g_vk_rr.erase(it);
+                    }
+                }
+                any_active = !g_d3d12_rr.empty() || !g_vk_rr.empty();
+                sync_watchdog_rr_active_locked();
             }
-            any_active = !g_d3d12_rr.empty() || !g_vk_rr.empty();
-            sync_watchdog_rr_active_locked();
-        }
-        if (!gone) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
-        log("[OtterRR] Vulkan Ray Reconstruction feature released (handle=0x%X)", gone->handle_id);
-        log_reset_totals_on_release(*gone);
-        if (gone->runtime_ctx) {
-            InternalVkScope vk_scope;
-            g_api.Destroy(gone->runtime_ctx);
-        }
-        if (gone->allocated_handle == handle) delete gone->allocated_handle;
-        if (!any_active) {
-            openrr::pe::control::Status st{};
-            openrr::pe::control::report(st);
-        }
-        return NVSDK_NGX_Result_Success;
+            if (retired_handle) {
+                delete retired_handle;
+                return NVSDK_NGX_Result_FAIL_FeatureNotFound;
+            }
+            if (!gone) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
+            log("[OtterRR] Vulkan Ray Reconstruction feature released (handle=0x%X)", gone->handle_id);
+            log_reset_totals_on_release(*gone);
+            if (gone->runtime_ctx) {
+                InternalVkScope vk_scope;
+                g_api.Destroy(gone->runtime_ctx);
+            }
+            delete gone->allocated_handle;
+            gone->allocated_handle = nullptr;
+            if (!any_active) {
+                openrr::pe::control::Status st{};
+                openrr::pe::control::report(st);
+            }
+            return NVSDK_NGX_Result_Success;
+        });
     } catch (...) {
         return NVSDK_NGX_Result_Fail;
     }
@@ -3713,6 +3740,10 @@ void destroy_all_vk_rr(VkDevice filter_dev = VK_NULL_HANDLE) {
         std::lock_guard<std::mutex> lock(g_ctx_mutex);
         for (auto it = g_vk_rr.begin(); it != g_vk_rr.end();) {
             if (!filter_dev || (it->second && it->second->vk_device == filter_dev)) {
+                if (it->second && it->second->allocated_handle) {
+                    g_retired_handles.retire(it->second->allocated_handle);
+                    it->second->allocated_handle = nullptr;
+                }
                 list.push_back(std::move(it->second));
                 it = g_vk_rr.erase(it);
             } else {
@@ -3733,7 +3764,6 @@ void destroy_all_vk_rr(VkDevice filter_dev = VK_NULL_HANDLE) {
             InternalVkScope vk_scope;
             g_api.Destroy(ctx->runtime_ctx);
         }
-        if (ctx->allocated_handle) delete ctx->allocated_handle;
     }
     if (!list.empty() && !any_active) {
         openrr::pe::control::Status st{};
@@ -3742,13 +3772,17 @@ void destroy_all_vk_rr(VkDevice filter_dev = VK_NULL_HANDLE) {
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_shutdown() {
-    try { destroy_all_vk_rr(); return NVSDK_NGX_Result_Success; }
-    catch (...) { return NVSDK_NGX_Result_Fail; }
+    try {
+        openrr::pe::run_with_stack_headroom([&] { destroy_all_vk_rr(); });
+        return NVSDK_NGX_Result_Success;
+    } catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI provider_vk_shutdown1(VkDevice dev) {
-    try { destroy_all_vk_rr(dev); return NVSDK_NGX_Result_Success; }
-    catch (...) { return NVSDK_NGX_Result_Fail; }
+    try {
+        openrr::pe::run_with_stack_headroom([&] { destroy_all_vk_rr(dev); });
+        return NVSDK_NGX_Result_Success;
+    } catch (...) { return NVSDK_NGX_Result_Fail; }
 }
 
 void* openrr_provider_get_proc(void*, const char* export_name) {
@@ -4401,6 +4435,8 @@ HRESULT WINAPI hk_d3d12_create_device(IUnknown* adapter, D3D_FEATURE_LEVEL min_l
 void hook_d3d12_device_creation() {
     HMODULE m = GetModuleHandleW(L"d3d12.dll");
     if (!m) return;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(m), &m)) return;
     if (g_d3d12_dev_hook_done.exchange(true, std::memory_order_acq_rel)) return;
     void* fn = reinterpret_cast<void*>(GetProcAddress(m, "D3D12CreateDevice"));
     if (fn && MH_CreateHook(fn, reinterpret_cast<void*>(&hk_d3d12_create_device), reinterpret_cast<void**>(&real_d3d12_create_device)) == MH_OK) {

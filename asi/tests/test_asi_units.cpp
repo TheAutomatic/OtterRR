@@ -22,6 +22,8 @@
 #include "rr_data_paths.hpp"
 #include "rr_eval_size.hpp"
 #include "rr_frame_reset.hpp"
+#include "rr_ngx_handle.hpp"
+#include "rr_stack_guard.hpp"
 #include "rr_raw_capture.hpp"
 #include "camera_and_sl.hpp"
 #include "opennr_rr/d3d12.hpp"
@@ -30,6 +32,7 @@
 #include "opennr_rr/vk.hpp"
 #include "opennr_rr/weights.hpp"
 #include "rr_pal_binary.hpp"
+#include "selftest_mark.hpp"
 #include "vk_host.hpp"
 #include "../../gpu/src/rr_device_chain_sizes.hpp"
 
@@ -9380,6 +9383,7 @@ static int test_luid_fallback_and_sampler_status() {
                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
                         UINT64 total = 0;
                         D3D12_RESOURCE_DESC rd = dst->GetDesc();
+                        rd.Alignment = 0;
                         d3d2->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
                         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
                         D3D12_RESOURCE_DESC bd{};
@@ -9421,6 +9425,7 @@ static int test_luid_fallback_and_sampler_status() {
                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
                         UINT64 total = 0;
                         D3D12_RESOURCE_DESC rd = src->GetDesc();
+                        rd.Alignment = 0;
                         d3d2->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
                         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
                         D3D12_RESOURCE_DESC bd{};
@@ -10479,8 +10484,10 @@ static int test_raw_ngx_capture_d3d12_live() {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp_c{}, fp_o{};
     UINT nrows_c = 0, nrows_o = 0;
     UINT64 rowb_c = 0, rowb_o = 0, total_c = 0, total_o = 0;
-    const D3D12_RESOURCE_DESC desc_c = t_color->GetDesc();
-    const D3D12_RESOURCE_DESC desc_o = t_out->GetDesc();
+    D3D12_RESOURCE_DESC desc_c = t_color->GetDesc();
+    D3D12_RESOURCE_DESC desc_o = t_out->GetDesc();
+    desc_c.Alignment = 0;
+    desc_o.Alignment = 0;
     dev->GetCopyableFootprints(&desc_c, 0, 1, 0, &fp_c, &nrows_c, &rowb_c, &total_c);
     dev->GetCopyableFootprints(&desc_o, 0, 1, 0, &fp_o, &nrows_o, &rowb_o, &total_o);
     D3D12_HEAP_PROPERTIES up_hp{}; up_hp.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -13248,6 +13255,7 @@ static int test_batch2_perf_audit_fixes() try {
             auto up_d3d = [&](ID3D12Resource* dst, D3D12_RESOURCE_STATES st, const void* src, uint32_t row_bytes) {
                 D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT64 tot = 0;
                 D3D12_RESOURCE_DESC rd = dst->GetDesc();
+                rd.Alignment = 0;
                 d3d->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &tot);
                 D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
                 D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, tot, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -13269,6 +13277,7 @@ static int test_batch2_perf_audit_fixes() try {
             auto rb_d3d = [&](ID3D12Resource* src, D3D12_RESOURCE_STATES st, std::vector<uint8_t>& out) {
                 D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT64 tot = 0;
                 D3D12_RESOURCE_DESC rd = src->GetDesc();
+                rd.Alignment = 0;
                 d3d->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &tot);
                 D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
                 D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, tot, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
@@ -14455,6 +14464,542 @@ static int test_direct_cmd_sig_tls_cache() {
     return 0;
 }
 
+int test_ngx_handle_and_hardening_guards() {
+    // 1. OutHandle resize UAF + retired handle pool
+    {
+        // Case A: Poisoned inaccessible pointer in *out must never be dereferenced.
+        NVSDK_NGX_Handle* out = reinterpret_cast<NVSDK_NGX_Handle*>(static_cast<uintptr_t>(0x1000u));
+        NVSDK_NGX_Handle* alloc = openrr::pe::allocate_ngx_handle(0x4F525201u);
+        openrr::pe::commit_ngx_handle(&out, alloc);
+        if (!out || out != alloc || out->Id != 0x4F525201u) {
+            std::fprintf(stderr, "FAIL: commit_ngx_handle did not publish fresh handle\n");
+            delete alloc;
+            return 1;
+        }
+        delete out;
+
+        // Case B: Existing caller sentinel handle must remain untouched.
+        NVSDK_NGX_Handle old_handle{0x01Du};
+        out = &old_handle;
+        alloc = openrr::pe::allocate_ngx_handle(0x4F525202u);
+        openrr::pe::commit_ngx_handle(&out, alloc);
+        if (out == &old_handle || old_handle.Id != 0x01Du || !out || out->Id != 0x4F525202u) {
+            std::fprintf(stderr, "FAIL: CreateFeature handle helper mutated caller's prior handle\n");
+            delete alloc;
+            return 1;
+        }
+
+        // Case C: Shutdown retires handle without freeing; Release takes and frees without UAF/leak.
+        openrr::pe::RetiredHandlePool pool;
+        pool.retire(out);
+        if (out->Id != 0x4F525202u || pool.size() != 1) {
+            std::fprintf(stderr, "FAIL: retired handle not preserved across shutdown\n");
+            return 1;
+        }
+        if (!pool.take(out) || pool.take(out) || pool.size() != 0) {
+            std::fprintf(stderr, "FAIL: retired handle pool take semantics broken\n");
+            return 1;
+        }
+        delete out;
+    }
+
+    // 2. PAL metadata version gate (rr_pal_binary.hpp) + patch_elf hardening (d3d12.cpp)
+    {
+        auto set_env_guard = [](const char* val) {
+            _putenv_s("OPENNR_DRIVER_PATH", val ? val : "");
+        };
+        struct EnvReset {
+            ~EnvReset() { _putenv_s("OPENNR_DRIVER_PATH", ""); }
+        } env_reset;
+
+        auto ver_err = [](unsigned major, unsigned minor) -> std::string {
+            onr::pal::Value v;
+            v.kind = onr::pal::Value::Array;
+            v.items = {onr::pal::Value(major), onr::pal::Value(minor)};
+            onr::pal::Value m;
+            m.kind = onr::pal::Value::Map;
+            m.set("amdpal.version", v);
+            try {
+                (void)onr::pal::xgl_layout(m);
+            } catch (const std::exception& e) {
+                return e.what();
+            }
+            return {};
+        };
+        set_env_guard("");
+        if (ver_err(3, 5).find(onr::pal::kOldDriver) == std::string::npos ||
+            ver_err(2, 9).find(onr::pal::kOldDriver) == std::string::npos ||
+            ver_err(3, 6).find("PAL metadata version") != std::string::npos ||
+            ver_err(3, 7).find("PAL metadata version 3.7") != 0 ||
+            ver_err(4, 0).find("PAL metadata version 4.0") != 0) {
+            std::fprintf(stderr, "FAIL: pal::require_version classification mismatch\n");
+            return 1;
+        }
+        set_env_guard("trust");
+        if (ver_err(3, 7).find("PAL metadata version") != std::string::npos ||
+            ver_err(4, 0).find("PAL metadata version 4.0") != 0 ||
+            ver_err(3, 5).find(onr::pal::kOldDriver) == std::string::npos) {
+            std::fprintf(stderr, "FAIL: OPENNR_DRIVER_PATH=trust version policy mismatch\n");
+            return 1;
+        }
+        set_env_guard("");
+        // Also verify Win32 SetEnvironmentVariableA alone is honored by both require_version() and driver_path().
+        SetEnvironmentVariableA("OPENNR_DRIVER_PATH", "trust");
+        const bool win32_env_ok = (ver_err(3, 7).find("PAL metadata version") == std::string::npos &&
+                                   onr::driver_path("trust"));
+        SetEnvironmentVariableA("OPENNR_DRIVER_PATH", nullptr);
+        if (!win32_env_ok) {
+            std::fprintf(stderr, "FAIL: SetEnvironmentVariableA(OPENNR_DRIVER_PATH=trust) not honored consistently\n");
+            return 1;
+        }
+
+        // Build minimal synthetic ELF for onr::patch_elf testing.
+        auto make_elf = [](uint8_t maj, uint8_t min, uint8_t thr, uint32_t special_ce,
+                           const std::vector<uint32_t>& text_words) -> std::vector<uint8_t> {
+            std::vector<uint8_t> text(text_words.size() * 4);
+            if (!text.empty()) std::memcpy(text.data(), text_words.data(), text.size());
+
+            // MsgPack snippet with amdpal.version, .spill_threshold, .user_data_reg_map, .user_data_limit
+            std::vector<uint8_t> note;
+            auto put_str = [&](const char* s, uint8_t tag) {
+                note.push_back(tag);
+                note.insert(note.end(), s, s + std::strlen(s));
+            };
+            put_str("amdpal.version", 0xae);
+            note.push_back(0x92);
+            note.push_back(maj);
+            note.push_back(min);
+            put_str(".spill_threshold", 0xb0);
+            note.push_back(thr);
+            put_str(".user_data_reg_map", 0xb2);
+            note.push_back(0xdc);
+            note.push_back(0x00);
+            note.push_back(0x05);  // 5 entries
+            // entry 0: 0xce special
+            note.push_back(0xce);
+            note.push_back(uint8_t(special_ce >> 24));
+            note.push_back(uint8_t(special_ce >> 16));
+            note.push_back(uint8_t(special_ce >> 8));
+            note.push_back(uint8_t(special_ce));
+            // entries 1..3: fixint push entries 1, 2, 3 -> remapped to 62, 63, 64
+            note.push_back(1);
+            note.push_back(2);
+            note.push_back(3);
+            // entry 4: 0xce unused (0xffffffff)
+            note.push_back(0xce);
+            note.push_back(0xff); note.push_back(0xff); note.push_back(0xff); note.push_back(0xff);
+            put_str(".user_data_limit", 0xb0);
+            note.push_back(66);
+            note.insert(note.end(), 8, 0);
+
+            const std::string shstr = std::string("\0.text\0.note\0.shstrtab\0", 23);
+            // Layout: 64B ELF hdr | text | note | shstr | 4*64B section headers
+            const uint64_t text_off = 64;
+            const uint64_t note_off = text_off + text.size();
+            const uint64_t str_off = note_off + note.size();
+            const uint64_t sh_off = (str_off + shstr.size() + 7) & ~uint64_t(7);
+            std::vector<uint8_t> elf(size_t(sh_off) + 4 * 64, 0);
+            elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+            auto wr64 = [&](size_t p, uint64_t v) { std::memcpy(elf.data() + p, &v, 8); };
+            auto wr32 = [&](size_t p, uint32_t v) { std::memcpy(elf.data() + p, &v, 4); };
+            auto wr16 = [&](size_t p, uint16_t v) { std::memcpy(elf.data() + p, &v, 2); };
+            wr64(0x28, sh_off);
+            wr16(0x3a, 64); wr16(0x3c, 4); wr16(0x3e, 3);
+            if (!text.empty()) std::memcpy(elf.data() + text_off, text.data(), text.size());
+            std::memcpy(elf.data() + note_off, note.data(), note.size());
+            std::memcpy(elf.data() + str_off, shstr.data(), shstr.size());
+            auto set_sh = [&](uint32_t idx, uint32_t name, uint64_t off, uint64_t sz) {
+                const size_t p = size_t(sh_off) + size_t(idx) * 64;
+                wr32(p, name);
+                wr64(p + 0x18, off);
+                wr64(p + 0x20, sz);
+            };
+            set_sh(1, 1, text_off, text.size());     // ".text"
+            set_sh(2, 7, note_off, note.size());     // ".note"
+            set_sh(3, 13, str_off, shstr.size());    // ".shstrtab"
+            return elf;
+        };
+
+        auto patch_throws = [](const std::vector<uint8_t>& elf) -> bool {
+            try {
+                (void)onr::patch_elf(elf);
+                return false;
+            } catch (const std::exception&) {
+                return true;
+            }
+        };
+
+        // Valid 3.6 ELF with safe SMEM load (soff=0x7c, imm=0x10) and ds_load word1 + s_wait_kmcnt (bit24=1)
+        const auto good_elf = make_elf(3, 6, 1, 0x10000002u, {0xf4000000u, 0xf8000010u, 0xd9d80908u, 0xf4000009u, 0xbfc6000fu});
+        if (patch_throws(good_elf)) {
+            std::fprintf(stderr, "FAIL: patch_elf rejected valid 3.6 ELF\n");
+            return 1;
+        }
+        // Reject PAL 3.7 by default, allow under OPENNR_DRIVER_PATH=trust, always reject 4.0
+        const auto v37_elf = make_elf(3, 7, 16, 0x10000000u, {0xbfb00000u, 0xbf800000u});
+        const auto v40_elf = make_elf(4, 0, 16, 0x10000000u, {0xbfb00000u, 0xbf800000u});
+        if (!patch_throws(v37_elf) || !patch_throws(v40_elf)) {
+            std::fprintf(stderr, "FAIL: patch_elf accepted PAL 3.7 or 4.0 without trust\n");
+            return 1;
+        }
+        set_env_guard("trust");
+        if (patch_throws(v37_elf) || !patch_throws(v40_elf)) {
+            std::fprintf(stderr, "FAIL: patch_elf trust override behaved unexpectedly\n");
+            return 1;
+        }
+        set_env_guard("");
+
+        // Reject unknown 0xce user-data entry
+        const auto bad_ce_elf = make_elf(3, 6, 16, 0x10000099u, {0xbfb00000u, 0xbf800000u});
+        if (!patch_throws(bad_ce_elf)) {
+            std::fprintf(stderr, "FAIL: patch_elf accepted unknown 0xce user-data entry\n");
+            return 1;
+        }
+        // Reject SMEM imm in [4, 15] and reject SMEM with SOFFSET != 0x7c (e.g. s1, imm=0, bit24=0)
+        const auto bad_imm_elf = make_elf(3, 6, 1, 0x10000002u, {0xf4000000u, 0xf8000004u});
+        const auto bad_soff_elf = make_elf(3, 6, 1, 0x10000002u, {0xf4000000u, 0x02000000u});
+        if (!patch_throws(bad_imm_elf) || !patch_throws(bad_soff_elf)) {
+            std::fprintf(stderr, "FAIL: patch_elf failed to reject spill-table SMEM imm or non-null SOFFSET\n");
+            return 1;
+        }
+    }
+
+    // 3. 2-strike SelfTestMark
+    {
+        wchar_t tmp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp);
+        const std::filesystem::path dir = std::filesystem::path(tmp) /
+            (L"otterrr_selftest_mark_" + std::to_wstring(GetCurrentProcessId()));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        {
+            onr::SelfTestMark m1(dir.wstring(), nullptr);
+            if (m1.left) { std::fprintf(stderr, "FAIL: SelfTestMark strike 1 unexpectedly left\n"); return 1; }
+            m1.stuck = true;
+        }
+        {
+            onr::SelfTestMark m2(dir.wstring(), nullptr);
+            if (m2.left) { std::fprintf(stderr, "FAIL: SelfTestMark strike 2 unexpectedly left\n"); return 1; }
+            m2.stuck = true;
+        }
+        {
+            onr::SelfTestMark m3(dir.wstring(), nullptr);
+            if (!m3.left) { std::fprintf(stderr, "FAIL: SelfTestMark failed to trigger after 2 unfinished strikes\n"); return 1; }
+        }
+        std::filesystem::remove(dir / L"selftest-running", ec);
+        {
+            onr::SelfTestMark m4(dir.wstring(), nullptr);
+            if (m4.left) { std::fprintf(stderr, "FAIL: SelfTestMark stayed locked after clearing marker\n"); return 1; }
+            m4.passed = true;
+        }
+        if (!std::filesystem::exists(dir / L"selftest-ok", ec) ||
+            std::filesystem::exists(dir / L"selftest-running", ec)) {
+            std::fprintf(stderr, "FAIL: SelfTestMark did not promote selftest-running -> selftest-ok\n");
+            return 1;
+        }
+        {
+            onr::SelfTestMark m5(dir.wstring(), nullptr);
+            if (m5.left || std::filesystem::exists(dir / L"selftest-running", ec)) {
+                std::fprintf(stderr, "FAIL: SelfTestMark re-created running file after selftest-ok\n");
+                return 1;
+            }
+        }
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // 4. Cold-path fiber stack headroom guard (fast path, non-fiber forced switch, and real 128 KiB fiber)
+    {
+        if (IsThreadAFiber() != FALSE) {
+            std::fprintf(stderr, "FAIL: unit test main thread unexpectedly already a fiber\n");
+            return 1;
+        }
+        // Fast path: stays on current stack, preserves non-fiber thread state.
+        const int v_fast = openrr::pe::run_with_stack_headroom([] { return 42; });
+        if (v_fast != 42 || IsThreadAFiber() != FALSE) {
+            std::fprintf(stderr, "FAIL: run_with_stack_headroom fast path mismatch\n");
+            return 1;
+        }
+        // Forced switch on non-fiber thread: runs on 2 MiB fiber, restores !IsThreadAFiber().
+        size_t inside_headroom = 0;
+        const int v_forced = openrr::pe::run_with_stack_headroom([&] {
+            inside_headroom = openrr::pe::current_stack_headroom();
+            return 99;
+        }, 64u * 1024u * 1024u);
+        if (v_forced != 99 || inside_headroom < 1024u * 1024u || IsThreadAFiber() != FALSE) {
+            std::fprintf(stderr, "FAIL: run_with_stack_headroom non-fiber switch failed (v=%d hr=%zu fiber=%d)\n",
+                         v_forced, inside_headroom, int(IsThreadAFiber()));
+            return 1;
+        }
+        // Exception propagation across fiber switch restores non-fiber thread state.
+        bool caught = false;
+        try {
+            openrr::pe::run_with_stack_headroom([] { throw std::runtime_error("fiber_err"); }, 64u * 1024u * 1024u);
+        } catch (const std::runtime_error& e) {
+            caught = (std::strcmp(e.what(), "fiber_err") == 0);
+        }
+        if (!caught || IsThreadAFiber() != FALSE) {
+            std::fprintf(stderr, "FAIL: run_with_stack_headroom exception propagation failed\n");
+            return 1;
+        }
+        // Real 128 KiB Windows Fiber triggers default 256 KiB guard and returns safely to caller fiber.
+        struct SmallFiberCtx {
+            void* main_fiber = nullptr;
+            size_t before_hr = 0;
+            size_t guarded_hr = 0;
+            bool ok = false;
+        } fctx{};
+        fctx.main_fiber = ConvertThreadToFiber(nullptr);
+        if (!fctx.main_fiber) {
+            std::fprintf(stderr, "FAIL: ConvertThreadToFiber failed in unit test\n");
+            return 1;
+        }
+        auto small_entry = [](LPVOID param) WINAPI {
+            auto* c = static_cast<SmallFiberCtx*>(param);
+            c->before_hr = openrr::pe::current_stack_headroom();
+            const int r = openrr::pe::run_with_stack_headroom([&] {
+                c->guarded_hr = openrr::pe::current_stack_headroom();
+                return 7;
+            });
+            c->ok = (r == 7 && c->before_hr < openrr::pe::kMinColdStackHeadroom &&
+                     c->guarded_hr >= 1024u * 1024u && IsThreadAFiber() != FALSE);
+            SwitchToFiber(c->main_fiber);
+        };
+        void* small_fiber = CreateFiberEx(32u * 1024u, 128u * 1024u, 0, +small_entry, &fctx);
+        if (!small_fiber) {
+            ConvertFiberToThread();
+            std::fprintf(stderr, "FAIL: CreateFiber(128 KiB) failed\n");
+            return 1;
+        }
+        SwitchToFiber(small_fiber);
+        DeleteFiber(small_fiber);
+        ConvertFiberToThread();
+        if (!fctx.ok || IsThreadAFiber() != FALSE) {
+            std::fprintf(stderr, "FAIL: 128 KiB fiber stack guard failed (before=%zu guarded=%zu)\n",
+                         fctx.before_hr, fctx.guarded_hr);
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] OutHandle resize UAF, PAL/patch_elf/SMEM SOFFSET hardening, 2-strike SelfTestMark, and 128 KiB fiber stack guard\n");
+    return 0;
+}
+
+extern "C" void onr_test_memory_first(const char* in, char* out, size_t cap);
+extern "C" int onr_test_cancel_reset_integrity();
+extern "C" int onr_test_ctx_retired_d3d_disabled(void* d3d12_dev);
+extern "C" int onr_test_quality_rollback_guard();
+extern "C" int onr_test_drs_grow_headroom();
+extern "C" int onr_test_d3d12_smaller_guide_and_tight_alignment(void* d3d12_dev);
+
+static int test_v024_compat_hardening() {
+    // 1. ONR_RR_OUT_OF_MEMORY classification + non-sticky block_session guard
+    {
+        char buf[256]{};
+        onr_test_memory_first("shared buffer: CreateCommittedResource failed (0x8007000e)", buf, sizeof(buf));
+        if (std::strncmp(buf, ONR_RR_OUT_OF_MEMORY, std::strlen(ONR_RR_OUT_OF_MEMORY)) != 0 ||
+            !openrr::pe::is_transient_oom_reason(buf)) {
+            std::fprintf(stderr, "FAIL: memory_first did not tag E_OUTOFMEMORY (got '%s')\n", buf);
+            return 1;
+        }
+        onr_test_memory_first("vkAllocateMemory failed (-2)", buf, sizeof(buf));
+        if (std::strncmp(buf, ONR_RR_OUT_OF_MEMORY, std::strlen(ONR_RR_OUT_OF_MEMORY)) != 0 ||
+            !openrr::pe::is_transient_oom_reason(buf)) {
+            std::fprintf(stderr, "FAIL: memory_first did not tag VK_ERROR_OUT_OF_DEVICE_MEMORY (got '%s')\n", buf);
+            return 1;
+        }
+        onr_test_memory_first("vkCreateBuffer failed (-1)", buf, sizeof(buf));
+        if (std::strncmp(buf, ONR_RR_OUT_OF_MEMORY, std::strlen(ONR_RR_OUT_OF_MEMORY)) != 0) {
+            std::fprintf(stderr, "FAIL: memory_first did not tag VK_ERROR_OUT_OF_HOST_MEMORY (got '%s')\n", buf);
+            return 1;
+        }
+        onr_test_memory_first("bad allocation", buf, sizeof(buf));
+        if (std::strncmp(buf, ONR_RR_OUT_OF_MEMORY, std::strlen(ONR_RR_OUT_OF_MEMORY)) != 0) {
+            std::fprintf(stderr, "FAIL: memory_first did not tag std::bad_alloc (got '%s')\n", buf);
+            return 1;
+        }
+        // Idempotent when already prefixed; non-OOM stays unprefixed and blocks session.
+        onr_test_memory_first(ONR_RR_OUT_OF_MEMORY "already tagged (0x8007000e)", buf, sizeof(buf));
+        if (std::strcmp(buf, ONR_RR_OUT_OF_MEMORY "already tagged (0x8007000e)") != 0) {
+            std::fprintf(stderr, "FAIL: memory_first double-prefixed OOM string (got '%s')\n", buf);
+            return 1;
+        }
+        onr_test_memory_first("PAL metadata version 3.5, older than 3.6", buf, sizeof(buf));
+        if (std::strncmp(buf, ONR_RR_OUT_OF_MEMORY, std::strlen(ONR_RR_OUT_OF_MEMORY)) == 0 ||
+            openrr::pe::is_transient_oom_reason(buf)) {
+            std::fprintf(stderr, "FAIL: non-OOM error falsely classified as transient OOM (got '%s')\n", buf);
+            return 1;
+        }
+    }
+
+    // 2. Cancel() / refused frame reset preservation + VK Host smaller-guide padding
+    if (const int rc = onr_test_cancel_reset_integrity(); rc != 0) {
+        std::fprintf(stderr, "FAIL: onr_test_cancel_reset_integrity failed (step=%d)\n", rc);
+        return 1;
+    }
+
+    // 3. QUALITY weight rollback guard + DRS +25% headroom
+    if (const int rc = onr_test_quality_rollback_guard(); rc != 0) {
+        std::fprintf(stderr, "FAIL: onr_test_quality_rollback_guard failed (step=%d)\n", rc);
+        return 1;
+    }
+    if (const int rc = onr_test_drs_grow_headroom(); rc != 0) {
+        std::fprintf(stderr, "FAIL: onr_test_drs_grow_headroom failed (step=%d)\n", rc);
+        return 1;
+    }
+
+    // 4. Non-ASCII 160_256 stem extraction via u8_to_path / path_to_u8
+    {
+        const std::string non_ascii_spv =
+            std::string("C:\\") + "\xE6\xB8\xB8\xE6\x88\x8F_\xD0\xA2\xD0\xB5\xD1\x81\xD1\x82" +
+            "\\OtterRR\\shaders\\enc_stage_160_256_160_f.spv";
+        const std::string stem = onr::path_to_u8(onr::u8_to_path(non_ascii_spv).stem());
+        if (stem.find("160_256") == std::string::npos || stem != "enc_stage_160_256_160_f") {
+            std::fprintf(stderr, "FAIL: non-ASCII 160_256 stem extraction failed ('%s')\n", stem.c_str());
+            return 1;
+        }
+    }
+
+    // 5. OtterRR.ini 500 ms malformed-line hot-reload recovery (retains on 1st poll, loads valid keys after 500 ms)
+    {
+        namespace fs = std::filesystem;
+        using openrr::pe::config_external_reload_seq;
+        using openrr::pe::current_config;
+        using openrr::pe::module_folder;
+        using openrr::pe::touch_config;
+
+        const fs::path folder = openrr::u8::path(module_folder());
+        const fs::path path = folder / L"OtterRR.ini";
+        const fs::path legacy_path = folder / L"openrr-amd.ini";
+        const std::wstring backup = (folder / L"OtterRR.ini.badrec.bak").wstring();
+        const std::wstring legacy_backup = (folder / L"openrr-amd.ini.badrec.bak").wstring();
+        DeleteFileW(backup.c_str());
+        DeleteFileW(legacy_backup.c_str());
+        const bool had_ini = fs::exists(path);
+        const bool had_legacy = fs::exists(legacy_path);
+        if (had_ini) MoveFileW(path.c_str(), backup.c_str());
+        if (had_legacy) MoveFileW(legacy_path.c_str(), legacy_backup.c_str());
+        struct Restore {
+            const fs::path& path;
+            const std::wstring& backup;
+            bool had_ini;
+            const fs::path& legacy_path;
+            const std::wstring& legacy_backup;
+            bool had_legacy;
+            ~Restore() {
+                DeleteFileW(path.c_str());
+                DeleteFileW(legacy_path.c_str());
+                if (had_ini) MoveFileW(backup.c_str(), path.c_str());
+                if (had_legacy) MoveFileW(legacy_backup.c_str(), legacy_path.c_str());
+                touch_config();
+                (void)current_config();
+            }
+        } restore{path, backup, had_ini, legacy_path, legacy_backup, had_legacy};
+
+        auto write_ini = [&](const std::string& content) {
+            FILE* f = openrr::u8::fopen(openrr::u8::text(path).c_str(), "wb");
+            if (!f) return false;
+            const bool ok = std::fwrite(content.data(), 1, content.size(), f) == content.size();
+            std::fclose(f);
+            return ok;
+        };
+        if (!write_ini("[OtterRR]\nEnabled = true\nMode = standard\nPreset = balanced\n")) {
+            std::fprintf(stderr, "FAIL: bad-line recovery test could not seed OtterRR.ini\n");
+            return 1;
+        }
+        touch_config();
+        const auto c0 = current_config();
+        const uint64_t seq0 = config_external_reload_seq();
+        if (c0.preset != 2) {
+            std::fprintf(stderr, "FAIL: bad-line recovery initial preset mismatch (%d)\n", c0.preset);
+            return 1;
+        }
+        // Edit with BOTH a valid change (Preset=quality) AND a malformed line.
+        if (!write_ini("[OtterRR]\nEnabled = true\nMode = standard\nPreset = quality\nStrayLineWithoutEquals\n")) {
+            std::fprintf(stderr, "FAIL: bad-line recovery test could not write malformed INI\n");
+            return 1;
+        }
+        Sleep(520);
+        // First poll after edit: holds previous valid config to guard against mid-write editor truncation.
+        const auto c_hold = current_config();
+        if (c_hold.preset != 2 || config_external_reload_seq() != seq0) {
+            std::fprintf(stderr, "FAIL: malformed INI did not hold on initial poll (preset=%d seq=%llu/%llu)\n",
+                         c_hold.preset, static_cast<unsigned long long>(config_external_reload_seq()),
+                         static_cast<unsigned long long>(seq0));
+            return 1;
+        }
+        Sleep(520);
+        // Second poll >=500 ms later on unchanged stamp: recovers leniently and applies Preset=quality.
+        const auto c_rec = current_config();
+        if (c_rec.preset != 1 || config_external_reload_seq() != seq0 + 1) {
+            std::fprintf(stderr, "FAIL: malformed INI did not recover after 500 ms (preset=%d seq=%llu/%llu)\n",
+                         c_rec.preset, static_cast<unsigned long long>(config_external_reload_seq()),
+                         static_cast<unsigned long long>(seq0 + 1));
+            return 1;
+        }
+    }
+
+    // 6. Live D3D12: ctx_retired() with use_d3d=false, smaller-guide plan, and USE_TIGHT_ALIGNMENT Alignment=0 check
+    {
+        ID3D12Device* dev = nullptr;
+        IDXGIFactory4* fac = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac) {
+            IDXGIAdapter1* ad = nullptr;
+            for (UINT idx = 0; !dev && fac->EnumAdapters1(idx, &ad) == S_OK; ++idx) {
+                DXGI_ADAPTER_DESC1 desc{};
+                ad->GetDesc1(&desc);
+                if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                    D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
+                }
+                ad->Release();
+            }
+            fac->Release();
+        }
+        if (dev) {
+            if (const int rc = onr_test_ctx_retired_d3d_disabled(dev); rc != 0) {
+                dev->Release();
+                std::fprintf(stderr, "FAIL: onr_test_ctx_retired_d3d_disabled failed (rc=%d)\n", rc);
+                return 1;
+            }
+            if (const int rc = onr_test_d3d12_smaller_guide_and_tight_alignment(dev); rc != 0) {
+                dev->Release();
+                std::fprintf(stderr, "FAIL: onr_test_d3d12_smaller_guide_and_tight_alignment failed (rc=%d)\n", rc);
+                return 1;
+            }
+            // Verify GetCopyableFootprints with D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT (0x400) + Alignment=0 succeeds.
+            D3D12_RESOURCE_DESC tight_rd{};
+            tight_rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            tight_rd.Alignment = 0;
+            tight_rd.Width = 320;
+            tight_rd.Height = 180;
+            tight_rd.DepthOrArraySize = 1;
+            tight_rd.MipLevels = 1;
+            tight_rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            tight_rd.SampleDesc = {1, 0};
+            tight_rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            tight_rd.Flags = D3D12_RESOURCE_FLAGS(0x400);
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            UINT64 total = 0;
+            dev->GetCopyableFootprints(&tight_rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
+            if (total == 0 || total == UINT64_MAX || fp.Footprint.RowPitch < 320u * 8u) {
+                dev->Release();
+                std::fprintf(stderr, "FAIL: GetCopyableFootprints failed with USE_TIGHT_ALIGNMENT and Alignment=0 (total=%llu pitch=%u)\n",
+                             static_cast<unsigned long long>(total), fp.Footprint.RowPitch);
+                return 1;
+            }
+            dev->Release();
+        } else {
+            // Even without a live D3D12 adapter, verify null-device path.
+            if (onr_test_ctx_retired_d3d_disabled(nullptr) != 0) {
+                std::fprintf(stderr, "FAIL: onr_test_ctx_retired_d3d_disabled(nullptr) failed\n");
+                return 1;
+            }
+        }
+    }
+
+    std::printf("[PASS] v0.2.4 compat hardening (OOM non-sticky, Cancel reset, QUALITY rollback, DRS +25%%, non-ASCII stem, INI 500ms bad-line recovery, ctx_retired dx, tight-alignment)\n");
+    return 0;
+}
+
 int main() {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::set_terminate([] {
@@ -14700,6 +15245,8 @@ int main() {
     if (test_diagnostic_logging_fields() != 0) return 1;
     if (test_eval_render_size_subrect() != 0) return 1;
     if (test_direct_cmd_sig_tls_cache() != 0) return 1;
+    if (test_ngx_handle_and_hardening_guards() != 0) return 1;
+    if (test_v024_compat_hardening() != 0) return 1;
     std::printf("ALL ASI UNIT TESTS PASSED\n");
     return 0;
 }

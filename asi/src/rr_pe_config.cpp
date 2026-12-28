@@ -98,11 +98,20 @@ std::string basename_of(const std::string& p) {
 std::mutex g_cfg_mutex;
 std::string g_cfg_path;
 std::optional<FileStamp> g_cfg_stamp;
+std::string g_cfg_bad_path;
+std::optional<FileStamp> g_cfg_bad_stamp;
+ULONGLONG g_cfg_bad_since_ms = 0;
 ULONGLONG g_cfg_checked_ms = 0;
 bool g_cfg_dirty = true;
 bool g_cfg_initialized = false;
 uint64_t g_cfg_external_reload_seq = 0;
 Config g_cfg{};
+
+void clear_bad_stamp_locked() {
+    g_cfg_bad_path.clear();
+    g_cfg_bad_stamp.reset();
+    g_cfg_bad_since_ms = 0;
+}
 
 const char kDefaultIni[] =
     "[OtterRR]\n"
@@ -248,9 +257,9 @@ void apply_main_key(Config& c, const std::string& key, const std::string& val,
     else if (key == "uselayeropacityandmotion") { if (auto b = parse_bool(val)) c.use_layer_opacity_and_motion = *b; }
 }
 
-enum class LoadStatus { Ok, ReadFailed, TransientInvalid };
+enum class LoadStatus { Ok, ReadFailed, TransientEmpty, TransientMalformed };
 
-LoadStatus load_file_checked(const std::string& path, Config& out, bool strict_syntax) {
+LoadStatus load_file_checked(const std::string& path, Config& out, bool strict_syntax, std::string* bad_line = nullptr) {
     Config c{};
     // Share read-only so concurrent non-atomic editor writes fail closed instead of returning a truncated prefix.
     const HANDLE h = openrr::u8::create_file(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -272,7 +281,7 @@ LoadStatus load_file_checked(const std::string& path, Config& out, bool strict_s
         for (unsigned char ch : raw) {
             if (!std::isspace(ch)) { has_any_non_ws = true; break; }
         }
-        if (!has_any_non_ws) return LoadStatus::TransientInvalid;
+        if (!has_any_non_ws) return LoadStatus::TransientEmpty;
         for (size_t at = 0; at < raw.size();) {
             const size_t eol = raw.find('\n', at);
             std::string t = raw.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
@@ -283,13 +292,15 @@ LoadStatus load_file_checked(const std::string& path, Config& out, bool strict_s
             if (t.front() == '[') {
                 const auto e = t.find(']');
                 if (e == std::string::npos || trim(t.substr(1, e - 1)).empty()) {
-                    return LoadStatus::TransientInvalid;
+                    if (bad_line) *bad_line = t;
+                    return LoadStatus::TransientMalformed;
                 }
                 continue;
             }
             const auto eq = t.find('=');
             if (eq == std::string::npos || trim(t.substr(0, eq)).empty()) {
-                return LoadStatus::TransientInvalid;
+                if (bad_line) *bad_line = t;
+                return LoadStatus::TransientMalformed;
             }
         }
     }
@@ -462,6 +473,7 @@ void restore_ini(const std::string& folder) {
 void touch_config() {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
     g_cfg_dirty = true;
+    clear_bad_stamp_locked();
 }
 
 void notify_internal_save(const std::string& path) {
@@ -477,16 +489,19 @@ void notify_internal_save(const std::string& path) {
     const StampProbe probe = probe_stamp(path);
     if (probe.state != StampState::Present) {
         g_cfg_dirty = true;
+        clear_bad_stamp_locked();
         return;
     }
     Config parsed{};
     if (load_file_checked(path, parsed, /*strict_syntax=*/false) != LoadStatus::Ok) {
         g_cfg_dirty = true;
+        clear_bad_stamp_locked();
         return;
     }
     g_cfg = std::move(parsed);
     g_cfg_path = path;
     g_cfg_stamp = probe.stamp;
+    clear_bad_stamp_locked();
     g_cfg_checked_ms = GetTickCount64();
     g_cfg_dirty = false;
     g_cfg_initialized = true;
@@ -536,6 +551,7 @@ Config current_config() {
             g_cfg = std::move(def_cfg);
             g_cfg_path = path;
             g_cfg_stamp = std::nullopt;
+            clear_bad_stamp_locked();
             g_cfg_dirty = false;
             g_cfg_initialized = true;
             if (was_init && !diff.empty()) {
@@ -546,15 +562,33 @@ Config current_config() {
             return g_cfg;
         }
         Config next_cfg{};
-        const LoadStatus status = load_file_checked(path, next_cfg, /*strict_syntax=*/was_init);
-        if (status != LoadStatus::Ok) {
-            // Keep last known good config on concurrent lock or transient empty/malformed editor write.
+        std::string bad_line;
+        LoadStatus status = load_file_checked(path, next_cfg, /*strict_syntax=*/was_init, &bad_line);
+        if (status == LoadStatus::TransientMalformed) {
+            const bool same_bad = g_cfg_bad_stamp.has_value() && *g_cfg_bad_stamp == *st && g_cfg_bad_path == path;
+            if (!same_bad) {
+                g_cfg_bad_path = path;
+                g_cfg_bad_stamp = st;
+                g_cfg_bad_since_ms = now;
+                return g_cfg;
+            }
+            if (now < g_cfg_bad_since_ms || (now - g_cfg_bad_since_ms) < 500) {
+                return g_cfg;
+            }
+            // File stayed unchanged for >=500 ms with a malformed line: parse valid keys leniently and log once.
+            status = load_file_checked(path, next_cfg, /*strict_syntax=*/false);
+            if (status != LoadStatus::Ok) return g_cfg;
+            log("[OtterRR] ignoring malformed line in %s: '%s'", basename_of(path).c_str(), bad_line.c_str());
+        } else if (status != LoadStatus::Ok) {
+            // Keep last known good config on concurrent lock or transient empty editor write.
+            clear_bad_stamp_locked();
             return g_cfg;
         }
         const std::string diff = was_init ? describe_effective_diff(prev_cfg, next_cfg) : std::string();
         g_cfg = std::move(next_cfg);
         g_cfg_path = path;
         g_cfg_stamp = st;
+        clear_bad_stamp_locked();
         g_cfg_dirty = false;
         g_cfg_initialized = true;
         if (was_init && !diff.empty()) {
