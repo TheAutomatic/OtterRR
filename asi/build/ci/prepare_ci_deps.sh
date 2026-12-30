@@ -41,15 +41,27 @@ verify_sha256() {
 # 1. Mesa 26.3.3 tarball & source
 if ! verify_sha256 "$MESA_TARBALL" "$MESA_SHA256"; then
     echo "[ci-deps] Downloading Mesa 26.3.3 tarball..."
-    rm -f "$MESA_TARBALL.tmp"
-    if ! curl -fsSL --retry 3 "https://archive.mesa3d.org/mesa-26.3.3.tar.xz" -o "$MESA_TARBALL.tmp"; then
-        curl -fsSL --retry 3 "https://gitlab.freedesktop.org/mesa/mesa/-/releases/mesa-26.3.3/downloads/mesa-26.3.3.tar.xz" -o "$MESA_TARBALL.tmp"
-    fi
-    verify_sha256 "$MESA_TARBALL.tmp" "$MESA_SHA256" || {
-        echo "FATAL: Mesa 26.3.3 tarball SHA-256 mismatch" >&2
+    mesa_ok=0
+    for mesa_url in \
+        "https://archive.mesa3d.org/mesa-26.3.3.tar.xz" \
+        "https://deb.debian.org/debian/pool/main/m/mesa/mesa_26.3.3.orig.tar.xz" \
+        "https://ftp.debian.org/debian/pool/main/m/mesa/mesa_26.3.3.orig.tar.xz"; do
+        rm -f "$MESA_TARBALL.tmp"
+        echo "[ci-deps] Trying $mesa_url"
+        if curl -4 -fsSL --connect-timeout 15 --max-time 180 --retry 2 --retry-delay 2 "$mesa_url" -o "$MESA_TARBALL.tmp"; then
+            if verify_sha256 "$MESA_TARBALL.tmp" "$MESA_SHA256"; then
+                mv "$MESA_TARBALL.tmp" "$MESA_TARBALL"
+                mesa_ok=1
+                break
+            fi
+            echo "[ci-deps] WARNING: SHA-256 mismatch from $mesa_url" >&2
+        fi
+        rm -f "$MESA_TARBALL.tmp"
+    done
+    if (( mesa_ok != 1 )); then
+        echo "FATAL: Failed to download verified Mesa 26.3.3 tarball from all mirrors" >&2
         exit 1
-    }
-    mv "$MESA_TARBALL.tmp" "$MESA_TARBALL"
+    fi
 fi
 
 if [[ ! -f "$MESA_SOURCE/VERSION" ]]; then
@@ -72,7 +84,7 @@ if [[ ! -f "$MESA_DEPS_PREFIX/lib/x86_64-linux-gnu/pkgconfig/libdrm_amdgpu.pc" ]
     rm -rf "$DRM_WORK" "$DRM_BUILD"
     mkdir -p "$DRM_WORK"
     rm -f "$DRM_TARBALL.tmp"
-    if [[ -f "$DRM_TARBALL" ]] || curl -fsSL --retry 3 "https://dri.freedesktop.org/libdrm/libdrm-$LIBDRM_VER.tar.xz" -o "$DRM_TARBALL.tmp" 2>/dev/null; then
+    if [[ -f "$DRM_TARBALL" ]] || curl -4 -fsSL --connect-timeout 15 --max-time 120 --retry 2 --retry-delay 2 "https://dri.freedesktop.org/libdrm/libdrm-$LIBDRM_VER.tar.xz" -o "$DRM_TARBALL.tmp" 2>/dev/null; then
         if [[ -f "$DRM_TARBALL.tmp" ]]; then
             verify_sha256 "$DRM_TARBALL.tmp" "$LIBDRM_SHA256" || {
                 echo "FATAL: Downloaded libdrm $LIBDRM_VER tarball SHA-256 mismatch" >&2
@@ -104,7 +116,7 @@ if [[ -n "${OPENRR_CJK_FONT_URL:-}" ]]; then
     FONT_CACHE="$CI_CACHE_DIR/NotoSansCJKsc-Regular-$CJK_SHA256.ttf"
     if ! verify_sha256 "$FONT_CACHE" "$CJK_SHA256"; then
         echo "[ci-deps] Downloading CJK font from OPENRR_CJK_FONT_URL..."
-        curl -fsSL --retry 3 "$OPENRR_CJK_FONT_URL" -o "$FONT_CACHE.tmp.$$"
+        curl -fsSL --connect-timeout 15 --max-time 180 --retry 3 "$OPENRR_CJK_FONT_URL" -o "$FONT_CACHE.tmp.$$"
         verify_sha256 "$FONT_CACHE.tmp.$$" "$CJK_SHA256" || {
             rm -f "$FONT_CACHE.tmp.$$"
             echo "FATAL: Downloaded CJK font SHA-256 mismatch" >&2
