@@ -1131,15 +1131,33 @@ void build_network(Ctx* c) {
                       names.size(), c->dx->cache_hits() - h0, c->dx->cache_misses() - m0, c->aco ? "ACO" : "LLPC",
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             } catch (const std::exception& e) {
-                std::lock_guard l(c->m);
-                k.unload(*c->dx);
-                // the network never ran on D3D12 here: the frames simply go to Vulkan from now on (when !aco_strict)
-                if (c->engine_ready || c->aco_strict) throw;
-                c->use_d3d = false;
-                c->d3d_message = std::string("a network kernel did not build on D3D12: ") + e.what();
-                g_log("D3D12 backend off, Vulkan from now on: %s", c->d3d_message.c_str());
-                resolve_compiler(c, true);
-                t0 = std::chrono::steady_clock::now();
+                bool need_vk_util = false;
+                {
+                    std::lock_guard l(c->m);
+                    k.unload(*c->dx);
+                    // the network never ran on D3D12 here: the frames simply go to Vulkan from now on (when !aco_strict)
+                    if (c->engine_ready || c->aco_strict) throw;
+                    c->d3d_message = std::string("a network kernel did not build on D3D12: ") + e.what();
+                    g_log("D3D12 backend off, Vulkan from now on: %s", c->d3d_message.c_str());
+                    resolve_compiler(c, true);
+                    need_vk_util = !c->kern.has("ingest") || !c->kern.has("pack");
+                }
+                if (need_vk_util) {
+                    try {
+                        load_named(c, c->kern, c->dev, "vulkan-bridge", "utility", {"ingest", "pack"});
+                    } catch (...) {
+                        std::lock_guard l(c->m);
+                        c->kern.unload(c->dev);
+                        throw;
+                    }
+                }
+                {
+                    std::lock_guard l(c->m);
+                    c->sampler_ok = true;
+                    c->last_fallback_sampler.clear();
+                    c->use_d3d = false;
+                    t0 = std::chrono::steady_clock::now();
+                }
             }
         }
         if (!c->use_d3d) {

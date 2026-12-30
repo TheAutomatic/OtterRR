@@ -3026,6 +3026,16 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
     uint32_t running_be = ONR_RR_BACKEND_D3D12;
     if (g_api4.GetBackend) g_api4.GetBackend(ctx.runtime_ctx, &running_be);
 
+    if (running_be == ONR_RR_BACKEND_VULKAN && !ctx.allow_split && split_allowed_by_config() &&
+        !openrr::pe::split::disabled()) {
+        ensure_allocator_reset_hook(ctx.d3d12_device);
+        ctx.allow_split = true;
+        static std::atomic<bool> logged_mid_fallback{false};
+        if (!logged_mid_fallback.exchange(true, std::memory_order_relaxed)) {
+            log("[OtterRR] runtime fell back to Vulkan bridge; enabling command-list split");
+        }
+    }
+
     const bool can_split = (running_be == ONR_RR_BACKEND_VULKAN) && ctx.allow_split;
     bool split_ok = false;
     bool direct_hooks_ok = false;
@@ -3190,6 +3200,15 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
             }
             raw_guard.abort_why = "D3D12 Record busy (frame skipped)";
             return NVSDK_NGX_Result_Success;
+        }
+        if (rc == ONR_RR_UNSUPPORTED && g_api4.GetBackend) {
+            uint32_t post_be = ONR_RR_BACKEND_D3D12;
+            g_api4.GetBackend(ctx.runtime_ctx, &post_be);
+            if (post_be == ONR_RR_BACKEND_VULKAN) {
+                log("[OtterRR] D3D12 -> Vulkan fallback race on transition frame; skipping frame");
+                raw_guard.abort_why = "D3D12->Vulkan transition frame";
+                return NVSDK_NGX_Result_Success;
+            }
         }
         if (rc != ONR_RR_OK) {
             update_status_from_context(ctx);

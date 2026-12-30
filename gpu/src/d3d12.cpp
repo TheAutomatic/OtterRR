@@ -134,46 +134,28 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
         if (e[v + 1] != 3 || (e[v + 2] > 6 && !driver_path("trust")))
             throw std::runtime_error("PAL metadata version " + std::to_string(e[v + 1]) + "." + std::to_string(e[v + 2]) + ", 3.6 expected");
     }
-    // Entries 1..3 at or past the spill threshold could be read from the spill table, where D3D12 keeps its own
-    // entries 0..3. With such a threshold the code may hold no scalar load at offsets 4..15 (or with a non-null
-    // SGPR offset SOFFSET != 0x7c, whose effective offset cannot be statically bounded) from any base. Kernels
-    // whose push constants spill from the start keep their first three dwords unused (ingest).
-    size_t t = find("\xb0.spill_threshold", 17);
-    const uint32_t thr = e[t] < 0x80 ? e[t] : e[t] == 0xcc ? e[t + 1] : e[t] == 0xcd ? uint32_t(e[t + 1] << 8 | e[t + 2]) : 0;
-    if (thr <= 3) {
-        auto rd = [&](size_t at, int n) {
-            uint64_t v = 0;
-            if (at + n > e.size()) throw std::runtime_error("ELF: truncated");
-            memcpy(&v, e.data() + at, n);
-            return v;
-        };
-        const uint64_t shoff = rd(0x28, 8);
-        const uint32_t shsize = uint32_t(rd(0x3a, 2)), shnum = uint32_t(rd(0x3c, 2)), shstr = uint32_t(rd(0x3e, 2));
-        const uint64_t names = rd(shoff + uint64_t(shstr) * shsize + 0x18, 8);
-        bool text = false;
-        for (uint32_t s = 0; s < shnum; ++s) {
-            const uint64_t h = shoff + uint64_t(s) * shsize;
-            const char* nm = reinterpret_cast<const char*>(e.data() + names + rd(h, 4));
-            if (strcmp(nm, ".text")) continue;
-            text = true;
-            const uint64_t off = rd(h + 0x18, 8), size = rd(h + 0x20, 8);
-            for (uint64_t a = off; a + 8 <= off + size; a += 4) {
-                const uint32_t w0 = uint32_t(rd(a, 4)), w1 = uint32_t(rd(a + 4, 4));
-                const uint32_t imm = w1 & 0xffffffu;
-                const uint32_t soff = (w1 >> 25) & 0x7fu;
-                if ((w0 & 0xfc000000u) == 0xf4000000u &&
-                    ((imm >= 4 * std::max(thr, 1u) && imm < 16) ||
-                     ((w1 & 0x01000000u) == 0 && soff != 0x7cu)))
-                    throw std::runtime_error("ELF: a scalar load may read push constant dwords 0..2 through the spill table");
-            }
-        }
-        if (!text) throw std::runtime_error("ELF: no .text");
+    // Parse .spill_threshold with full msgpack unsigned integer support (fixint, uint8, uint16, uint32).
+    const size_t t = find("\xb0.spill_threshold", 17);
+    uint32_t thr = 0;
+    if (e[t] < 0x80) {
+        thr = e[t];
+    } else if (e[t] == 0xcc && t + 2 <= e.size()) {
+        thr = e[t + 1];
+    } else if (e[t] == 0xcd && t + 3 <= e.size()) {
+        thr = (uint32_t(e[t + 1]) << 8) | e[t + 2];
+    } else if (e[t] == 0xce && t + 5 <= e.size()) {
+        thr = (uint32_t(e[t + 1]) << 24) | (uint32_t(e[t + 2]) << 16) |
+              (uint32_t(e[t + 3]) << 8) | e[t + 4];
+    } else {
+        throw std::runtime_error("ELF: unexpected spill_threshold encoding");
     }
+    // Parse, validate, and remap .user_data_reg_map before scanning .text so kernels without a spill table skip the scan.
     size_t i = find("\xb2.user_data_reg_map", 19);
     if (e[i] != 0xdc) throw std::runtime_error("ELF: reg map is not an array16");
-    uint32_t n = (e[i + 1] << 8) | e[i + 2];
+    const uint32_t n = (uint32_t(e[i + 1]) << 8) | e[i + 2];
     i += 3;
     if (n > 64) throw std::runtime_error("ELF: unexpected reg map size");
+    bool has_spill_table = false;
     for (uint32_t s = 0; s < n; ++s) {
         if (i >= e.size()) throw std::runtime_error("ELF: truncated");
         if (e[i] == 0xce) {   // global table, spill table, workgroup count or unused
@@ -181,14 +163,90 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
             const uint32_t x = uint32_t(e[i + 1]) << 24 | uint32_t(e[i + 2]) << 16 | uint32_t(e[i + 3]) << 8 | e[i + 4];
             if (x != 0xffffffffu && x != 0x10000000u && x != 0x10000002u && x != 0x10000006u)
                 throw std::runtime_error("ELF: unknown user data in the reg map");
+            if (x == 0x10000002u) has_spill_table = true;
             i += 5;
             continue;
         }
-        uint8_t v = e[i];
+        const uint8_t v = e[i];
         if (v >= 0x80) throw std::runtime_error("ELF: reg map entry is not a fixint");
         if (v >= 1 && v <= 3) e[i] = uint8_t(62 + (v - 1));
         else if (v >= 62 && v != 65) throw std::runtime_error("ELF: an SGPR reads push constant dwords past 60");
         ++i;
+    }
+    // Entries 1..3 at or past the spill threshold could be read from the spill table, where D3D12 keeps its own
+    // entries 0..3. With a spill table and such a threshold, reject SMEM scalar loads at immediate offsets 4..15
+    // (starting at 4 * max(thr, 1)). OtterRR shaders use only static constant push-constant offsets (no dynamic
+    // push-constant indexing); rejecting arbitrary soff != 0x7c on an unaligned word scan causes false positives
+    // on RDNA3/GFX11 high-VGPR kernels (e.g., ds_load v244..v247 followed by bit24=0 instructions) and rolled BDA loads.
+    // Kernels whose push constants spill from the start keep their first three dwords unused (ingest).
+    if (has_spill_table && thr <= 3) {
+        auto rd = [&](uint64_t at, size_t len) {
+            uint64_t v = 0;
+            if (at > e.size() || len > e.size() - size_t(at)) throw std::runtime_error("ELF: truncated");
+            memcpy(&v, e.data() + size_t(at), len);
+            return v;
+        };
+        static const uint8_t kElfMagic[4] = {0x7f, 'E', 'L', 'F'};
+        if (e.size() < 64 || memcmp(e.data(), kElfMagic, 4) != 0 || e[4] != 2)
+            throw std::runtime_error("ELF: invalid header");
+        const uint64_t shoff = rd(0x28, 8);
+        const uint32_t shsize = uint32_t(rd(0x3a, 2)), shnum = uint32_t(rd(0x3c, 2)), shstr = uint32_t(rd(0x3e, 2));
+        if (shsize < 64 || shnum == 0 || shstr >= shnum) throw std::runtime_error("ELF: invalid section table");
+        if (shoff > e.size() || uint64_t(shnum) > (e.size() - shoff) / shsize)
+            throw std::runtime_error("ELF: section table out of bounds");
+        const uint64_t str_hdr = shoff + uint64_t(shstr) * shsize;
+        const uint64_t names = rd(str_hdr + 0x18, 8);
+        const uint64_t names_size = rd(str_hdr + 0x20, 8);
+        if (names > e.size() || names_size > e.size() - names) throw std::runtime_error("ELF: shstrtab out of bounds");
+        const uint32_t mach = uint32_t(rd(0x30, 4)) & 0xffu;
+        const bool is_gfx12 = pal::is_gfx12(mach);
+        bool text = false;
+        for (uint32_t s = 0; s < shnum; ++s) {
+            const uint64_t h = shoff + uint64_t(s) * shsize;
+            const uint32_t name_off = uint32_t(rd(h, 4));
+            if (name_off >= names_size) throw std::runtime_error("ELF: section name out of bounds");
+            const uint8_t* ns = e.data() + size_t(names + name_off);
+            const size_t nrem = size_t(names_size - name_off);
+            if (!memchr(ns, 0, nrem)) throw std::runtime_error("ELF: unterminated section name");
+            const char* nm = reinterpret_cast<const char*>(ns);
+            if (strcmp(nm, ".text")) continue;
+            text = true;
+            const uint64_t off = rd(h + 0x18, 8), size = rd(h + 0x20, 8);
+            if (off > e.size() || size > e.size() - off) throw std::runtime_error("ELF: .text out of bounds");
+            for (uint64_t a = off; a + 8 <= off + size; a += 4) {
+                const uint32_t w0 = uint32_t(rd(a, 4)), w1 = uint32_t(rd(a + 4, 4));
+                if ((w0 & 0xfc000000u) != 0xf4000000u) continue;
+                uint64_t byte_off = 0;
+                if (is_gfx12) {
+                    // GFX12 SMEM: bits 25 and 19 reserved 0; bits 24:20 hold TH/SCOPE/NV; opcode at bits 18:13.
+                    if ((w0 & 0x02080000u) != 0) continue;
+                    const uint32_t op = (w0 >> 13) & 0x3fu;
+                    const bool is_load_op =
+                        (op <= 0x05u) || (op >= 0x08u && op <= 0x0bu) ||
+                        (op >= 0x10u && op <= 0x15u) || (op >= 0x18u && op <= 0x1bu);
+                    if (!is_load_op) continue;
+                    byte_off = w1 & 0xffffffu;
+                    static constexpr uint8_t kGfx12Scale[16] = {4, 8, 16, 32, 64, 12, 0, 0, 1, 1, 2, 2, 0, 0, 0, 0};
+                    if ((w1 & 0x01000000u) != 0) byte_off *= kGfx12Scale[op & 0x0fu];
+                } else {
+                    // GFX11 / GFX10 SMEM: opcode at bits 25:18; w1 bits 24:21 reserved 0; 21-bit byte offset.
+                    const uint32_t op = (w0 >> 18) & 0xffu;
+                    const bool is_load_op = (op <= 0x04u) || (op >= 0x08u && op <= 0x0cu);
+                    if (!is_load_op) continue;
+                    if ((w1 & 0x01e00000u) != 0) continue;
+                    byte_off = w1 & 0x1fffffu;
+                }
+                if (byte_off >= 4 * std::max(thr, 1u) && byte_off < 16) {
+                    char msg[192];
+                    snprintf(msg, sizeof msg,
+                             "ELF: a scalar load may read push constant dwords 0..2 through the spill table "
+                             "(mach=0x%x thr=%u w0=0x%08x w1=0x%08x off=0x%llx)",
+                             mach, thr, w0, w1, static_cast<unsigned long long>(byte_off));
+                    throw std::runtime_error(msg);
+                }
+            }
+        }
+        if (!text) throw std::runtime_error("ELF: no .text");
     }
     i = find("\xb0.user_data_limit", 17);
     if (e[i] >= 0x80) throw std::runtime_error("ELF: user_data_limit is not a fixint");

@@ -14581,9 +14581,10 @@ int test_ngx_handle_and_hardening_guards() {
             return 1;
         }
 
-        // Build minimal synthetic ELF for onr::patch_elf testing.
-        auto make_elf = [](uint8_t maj, uint8_t min, uint8_t thr, uint32_t special_ce,
-                           const std::vector<uint32_t>& text_words) -> std::vector<uint8_t> {
+        // Build minimal synthetic ELF64 for onr::patch_elf testing.
+        auto make_elf = [](uint8_t maj, uint8_t min, uint32_t thr, uint32_t special_ce,
+                           const std::vector<uint32_t>& text_words,
+                           uint32_t mach = 0x4eu) -> std::vector<uint8_t> {
             std::vector<uint8_t> text(text_words.size() * 4);
             if (!text.empty()) std::memcpy(text.data(), text_words.data(), text.size());
 
@@ -14598,7 +14599,22 @@ int test_ngx_handle_and_hardening_guards() {
             note.push_back(maj);
             note.push_back(min);
             put_str(".spill_threshold", 0xb0);
-            note.push_back(thr);
+            if (thr < 0x80u) {
+                note.push_back(uint8_t(thr));
+            } else if (thr <= 0xffu) {
+                note.push_back(0xcc);
+                note.push_back(uint8_t(thr));
+            } else if (thr <= 0xffffu) {
+                note.push_back(0xcd);
+                note.push_back(uint8_t(thr >> 8));
+                note.push_back(uint8_t(thr));
+            } else {
+                note.push_back(0xce);
+                note.push_back(uint8_t(thr >> 24));
+                note.push_back(uint8_t(thr >> 16));
+                note.push_back(uint8_t(thr >> 8));
+                note.push_back(uint8_t(thr));
+            }
             put_str(".user_data_reg_map", 0xb2);
             note.push_back(0xdc);
             note.push_back(0x00);
@@ -14628,10 +14644,12 @@ int test_ngx_handle_and_hardening_guards() {
             const uint64_t sh_off = (str_off + shstr.size() + 7) & ~uint64_t(7);
             std::vector<uint8_t> elf(size_t(sh_off) + 4 * 64, 0);
             elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+            elf[4] = 2;  // ELFCLASS64
             auto wr64 = [&](size_t p, uint64_t v) { std::memcpy(elf.data() + p, &v, 8); };
             auto wr32 = [&](size_t p, uint32_t v) { std::memcpy(elf.data() + p, &v, 4); };
             auto wr16 = [&](size_t p, uint16_t v) { std::memcpy(elf.data() + p, &v, 2); };
             wr64(0x28, sh_off);
+            wr32(0x30, mach);
             wr16(0x3a, 64); wr16(0x3c, 4); wr16(0x3e, 3);
             if (!text.empty()) std::memcpy(elf.data() + text_off, text.data(), text.size());
             std::memcpy(elf.data() + note_off, note.data(), note.size());
@@ -14657,13 +14675,37 @@ int test_ngx_handle_and_hardening_guards() {
             }
         };
 
-        // Valid 3.6 ELF with safe SMEM load (soff=0x7c, imm=0x10) and ds_load word1 + s_wait_kmcnt (bit24=1)
+        // 1. Valid 3.6 ELF with safe SMEM load (soff=0x7c, imm=0x10) and ds_load word1 + s_wait_kmcnt (bit24=1)
         const auto good_elf = make_elf(3, 6, 1, 0x10000002u, {0xf4000000u, 0xf8000010u, 0xd9d80908u, 0xf4000009u, 0xbfc6000fu});
         if (patch_throws(good_elf)) {
             std::fprintf(stderr, "FAIL: patch_elf rejected valid 3.6 ELF\n");
             return 1;
         }
-        // Reject PAL 3.7 by default, allow under OPENNR_DRIVER_PATH=trust, always reject 4.0
+        // 2. RDNA3 regression (RX 7700 XT mach=0x46): ds_load v244, v9 followed by v_wmma / ds_load
+        const auto rdna3_ds_elf = make_elf(3, 6, 1, 0x10000002u, {0xd9d80908u, 0xf4000009u, 0xcc000000u, 0xd8d80908u}, 0x46u);
+        if (patch_throws(rdna3_ds_elf)) {
+            std::fprintf(stderr, "FAIL: patch_elf falsely rejected RDNA3 high-VGPR ds_load sequence\n");
+            return 1;
+        }
+        // 3. BDA dynamic-offset scalar load regression (mach=0x46, s_load_b128 soff=s18, imm=0)
+        const auto rdna3_bda_elf = make_elf(3, 6, 1, 0x10000002u, {0xf4080505u, 0x24000000u}, 0x46u);
+        if (patch_throws(rdna3_bda_elf)) {
+            std::fprintf(stderr, "FAIL: patch_elf falsely rejected BDA dynamic-offset s_load_b128\n");
+            return 1;
+        }
+        // 4. Msgpack 0xce .spill_threshold = 0xffffffff skips spill-table scan
+        const auto ce_thr_elf = make_elf(3, 6, 0xffffffffu, 0x10000002u, {0xf4000000u, 0xf8000004u});
+        if (patch_throws(ce_thr_elf)) {
+            std::fprintf(stderr, "FAIL: patch_elf failed to parse 0xce spill_threshold=0xffffffff\n");
+            return 1;
+        }
+        // 5. No spill table (0x10000000 only, no 0x10000002) skips .text scan even with thr=1 and imm=4
+        const auto no_spill_elf = make_elf(3, 6, 1, 0x10000000u, {0xf4000000u, 0xf8000004u});
+        if (patch_throws(no_spill_elf)) {
+            std::fprintf(stderr, "FAIL: patch_elf scanned .text without a spill table entry\n");
+            return 1;
+        }
+        // 6. Reject PAL 3.7 by default, allow under OPENNR_DRIVER_PATH=trust, always reject 4.0
         const auto v37_elf = make_elf(3, 7, 16, 0x10000000u, {0xbfb00000u, 0xbf800000u});
         const auto v40_elf = make_elf(4, 0, 16, 0x10000000u, {0xbfb00000u, 0xbf800000u});
         if (!patch_throws(v37_elf) || !patch_throws(v40_elf)) {
@@ -14677,17 +14719,37 @@ int test_ngx_handle_and_hardening_guards() {
         }
         set_env_guard("");
 
-        // Reject unknown 0xce user-data entry
+        // 7. Reject unknown 0xce user-data entry
         const auto bad_ce_elf = make_elf(3, 6, 16, 0x10000099u, {0xbfb00000u, 0xbf800000u});
         if (!patch_throws(bad_ce_elf)) {
             std::fprintf(stderr, "FAIL: patch_elf accepted unknown 0xce user-data entry\n");
             return 1;
         }
-        // Reject SMEM imm in [4, 15] and reject SMEM with SOFFSET != 0x7c (e.g. s1, imm=0, bit24=0)
+        // 8. Unsafe immediate SMEM loads at/past spill threshold are rejected; below threshold passes
         const auto bad_imm_elf = make_elf(3, 6, 1, 0x10000002u, {0xf4000000u, 0xf8000004u});
-        const auto bad_soff_elf = make_elf(3, 6, 1, 0x10000002u, {0xf4000000u, 0x02000000u});
-        if (!patch_throws(bad_imm_elf) || !patch_throws(bad_soff_elf)) {
-            std::fprintf(stderr, "FAIL: patch_elf failed to reject spill-table SMEM imm or non-null SOFFSET\n");
+        const auto bad_imm_t2 = make_elf(3, 6, 2, 0x10000002u, {0xf4000000u, 0xf8000008u});
+        const auto ok_imm_t2 = make_elf(3, 6, 2, 0x10000002u, {0xf4000000u, 0xf8000004u});
+        if (!patch_throws(bad_imm_elf) || !patch_throws(bad_imm_t2) || patch_throws(ok_imm_t2)) {
+            std::fprintf(stderr, "FAIL: patch_elf spill-table SMEM immediate threshold check failed\n");
+            return 1;
+        }
+        // 9. Truncated section table is rejected cleanly
+        auto trunc_elf = make_elf(3, 6, 1, 0x10000002u, {0xf4000000u, 0xf8000010u});
+        trunc_elf.resize(trunc_elf.size() - 32);
+        if (!patch_throws(trunc_elf)) {
+            std::fprintf(stderr, "FAIL: patch_elf accepted truncated section table\n");
+            return 1;
+        }
+        // 10. GFX12 SMEM encoding (op at bits 18:13, TH/SCOPE/NV in bits 24:20, scale_offset at w1 bit 24) and GFX11 unsafe imm
+        const auto gfx12_th_scope = make_elf(3, 6, 1, 0x10000002u, {0xf4a02000u, 0xf8000004u}, 0x4eu);
+        const auto gfx12_scale_bad = make_elf(3, 6, 1, 0x10000002u, {0xf4000000u, 0xf9000001u}, 0x4eu);
+        const auto gfx12_scale_ok = make_elf(3, 6, 1, 0x10000002u, {0xf4000000u, 0xf9000004u}, 0x4eu);
+        const auto gfx12_dcache_inv = make_elf(3, 6, 1, 0x10000002u, {0xf4042000u, 0xf8000004u}, 0x4eu);
+        const auto gfx11_bad_imm = make_elf(3, 6, 1, 0x10000002u, {0xf4000000u, 0xf8000004u}, 0x46u);
+        if (!patch_throws(gfx12_th_scope) || !patch_throws(gfx12_scale_bad) ||
+            patch_throws(gfx12_scale_ok) || patch_throws(gfx12_dcache_inv) ||
+            !patch_throws(gfx11_bad_imm)) {
+            std::fprintf(stderr, "FAIL: patch_elf GFX12/GFX11 SMEM encoding check failed\n");
             return 1;
         }
     }
