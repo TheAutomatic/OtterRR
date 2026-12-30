@@ -3030,6 +3030,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
         !openrr::pe::split::disabled()) {
         ensure_allocator_reset_hook(ctx.d3d12_device);
         ctx.allow_split = true;
+        ctx.unknown_streak = 0;
         static std::atomic<bool> logged_mid_fallback{false};
         if (!logged_mid_fallback.exchange(true, std::memory_order_relaxed)) {
             log("[OtterRR] runtime fell back to Vulkan bridge; enabling command-list split");
@@ -3042,6 +3043,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
     std::string split_why;
     if (can_split) {
         split_ok = openrr::pe::split::prepare(cmd, &split_why);
+        if (split_ok) ctx.unknown_streak = 0;
     } else {
         direct_hooks_ok = ensure_direct_state_hooks(ctx.d3d12_device, cmd);
     }
