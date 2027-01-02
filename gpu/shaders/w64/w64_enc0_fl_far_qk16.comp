@@ -1,0 +1,13 @@
+#version 460
+// SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
+#extension GL_GOOGLE_include_directive : require
+#define W64_FLOW 1
+#define W64_FAR 1
+#define W64_FAR_DIST 2u
+#define W64_FAR_DIST1 3u
+#define W64_QK16 1
+#ifndef RR2_XF12
+#define RR2_XF12 1
+#endif
+#include "stages/rr2_stage_enc0.h"
+#include "rr2_w.glsl"

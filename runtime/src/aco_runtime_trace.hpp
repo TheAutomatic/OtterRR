@@ -27,6 +27,7 @@ struct EngineRuntimeTraceAccess {
         for (auto b:e.hist_) if(b.addr) v.push_back(b);
         for (auto b:e.dh_) if(b.addr) v.push_back(b);
         for (auto b:e.tlh_) if(b.addr) v.push_back(b);
+        for (auto b:e.tlh_zero_) if(b.addr) v.push_back(b);
         for (auto b:e.toh_) if(b.addr) v.push_back(b);
         return v;
     }

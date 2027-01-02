@@ -1234,7 +1234,8 @@ namespace {
 
 bool enumerate_borrowed_vk_physical_devices(std::vector<VkPhysicalDevice>& out_devs);
 
-bool check_gpu_cheap_vulkan(const LUID* luid, VkPhysicalDevice known_phys, std::string& out_gpu_name, std::string& why) {
+bool check_gpu_cheap_vulkan(const LUID* luid, VkPhysicalDevice known_phys, std::string& out_gpu_name,
+                            std::string& why, bool* out_gfx11 = nullptr) {
     openrr::pe::vulkan_entry_points();
     struct InstHold {
         VkInstance i = VK_NULL_HANDLE;
@@ -1342,6 +1343,7 @@ bool check_gpu_cheap_vulkan(const LUID* luid, VkPhysicalDevice known_phys, std::
             return false;
         }
     }
+    if (out_gfx11) *out_gfx11 = !fp8_coopmat;
     return true;
 }
 
@@ -1405,11 +1407,13 @@ bool check_usable(const LUID* luid, VkPhysicalDevice known_phys = VK_NULL_HANDLE
     }
 
     std::string gpu_name;
-    if (!check_gpu_cheap_vulkan(luid, known_phys, gpu_name, why)) {
+    bool detected_gfx11 = false;
+    if (!check_gpu_cheap_vulkan(luid, known_phys, gpu_name, why, &detected_gfx11)) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         log("[OtterRR] cheap Check failed in %.1f ms: %s", ms, why.c_str());
         return false;
     }
+    openrr::pe::control::set_detected_gfx11(detected_gfx11);
 
     usable = true;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1524,54 +1528,7 @@ bool is_unreal_engine() {
 
 // ---- Optimal settings & stats callbacks for DLSS-D ----
 NVSDK_NGX_Result RR_NGX_MSABI hk_dlssd_optimal_settings(NVSDK_NGX_Parameter* InParams) {
-    if (!InParams) return NVSDK_NGX_Result_FAIL_InvalidParameter;
-    unsigned int Width = 0, Height = 0;
-    int PerfQualityValue = 0;
-    if (InParams->Get(NVSDK_NGX_Parameter_Width, &Width) != NVSDK_NGX_Result_Success ||
-        InParams->Get(NVSDK_NGX_Parameter_Height, &Height) != NVSDK_NGX_Result_Success ||
-        InParams->Get(NVSDK_NGX_Parameter_PerfQualityValue, &PerfQualityValue) != NVSDK_NGX_Result_Success ||
-        Width == 0 || Height == 0) {
-        return NVSDK_NGX_Result_Fail;
-    }
-
-    float divisor = 1.7f;
-    switch (static_cast<NVSDK_NGX_PerfQuality_Value>(PerfQualityValue)) {
-        case NVSDK_NGX_PerfQuality_Value_UltraPerformance: divisor = 3.0f; break;
-        case NVSDK_NGX_PerfQuality_Value_MaxPerf:          divisor = 2.0f; break;
-        case NVSDK_NGX_PerfQuality_Value_Balanced:         divisor = 1.7f; break;
-        case NVSDK_NGX_PerfQuality_Value_MaxQuality:       divisor = 1.5f; break;
-        case NVSDK_NGX_PerfQuality_Value_UltraQuality:     divisor = 1.3f; break;
-        case NVSDK_NGX_PerfQuality_Value_DLAA:             divisor = 1.0f; break;
-        default:                                           divisor = 1.7f; break;
-    }
-
-    const unsigned int OutWidth = std::max(1u, static_cast<unsigned int>(float(Width) / divisor));
-    const unsigned int OutHeight = std::max(1u, static_cast<unsigned int>(float(Height) / divisor));
-    const float scale = 1.0f / divisor;
-
-    InParams->Set(NVSDK_NGX_Parameter_Scale, scale);
-    InParams->Set(NVSDK_NGX_Parameter_SuperSampling_ScaleFactor, scale);
-    InParams->Set(NVSDK_NGX_Parameter_OutWidth, OutWidth);
-    InParams->Set(NVSDK_NGX_Parameter_OutHeight, OutHeight);
-
-    const bool dlaa = static_cast<NVSDK_NGX_PerfQuality_Value>(PerfQualityValue) == NVSDK_NGX_PerfQuality_Value_DLAA;
-    const unsigned int minW = dlaa ? Width : std::min(OutWidth, static_cast<unsigned int>(float(Width) * 0.5f));
-    const unsigned int minH = dlaa ? Height : std::min(OutHeight, static_cast<unsigned int>(float(Height) * 0.5f));
-
-    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, minW);
-    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, minH);
-    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, Width);
-    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, Height);
-    const unsigned long long size_in_bytes = 31ULL * Width * Height;
-    InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, size_in_bytes);
-    InParams->Set(NVSDK_NGX_Parameter_DLSSMode, static_cast<int>(NVSDK_NGX_DLSS_Mode_DLSS_DLISP));
-
-    InParams->Set(NVSDK_NGX_EParameter_Scale, scale);
-    InParams->Set(NVSDK_NGX_EParameter_OutWidth, OutWidth);
-    InParams->Set(NVSDK_NGX_EParameter_OutHeight, OutHeight);
-    InParams->Set(NVSDK_NGX_EParameter_SizeInBytes, size_in_bytes);
-    InParams->Set(NVSDK_NGX_EParameter_DLSSMode, static_cast<int>(NVSDK_NGX_DLSS_Mode_DLSS_DLISP));
-    return NVSDK_NGX_Result_Success;
+    return openrr::pe::compute_dlssd_optimal_settings(InParams);
 }
 
 NVSDK_NGX_Result RR_NGX_MSABI hk_dlssd_get_stats(NVSDK_NGX_Parameter* InParams) {
@@ -1791,6 +1748,7 @@ struct RrContext {
     int roughness_packed = -1;
     int mode_applied = -1;
     int preset_applied = -1;
+    bool gfx11_shaders = false;
     bool capture_enabled_applied = false;
     std::string capture_format_applied = "onrcap";
     std::string capture_dir_applied;
@@ -1886,9 +1844,14 @@ void apply_capture_config(const openrr::pe::Config& cfg) {
     }
 }
 
-uint32_t effective_preset_for_config(const openrr::pe::Config& cfg) {
+uint32_t create_preset_for_config(const openrr::pe::Config& cfg) {
     if (cfg.mode == 0) return uint32_t(ONR_RR_PRESET_FULL);
-    return uint32_t(cfg.preset);
+    return cfg.preset < 0 ? uint32_t(ONR_RR_PRESET_AUTO) : uint32_t(cfg.preset);
+}
+
+uint32_t effective_preset_for_config(const openrr::pe::Config& cfg, bool gfx11) {
+    if (cfg.mode == 0) return uint32_t(ONR_RR_PRESET_FULL);
+    return uint32_t(openrr::pe::resolve_performance_preset(cfg.preset, gfx11));
 }
 
 void record_applied_config(RrContext& ctx, const openrr::pe::Config& cfg, uint32_t created_preset) {
@@ -1922,7 +1885,7 @@ void sync_runtime_config(RrContext& ctx, bool& out_request_reinit) {
         // mid-frame Engine::resize() across Fidelity <-> Standard can stall/hang D3D12 under VRAM pressure.
         need_reinit = true;
     }
-    const int desired_preset = int(effective_preset_for_config(cfg));
+    const int desired_preset = int(effective_preset_for_config(cfg, ctx.gfx11_shaders));
     if (desired_preset != ctx.preset_applied) {
         need_reinit = true;
     }
@@ -2821,7 +2784,7 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     ci.log_path = log_path.c_str();
     ci.backend = vkd3d_session ? uint32_t(ONR_RR_BACKEND_CHOICE_AUTO) : backend_choice;
     ci.vk_device = vkd3d_session ? &vkd_info : nullptr;
-    ci.preset = effective_preset_for_config(cfg);
+    ci.preset = create_preset_for_config(cfg);
 
     openrr::pe::vulkan_entry_points();
     apply_capture_config(cfg);
@@ -2858,7 +2821,9 @@ NVSDK_NGX_Result create_d3d12_rr(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Featu
     } cleanup{ctx.get()};
     ctx->holder->ctx = ctx->runtime_ctx;
 
-    record_applied_config(*ctx, cfg, ci.preset);
+    ctx->gfx11_shaders = (OnrRrUsesGfx11Shaders(ctx->runtime_ctx) != 0);
+    openrr::pe::control::set_detected_gfx11(ctx->gfx11_shaders);
+    record_applied_config(*ctx, cfg, effective_preset_for_config(cfg, ctx->gfx11_shaders));
     OnrRrSetFastMode(ctx->runtime_ctx, cfg.mode);
 
     const unsigned int id = g_next_rr_handle.fetch_add(1);
@@ -3065,7 +3030,7 @@ NVSDK_NGX_Result evaluate_d3d12_rr(ID3D12GraphicsCommandList* cmd, const NVSDK_N
             std::snprintf(eff_json, sizeof eff_json,
                           "{\"mode\":\"%s\",\"preset\":\"%s\",\"use_dm\":%s,\"inv_dm\":%s,\"clamp_dm\":%s,\"use_sss\":%s,\"use_resp\":%s,\"use_cbt\":%s,\"use_dof\":%s,\"use_smv\":%s,\"use_tl_op_mv\":%s}",
                           eff_cfg.mode == 0 ? "fidelity" : "standard",
-                          openrr::pe::performance_preset_key(int(effective_preset_for_config(eff_cfg))),
+                          openrr::pe::performance_preset_key(int(effective_preset_for_config(eff_cfg, ctx.gfx11_shaders))),
                           eff_cfg.use_disocclusion_mask ? "true" : "false",
                           eff_cfg.invert_disocclusion_mask ? "true" : "false",
                           eff_cfg.clamp_disocclusion_mask ? "true" : "false",
@@ -3569,7 +3534,7 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
     ci.data_dir = data_dir.c_str();
     ci.log_path = log_path.c_str();
     ci.vk_device = &vkd;
-    ci.preset = effective_preset_for_config(cfg);
+    ci.preset = create_preset_for_config(cfg);
 
     openrr::pe::vulkan_entry_points();
     apply_capture_config(cfg);
@@ -3604,7 +3569,9 @@ NVSDK_NGX_Result create_vk_rr_feature(VkDevice dev, const RrCreateParams& create
         }
     } cleanup{ctx.get()};
 
-    record_applied_config(*ctx, cfg, ci.preset);
+    ctx->gfx11_shaders = (OnrRrUsesGfx11Shaders(ctx->runtime_ctx) != 0);
+    openrr::pe::control::set_detected_gfx11(ctx->gfx11_shaders);
+    record_applied_config(*ctx, cfg, effective_preset_for_config(cfg, ctx->gfx11_shaders));
     OnrRrSetFastMode(ctx->runtime_ctx, cfg.mode);
 
     const unsigned int id = g_next_rr_handle.fetch_add(1);

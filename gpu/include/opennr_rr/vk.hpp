@@ -214,6 +214,12 @@ public:
     static constexpr uint32_t kViewSlots = 64;
     void use_views(uint32_t slot = 0);
     void set_view(uint32_t index, VkImageView view, VkImageLayout layout);
+    void set_view_sampler(VkSampler s);
+    bool has_views() const { return views_ != VK_NULL_HANDLE && !views_bound_; }
+    bool has_views_set() const { return views_ != VK_NULL_HANDLE; }
+    bool views_sealed() const { return views_bound_; }
+    bool views_hist_ready() const { return views_ != VK_NULL_HANDLE && (views_hist_mask_ & 0x7Fu) == 0x7Fu; }
+    bool views_tl_ready() const { return views_ != VK_NULL_HANDLE && (views_hist_mask_ & 0x180u) == 0x180u; }
     // Creates a transient 2D view scoped to the active recording; destroyed once current_serial_ retires.
     VkImageView recording_view(VkImage img, VkFormat fmt, VkImageAspectFlags aspect, uint32_t mip, uint32_t layer, VkImageUsageFlags usage);
     void sweep_retired();
@@ -277,6 +283,13 @@ public:
     void copy(const Buffer& src, const Buffer& dst, VkDeviceSize size) { one_shot_copy(src.buf, dst.buf, 0, 0, size); }
 
 private:
+    bool has_ext_fences() const {
+        std::lock_guard<std::mutex> lock(ext_fences_m_);
+        return !ext_fences_.empty();
+    }
+    bool has_inflight_work() const {
+        return hosted_ || own_fence_pending_ || recording_ || current_serial_ != 0 || has_ext_fences();
+    }
     void setup_common();
     struct QueryProof {
         VkQueryPool pool = VK_NULL_HANDLE;
@@ -301,6 +314,7 @@ private:
     struct Grave {
         std::vector<uint64_t> wait_serials;
         bool wait_own_fence = false;
+        bool wait_recording = false;
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
         VkImage img = VK_NULL_HANDLE;
@@ -314,6 +328,7 @@ private:
     };
     PoolSet alloc_dset();
     PoolSet alloc_vset();
+    void rotate_dset_without_dead_views();
     void bury(const Grave& g);
     void sweep(bool all);
     void poll_own_fence();
@@ -345,6 +360,7 @@ private:
     uint32_t nquery_ = 0;
     bool per_dispatch_ = true;
     bool shader_ = false, transfer_ = false;   // recorded since the last barrier
+    bool recording_ = false;                   // standalone begin()..submit() active on cmd_
     double span_ms_ = 0;
     double ts_period_ns_ = 1.0;
     VkPhysicalDeviceMemoryProperties memp_{};
@@ -372,7 +388,7 @@ private:
     bool budget_ = false;                     // the GPU offers VK_EXT_memory_budget
     bool set_bound_ = false;                  // hosted: set_ was bound by a dispatch since it was written
     VkDescriptorImageInfo slots_[kTexSlots] = {};   // hosted: what set_ holds, to write a fresh set
-    VkDescriptorImageInfo storage_slots_[2] = {};   // binding 1 storage images (OPTIMAL RW history)
+    VkDescriptorImageInfo storage_slots_[8] = {};   // binding 1 storage images (OPTIMAL RW history)
     VkSampler tex_smp_ = VK_NULL_HANDLE;            // separated binding 2 sampler for fresh sets
     bool aco_ = false;
     bool aco_strict_ = false;
@@ -383,8 +399,10 @@ private:
     std::vector<PoolSet> vset_free_;
     std::vector<RetiredViewSet> vset_inflight_;
     PoolSet own_vset_{};
+    VkImageView own_vset_views_[25] = {};
     VkDescriptorSet views_ = VK_NULL_HANDLE;
     bool views_bound_ = false;
+    uint32_t views_hist_mask_ = 0u;   // bits 0..5 = slots 17,19..23, bit 6 = sampler (core 0x7Fu); bits 7..8 = slots 18,24 (TL 0x180u)
     VkPipeline bound_pipe_ = VK_NULL_HANDLE;
     VkPipelineLayout bound_layout_ = VK_NULL_HANDLE;
     VkDescriptorSet bound_set_ = VK_NULL_HANDLE;

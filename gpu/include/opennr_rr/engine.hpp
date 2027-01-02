@@ -12,6 +12,10 @@
 
 namespace onr {
 
+namespace w64 {
+struct W64Config;
+}
+
 struct EngineFrame {
     I2 render{}, output{};
     float jitter[2] = {};       // render pixels
@@ -183,17 +187,49 @@ uint64_t estimate_capture_clip_bytes(I2 render, I2 pad, I2 internal, uint32_t fr
 // Atomically reserves the next unused clip_XXXX directory under base_dir; returns false on failure.
 bool reserve_exclusive_clip_dir(const std::string& base_dir, uint32_t& next_clip_id, uint32_t& out_clip_id, std::string& out_dir_u8);
 
+// Exact 3:2 internal dimension for output width/height: ceil_even(out) * 3 / 2.
+// Bit-identical to out * 3 / 2 for all even outputs; guarantees render * 3 <= internal * 2 for odd DLAA.
+inline constexpr int32_t internal_dim(int32_t out) {
+    return (out <= 0) ? 0 : static_cast<int32_t>((((int64_t(out) + 1ll) & ~1ll) * 3ll) / 2ll);
+}
+
 class Engine {
 public:
     Engine();
     ~Engine();
-    bool init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8 = true);
+    bool init(Gpu& dev, const Kernels& k, const Weights& w, bool pack_fp8 = true, bool skip_w32_trunk = false);
+    // Lazily upload Wave32 trunk + embed weights if init() skipped them (e.g. switching to Fidelity/Capture).
+    bool ensure_w32_trunk(bool pack_fp8);
+    bool w32_trunk_uploaded() const { return w32_trunk_uploaded_; }
     const std::string& last_init_error() const { return last_init_error_; }
+    struct FrameRuntimeDiag {
+        bool w64_ran = false;
+        bool w64_fidelity = false;
+        bool w64_flow = false;
+        uint32_t chain_mask = 0u;
+        bool dec0_2win = false;
+        bool post_turns = false;
+        bool sampler = false;
+        bool hist_opt = false;
+        bool hist_rw_opt = false;
+        bool tl_active = false;
+        bool tl_view = false;
+        bool tl_hist_opt = false;
+        DfnEdit edit = DfnEdit::none;
+        const char* enc0_stem = "";
+        const char* dec0_1_stem = "";
+        const char* degrade_reason = "";
+    };
+    const FrameRuntimeDiag& last_frame_diag() const { return last_frame_diag_; }
     void destroy();
     void stop_capture_writer(bool discard = false);
     bool cap_busy() const;
-    void set_fast(bool fast) { fast_ = fast; }
+    void set_fast(bool fast) {
+        if (fast_ != fast) w64_frame_demoted_ = false;
+        fast_ = fast;
+    }
     void set_kernels(const Kernels* k, bool fast) {
+        if (fast_ != fast) w64_frame_demoted_ = false;
         k_ = k, fast_ = fast;
         flow_k_cached_ = nullptr;
         flow_k_cached_gen_ = 0;
@@ -201,10 +237,71 @@ public:
     }
     const Kernels* kernels() const { return k_; }
     bool fast() const { return fast_; }
-    // resize() sizes some buffers for the mode (the fast record, the faithful post's fixup list)
+    bool capture_enabled() const { return cap_.enabled; }
+    // Opt-in RDNA 4 Wave64 / row-strip turns setup (default OFF: zero allocations/loads when env vars are 0).
+    bool init_w64(Gpu& dev, const std::string& shader_dir, bool is_gfx12, bool allow_d3d_enc0,
+                  const w64::W64Config* cfg_override = nullptr);
+    bool w64_initialized() const;
+    bool w64_active() const;
+    bool w64_fidelity_enabled() const;
+    bool w64_fidelity_post_ready() const;
+    bool w64_mode_enabled() const;
+    bool w64_mode5_l45_active() const;
+    bool post_turns_active() const;
+    // Populate Vulkan views_ slots 17..22 + hist_smp_ BEFORE the first k.views dispatch (e.g. d3d_ingest) seals views_.
+    void bind_vk_views_hist(Device& vk, bool want_tl = false);
+    // Single-source eligibility predicate for OPTIMAL RGBA16F TL history (shared by RecordVk and record_net).
+    bool wants_tl_hist_opt(I2 render, bool img_out, bool has_tl, bool has_tlmv, bool has_tlo,
+                           DfnEdit edit = DfnEdit::none) const;
+    struct FrameModePlan {
+        bool want_hist_opt = false;
+        bool want_hist_rw = false;
+        bool want_w64_compact = false;
+        bool want_dec0 = false;
+        bool want_l2 = false;
+        bool want_k32 = false;
+    };
+    bool is_w64_demoted_for(I2 render, I2 output, DfnEdit edit) const {
+        return w64_frame_demoted_ &&
+               w64_demoted_render_.x == render.x && w64_demoted_render_.y == render.y &&
+               w64_demoted_output_.x == output.x && w64_demoted_output_.y == output.y &&
+               w64_demoted_fast_ == fast_ &&
+               w64_demoted_cap_ == cap_.enabled &&
+               w64_demoted_edit_ == edit;
+    }
+    // resize() sizes some buffers for the mode (the fast record, the faithful post's fixup list).
+    // Standard presets (Full/Quality, lite_on_=true) use R9G9B9E5 RW history; Fidelity (!lite_on_) uses RGBA16F.
     bool want_hist_opt() const {
         return fast_ && lite_on_ && !cap_.enabled && sampler_ && dev_ &&
                dev_->supports_rw_image(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+    }
+    FrameModePlan plan_mode_for(I2 render, I2 output, DfnEdit edit) const {
+        FrameModePlan p{};
+        const I2 in_sz = {internal_dim(output.x), internal_dim(output.y)};
+        const bool post_scale_ok = (render.x <= 0 || output.x <= 0) ||
+                                   (int64_t(render.x) * 3 <= int64_t(in_sz.x) * 2 &&
+                                    int64_t(render.y) * 3 <= int64_t(in_sz.y) * 2);
+        const bool want_w64 = fast_ && !cap_.enabled && w64_mode_enabled() &&
+                              !is_w64_demoted_for(render, output, edit);
+        const bool post_tile16_ok = (lite_on_ && lk_ != nullptr && lk_->has("post_f")) ||
+                                    (!lite_on_ && w64_fidelity_enabled() && w64_fidelity_post_ready());
+        p.want_hist_opt = want_hist_opt();
+        p.want_hist_rw = want_w64 && sampler_ && edit == DfnEdit::none && !display_history() &&
+                         hist_smp_ != VK_NULL_HANDLE && dev_ &&
+                         dev_->supports_rw_image(VK_FORMAT_R16G16B16A16_SFLOAT) &&
+                         dev_->supports_rw_image(VK_FORMAT_R8G8B8A8_SNORM) &&
+                         dev_->supports_rw_image(VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        p.want_w64_compact = want_w64 && edit == DfnEdit::none && !display_history() &&
+                             post_tile16_ok &&
+                             sampler_ && post_scale_ok &&
+                             (!history_sized() || (hist_img_[0].img && hist_img_[1].img));
+        p.want_dec0 = want_dec0_half_layout_for(render, output, edit);
+        p.want_l2 = want_v2_l2_layout();
+        p.want_k32 = want_k32_attr_layout();
+        return p;
+    }
+    bool want_hist_rw_opt() const {
+        return plan_mode_for(render_, output_, planned_edit_).want_hist_rw;
     }
     const char* v2_l2_enc_kernel() const { return (v2_l2_mode_ == 2) ? "enc_l2_1p_2w" : "enc_l2_1p_1w"; }
     const char* v2_l2_dec_kernel() const { return (v2_l2_mode_ == 2) ? "dec_l2_1p_2w" : "dec_l2_1p_1w"; }
@@ -229,7 +326,7 @@ public:
     }
     bool v2_k32_sss() const { return v2_k32_sss_; }
     bool want_dec0_half_layout_for(I2 render, I2 output, DfnEdit edit) const {
-        const I2 in_sz = {output.x * 3 / 2, output.y * 3 / 2};
+        const I2 in_sz = {internal_dim(output.x), internal_dim(output.y)};
         const bool post_scale_ok = (render.x <= 0 || output.x <= 0) ||
                                    (int64_t(render.x) * 3 <= int64_t(in_sz.x) * 2 &&
                                     int64_t(render.y) * 3 <= int64_t(in_sz.y) * 2);
@@ -264,17 +361,24 @@ public:
     }
     bool sized_k32_attr_for_test() const { return sized_k32_attr_; }
 #endif
-    void set_planned_edit(DfnEdit edit) { planned_edit_ = edit; }
+    void set_planned_edit(DfnEdit edit) {
+        if (planned_edit_ != edit) w64_frame_demoted_ = false;
+        planned_edit_ = edit;
+    }
     bool sized_for_mode() const {
+        const FrameModePlan plan = plan_mode_for(render_, output_, planned_edit_);
         return sized_fast_ == fast_ &&
-               sized_hist_opt_ == want_hist_opt() &&
-               sized_dec0_half_ == want_dec0_half_layout() &&
-               sized_v2_l2_ == want_v2_l2_layout() &&
-               sized_k32_attr_ == want_k32_attr_layout() &&
+               sized_hist_opt_ == plan.want_hist_opt &&
+               sized_hist_rw_opt_ == plan.want_hist_rw &&
+               sized_w64_compact_ == plan.want_w64_compact &&
+               sized_dec0_half_ == plan.want_dec0 &&
+               sized_v2_l2_ == plan.want_l2 &&
+               sized_k32_attr_ == plan.want_k32 &&
                sized_wide_attr_ == v2_wide_attr_seen_ &&
                !v2_arena_deferred_reclaim_;
     }
     bool hist_opt_active() const { return hist_opt_; }
+    bool hist_rw_opt_active() const { return hist_rw_opt_; }
     // (re)allocates everything sized by the frame (outside a recording: it uploads); the history starts over
     void resize(I2 render, I2 output, I2 max_render = {});
     bool last_resize_allocated() const { return last_resize_allocated_; }
@@ -285,11 +389,13 @@ public:
     // are loaded; out is then the origin x | y << 16
     void set_output_image(bool on) { out_image_ = on; }
     bool output_image_ok() const { return k_ && k_->has("d3d_downsample") && k_->has("d3d_downsample_tl"); }
-    // D3D12: the exposure and enc0_attr read the guides from the game's textures (Guides::direct)
-    bool direct_guides_ok() const { return k_ && fast_ && k_->has("d3d_enc0_attr_f") && k_->has("d3d_ae"); }
-    bool direct_wide_guides_ok() const { return direct_guides_ok() && k_->has("d3d_enc0_attr_f_w") && k_->has("enc0_stage_32_64_f_w"); }
-    // the 64-byte record kernels, for attributes 32 / 33 (a depth of field guide, a responsivity mask)
-    bool wide_attr_ok() const { return k_ && fast_ && k_->has("enc0_attr_f_w") && k_->has("enc0_stage_32_64_f_w"); }
+    // D3D12/Vulkan: the exposure and enc0 read the guides from the game's textures (Guides::direct).
+    // When Wave64 is active (and not capturing), queries W64's own d3d_enc0 readiness instead of legacy Wave32 kernels.
+    bool direct_guides_ok() const;
+    bool direct_wide_guides_ok() const;
+    // the 64-byte record kernels, for attributes 32 / 33 (a depth of field guide, a responsivity mask);
+    // natively supported by Wave64 enc0 when active.
+    bool wide_attr_ok() const;
     void record(const EngineFrame& f, const Guides& g, uint64_t out);
     // record() in two halves, for an edit of the denoised image in between. record_net stops after dec0_1 and, with
     // dfn_out, writes DFN / exposure there as rgba32f (dfn_half: rgba16f) rows of dfn_pitch bytes; record_post takes the
@@ -327,7 +433,11 @@ public:
     // layouts as the _f ones, so the switch takes effect on the next record_net with every history kept. k: built
     // beforehand, kernels under their _f names, those missing there stay on the _f ones
     void set_lite(const Kernels* k) { lk_ = k; }
-    void set_lite_on(bool on) { lite_on_ = on; }
+    void set_lite_on(bool on) {
+        if (lite_on_ != on) w64_frame_demoted_ = false;
+        lite_on_ = on;
+    }
+    bool lite_on() const { return lite_on_; }
     bool lite_active() const { return frame_lite_; }
     void set_fp8_ok(bool on) { fp8_ok_ = on; }
     bool fp8_ok() const { return fp8_ok_; }
@@ -393,6 +503,7 @@ private:
     Buffer upload(const H16& v);
     Buffer upload_qv(const H16& v, const H16& lr, bool pack_fp8 = true);
     void upload_stage(const StageWeights& s, StageBufs& b, bool pack_fp8);
+    bool upload_w32_trunk(const Weights& w, bool pack_fp8);
     EncBlockPC block_pc(const StageWeights& s, const StageBufs& b, uint64_t x, uint64_t y, I2 size, I2 shift) const;
     std::string sfx() const { return fast_ ? "_f" : ""; }
     void run(Gpu& d, const std::string& n, const void* pc, uint32_t size, I2 groups) const {
@@ -409,6 +520,8 @@ private:
     const Weights* w_ = nullptr;
     bool fast_ = true, sized_fast_ = true, flow_on_ = true, fp8_ok_ = false;
     bool hist_opt_ = false, sized_hist_opt_ = false;
+    bool hist_rw_opt_ = false, sized_hist_rw_opt_ = false;
+    bool hist_rw_used_this_frame_ = false;
     bool sized_dec0_half_ = false;
     bool sized_v2_l2_ = false;
     bool sized_k32_attr_ = false;
@@ -438,16 +551,36 @@ private:
     Level enc_l_[6], dec0_l_[5], dec1_l_[5];
     Buffer dh_[2];
     Buffer tlh_[2];          // the transparency layer's history (output size, rgba16f), made on its first frame
+    Image tlh_opt_[2];       // OPTIMAL 2D tiled RGBA16F TL history (lazily allocated for turns-TL; zero dual alloc with tlh_)
+    Buffer tlh_zero_[2];     // per-physical-buffer known_zero 16x16 tile epoch flags (uint32 per tile)
+    uint32_t tlh_zero_epoch_[2] = {1u, 1u};  // valid known_zero epoch per physical tlh_ buffer (never 0)
+    uint32_t tlh_zero_tiles_x_ = 0u;
+    size_t tlh_zero_bytes_ = 0;
+    void bump_tlh_zero_epoch(Gpu& d, int idx);
+    bool ensure_tlh_opt(Gpu& d, I2 out_size);
+    static bool tl_hist_opt_env_enabled();
     bool tl_last_ = false;   // the previous frame had the layer
+    bool tl_opt_last_ = false;          // previous TL frame used tlh_opt_ (vs BDA tlh_); switching forces tl_reset
+    bool tl_opt_bound_this_frame_ = false;  // set in record_net when tlh_opt_ was bound & transitioned for this recording
     Buffer toh_[2];          // the layer opacity's history (output size, rgba16f), made on its first frame
     bool to_last_ = false;   // the previous frame had the layer and its opacity
     // InternalHistory as linear images over hist_ (texture slots 0 and 1) for the fast post's sampler taps; empty when the
     // driver lays them out otherwise
     Image hist_img_[2];
+    // Knife 3 OPTIMAL RW-image history surfaces (permanent sampled slots 2..6 when hist_rw_opt_ is active):
+    //   [2..3] = pmv2_img_[0..1] (R16G16B16A16_SFLOAT), [4] = hidden_img_ (R8G8B8A8_SNORM),
+    //   [5]    = down_img_ (A2B10G10R10_UNORM),         [6] = pdst_img_   (A2B10G10R10_UNORM)
+    Image pmv2_img_[2], hidden_img_, down_img_, pdst_img_;
     VkSampler hist_smp_ = VK_NULL_HANDLE;
     size_t fast_layout(I2 pad, size_t rp, size_t ip, uint64_t base);
     size_t fast_layout_for(I2 pad, size_t rp, size_t ip, uint64_t base,
                            bool dec0_lay, bool l2_lay, bool k32_lay);
+    size_t w64_compact_layout_for(size_t rp, size_t ip, uint64_t base,
+                                  uint64_t w64_arena_addr, uint64_t w64_arena_size,
+                                  bool allow_frg_alias,
+                                  uint64_t alias_frg_off = 0, uint64_t alias_fb_off = 0,
+                                  bool allow_tile_alias = false,
+                                  uint64_t alias_tile_off = 0, uint64_t alias_mvf_off = 0);
     Buffer arena_;   // fast mode: the frame-scoped buffers (fast_layout)
     Buffer attr_, img_, ero_, nond_, pmv2_[2], hidden_[2], down_[2], hist_[2], expo_[2];
     Buffer pdst_, acc_, blk_, tile_, fix_, frg_, fb_, ajab_, mvf_, aniso_, prm_;
@@ -653,6 +786,23 @@ private:
     void cap_after_head(int cur);
     void cap_after_post_tile();
     void cap_after_post();
+
+    struct W64State;
+    std::unique_ptr<W64State> w64_;
+    bool in_combined_record_ = false;
+    bool w32_trunk_uploaded_ = false;
+    bool init_pack_fp8_ = true;
+    bool hist_transitioned_ = false;
+    bool sized_w64_compact_ = false;
+    bool sized_w64_frg_aliased_ = false;
+    bool sized_w64_tile_aliased_ = false;
+    bool w64_frame_demoted_ = false;
+    I2 w64_demoted_render_{};
+    I2 w64_demoted_output_{};
+    bool w64_demoted_fast_ = false;
+    bool w64_demoted_cap_ = false;
+    DfnEdit w64_demoted_edit_ = DfnEdit::none;
+    FrameRuntimeDiag last_frame_diag_{};
 };
 
 }  // namespace onr

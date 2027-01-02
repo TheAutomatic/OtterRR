@@ -1,5 +1,5 @@
 // In-memory SPIR-V precision hardener for system Mesa RADV (Vulkan) without a patched Mesa binary.
-// Mirrors OpenRR's offline ACO precision split (build_asi.sh: global exact vs 52 native-only *_lt/*_lx kernels)
+// Mirrors OpenRR's offline ACO precision split (build_asi.sh: global exact vs native-only kernels)
 // by attaching SpvDecorationNoContraction to target arithmetic and FP conversion result IDs in SPIR-V.
 // In Mesa spirv_to_nir (vtn_alu.c / vtn_glsl450.c), SpvDecorationNoContraction sets nir_fp_exact, preserving
 // f32<->f16 conversion rounding (half_rz) and preventing ffma_weak contraction splits on stock RADV.
@@ -16,9 +16,11 @@ namespace onr {
 
 inline bool is_radv_native_precision_stem(const std::string& stem) {
     static const std::unordered_set<std::string> kNativeOnly = {
+        // Shared + RDNA3 (shaders-gfx11) active stems (RADV Linux RDNA3 also calls harden_spirv_for_radv()).
         "post_f_lt", "post_f_lx", "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx", "d3d_enc0_attr_f_w_lt",
         "d3d_enc0_attr_f_w_lx", "enc0_attr_f_lt", "enc0_attr_f_lx", "enc0_attr_f_w_lt", "enc0_attr_f_w_lx",
-        "post_dlt_f_lt", "post_dlt_f_lx", "dec_head_32_64_f_lt", "dec_head_32_64_f_lx", "dec_head_32_64_f_hfa_lt", "dec_head_32_64_f_hfa_relu_lt", "dec_up_32_64_64_f_hfa_relu_lt", "enc0_stage_32_64_f_relu_lt", "enc0_stage_32_64_f_w_relu_lt", "enc0_stage_32_64_k32_f_relu_lt", "enc_stage_96_128_128_f_relu_lt", "enc0_stage_32_64_f_lt",
+        "post_dlt_f_lt", "post_dlt_f_lx", "dec_head_32_64_f_lt", "dec_head_32_64_f_lx", "dec_head_32_64_f_hfa_lt",
+        "enc_stage_96_128_128_f_relu_lt", "enc0_stage_32_64_f_lt",
         "enc0_stage_32_64_f_lx", "enc0_stage_32_64_k32_f_lt", "enc0_stage_32_64_k32_f_lx", "enc0_stage_32_64_f_w_lt", "enc0_stage_32_64_f_w_lx", "dec_up_32_64_64_f_lt",
         "dec_up_32_64_64_f_lx", "dec_up_32_64_64_f_hfa_lt", "enc_stage_64_64_96_f_lt", "enc_stage_64_64_96_f_lx",
         "dec_up_64_64_96_f_lt", "dec_up_64_64_96_f_lx", "dec_up_64_64_96_f_hfa_lt", "dec_dfn_64_64_f_lt", "dec_dfn_64_64_f_lx", "dec_dfn_64_64_f_hfa_lt",
@@ -32,11 +34,28 @@ inline bool is_radv_native_precision_stem(const std::string& stem) {
         "enc_slim_1p_4w_lt", "dec_slim_1p_4w_nolf_lt",
         "enc_slim_1p_4w_shqk_lt", "dec_slim_1p_4w_nolf_shqk_lt",
         "dec0_half_1p_4w_h96_lt", "dec0_half_1p_4w_h64_lt",
-        "d3d_enc0_attr_f_k32sss_lt", "enc0_attr_f_k32sss_lt",
         "enc_l2_1p_1w_lt", "dec_l2_1p_1w_lt", "enc_l2_1p_2w_lt", "dec_l2_1p_2w_lt",
         "enc_l3_1p_1w_lt", "dec_l3_1p_1w_lt",
         "enc_stage_160_256_160_f_relu_lt", "enc_stage_160_256_0_f_relu_lt",
         "dec_up_160_256_160_f_relu_lt", "dec_dfn_160_256_f_relu_lt",
+        // Wave64 post_turns (post_turns_fidelity, downsample_turns* and [d3d_]downsample_tl_turns* excluded to preserve local/half_rz f2f16/f2f32 exactness, matching downsample_lt / downsample_tl_lt).
+        "post_turns", "post_turns_f32",
+        // Wave64 backbone kernels (60 active stems: 45 FP8 + 15 W8A16 Fidelity).
+        "w64_dec0_0", "w64_dec0_0_2win", "w64_dec0_0_2win_far_qk16", "w64_dec0_0_fl", "w64_dec0_0_w8a16",
+        "w64_dec0_1", "w64_dec0_1_2win", "w64_dec0_1_2win_far_qk16", "w64_dec0_1_fl", "w64_dec0_1_w8a16",
+        "w64_dec1_0", "w64_dec1_0_fl", "w64_dec1_0_fl_w8a16", "w64_dec1_1", "w64_dec1_1_fl", "w64_dec1_1_fl_w8a16",
+        "w64_dec2_0", "w64_dec2_0_fl", "w64_dec2_0_fl_w8a16", "w64_dec2_1", "w64_dec2_1_fl", "w64_dec2_1_fl_w8a16",
+        "w64_dec3_0", "w64_dec3_0_fl", "w64_dec3_0_fl_hb", "w64_dec3_0_fl_w8a16",
+        "w64_dec3_1", "w64_dec3_1_fl", "w64_dec3_1_fl_w8a16",
+        "w64_dec4_0", "w64_dec4_0_fl", "w64_dec4_0_fl_hb", "w64_dec4_0_fl_w8a16",
+        "w64_dec4_1", "w64_dec4_1_fl", "w64_dec4_1_fl_hb", "w64_dec4_1_fl_w8a16",
+        "w64_enc0", "w64_enc0_d3d", "w64_enc0_d3d_fl", "w64_enc0_d3d_fl_far_qk16",
+        "w64_enc0_fl", "w64_enc0_fl_far_qk16",
+        "w64_enc1", "w64_enc1_fl", "w64_enc1_fl_w8a16",
+        "w64_enc2", "w64_enc2_fl", "w64_enc2_fl_w8a16",
+        "w64_enc3", "w64_enc3_fl", "w64_enc3_fl_w8a16",
+        "w64_enc4", "w64_enc4_fl", "w64_enc4_fl_hb", "w64_enc4_fl_w8a16",
+        "w64_enc5", "w64_enc5_fl", "w64_enc5_fl_hb", "w64_enc5_fl_w8a16",
     };
     return kNativeOnly.count(stem) != 0;
 }
@@ -44,10 +63,30 @@ inline bool is_radv_native_precision_stem(const std::string& stem) {
 // Match the wave width configured for offline ACO records in asi/build/build_asi.sh (--wave64-shaders).
 inline uint32_t radv_aco_set_wave(const std::string& stem) {
     static const std::unordered_set<std::string> kWave64 = {
-        "post_f_lt", "post_f_lx", "post_dlt_f_lt", "post_dlt_f_lx",
-        "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx", "d3d_enc0_attr_f_w_lt", "d3d_enc0_attr_f_w_lx",
-        "d3d_enc0_attr_f_k32sss_lt",
+        "post_f_lt", "post_dlt_f_lt",
+        "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_w_lt",
         "d3d_downsample_lt", "d3d_downsample_tl_lt", "d3d_ae", "pooled_history2_lt", "downsample_lt",
+        // Wave64 turns kernels.
+        "post_turns", "post_turns_f32", "post_turns_fidelity",
+        "downsample_turns", "downsample_turns_f32", "d3d_downsample_turns", "d3d_downsample_turns_f32",
+        "downsample_tl_turns", "d3d_downsample_tl_turns",
+        "downsample_tl_turns_dlaa", "d3d_downsample_tl_turns_dlaa",
+        // Wave64 backbone kernels (60 active stems: 45 FP8 + 15 W8A16 Fidelity).
+        "w64_dec0_0", "w64_dec0_0_2win", "w64_dec0_0_2win_far_qk16", "w64_dec0_0_fl", "w64_dec0_0_w8a16",
+        "w64_dec0_1", "w64_dec0_1_2win", "w64_dec0_1_2win_far_qk16", "w64_dec0_1_fl", "w64_dec0_1_w8a16",
+        "w64_dec1_0", "w64_dec1_0_fl", "w64_dec1_0_fl_w8a16", "w64_dec1_1", "w64_dec1_1_fl", "w64_dec1_1_fl_w8a16",
+        "w64_dec2_0", "w64_dec2_0_fl", "w64_dec2_0_fl_w8a16", "w64_dec2_1", "w64_dec2_1_fl", "w64_dec2_1_fl_w8a16",
+        "w64_dec3_0", "w64_dec3_0_fl", "w64_dec3_0_fl_hb", "w64_dec3_0_fl_w8a16",
+        "w64_dec3_1", "w64_dec3_1_fl", "w64_dec3_1_fl_w8a16",
+        "w64_dec4_0", "w64_dec4_0_fl", "w64_dec4_0_fl_hb", "w64_dec4_0_fl_w8a16",
+        "w64_dec4_1", "w64_dec4_1_fl", "w64_dec4_1_fl_hb", "w64_dec4_1_fl_w8a16",
+        "w64_enc0", "w64_enc0_d3d", "w64_enc0_d3d_fl", "w64_enc0_d3d_fl_far_qk16",
+        "w64_enc0_fl", "w64_enc0_fl_far_qk16",
+        "w64_enc1", "w64_enc1_fl", "w64_enc1_fl_w8a16",
+        "w64_enc2", "w64_enc2_fl", "w64_enc2_fl_w8a16",
+        "w64_enc3", "w64_enc3_fl", "w64_enc3_fl_w8a16",
+        "w64_enc4", "w64_enc4_fl", "w64_enc4_fl_hb", "w64_enc4_fl_w8a16",
+        "w64_enc5", "w64_enc5_fl", "w64_enc5_fl_hb", "w64_enc5_fl_w8a16",
     };
     return kWave64.count(stem) ? 64u : 32u;
 }

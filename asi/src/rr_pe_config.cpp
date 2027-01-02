@@ -137,14 +137,15 @@ const char kDefaultIni[] =
     ";   fidelity = Full unpruned reference kernels (highest quality, slower; disables Performance Preset; alias: legacy)\n"
     "Mode = standard\n\n"
     "; Standard-mode performance preset (ignored in Fidelity mode; external OtterRR.ini edits auto-reload within ~0.5 s):\n"
-    ";   full              = Baseline full spatial execution (+0 MB VRAM, highest fidelity)\n"
-    ";   quality           = Minor speedup (+0 MB VRAM)\n"
-    ";   balanced          = Recommended balance of quality & speed (+0 MB VRAM, default)\n"
-    ";   performance       = Higher speedup (+22 MB VRAM)\n"
-    ";   ultra_performance = Maximum speed & lower VRAM (L1 Slim; compat fallback if unavailable)\n"
-    ";   v2_experimental   = Experimental speed-focused OtterRR v2.1 model (not recommended for daily use; lower visual quality)\n"
-    "Preset = balanced\n\n"
-    "; Show additional presets (Fidelity, Quality, Performance) in the UI dropdown:\n"
+    ";   auto              = Architecture-aware default: Full on RDNA4 (Wave64), Quality on RDNA3/3.5 (gfx11)\n"
+    ";   full              = Wave64 stock-weight baseline on RDNA4 / fast-pipeline baseline on RDNA3 (default on RDNA4)\n"
+    ";   quality           = Faster Wave64 preset on RDNA4 / recommended fast preset on RDNA3 (default on RDNA3/3.5)\n"
+    ";   balanced          = RDNA3-only (clamps to Full on RDNA4): balance of quality & speed (+0 MB VRAM)\n"
+    ";   performance       = RDNA3-only (clamps to Full on RDNA4): higher speedup (+22 MB VRAM)\n"
+    ";   ultra_performance = RDNA3-only (clamps to Full on RDNA4): maximum speed & lower VRAM (L1 Slim)\n"
+    ";   v2_experimental   = RDNA3-only (clamps to Full on RDNA4): experimental speed-focused OtterRR v2.1 model\n"
+    "Preset = auto\n\n"
+    "; Show additional presets in the UI dropdown (RDNA4: Fidelity (Not Recommended); RDNA3: Balanced, Performance, v2.1):\n"
     "MorePresets = false\n\n"
     "; Vulkan host input layout (shader_read or general)\n"
     "VkInputLayout = shader_read\n\n"
@@ -427,24 +428,34 @@ int network_mode_level(const std::string& value) {
 
 int performance_preset_level(const std::string& value) {
     const auto p = lower(trim(value));
+    if (p.empty() || p == "auto" || p == "default") return kPresetAuto;
     if (p == "full" || p == "off" || p == "0") return 0;
     if (p == "quality" || p == "quality+" || p == "1") return 1;
-    if (p == "balanced" || p == "default" || p == "2") return 2;
+    if (p == "balanced" || p == "2") return 2;
     if (p == "performance" || p == "perf" || p == "3") return 3;
     if (p == "ultra_performance" || p == "ultra-performance" || p == "ultra" || p == "4") return 4;
     if (p == "v2_experimental" || p == "v2-experimental" || p == "v2" || p == "v2.0" || p == "v2.1" || p == "5") return 5;
-    return 2; // default: balanced
+    return kPresetAuto; // default: auto
+}
+
+int resolve_performance_preset(int level, bool gfx11) {
+    if (!gfx11) {
+        return (level == 0 || level == 1) ? level : 0;
+    }
+    if (level < 0 || level > 5) return 1;
+    return level;
 }
 
 const char* performance_preset_key(int level) {
     switch (level) {
+    case kPresetAuto: return "auto";
     case 0: return "full";
     case 1: return "quality";
     case 2: return "balanced";
     case 3: return "performance";
     case 4: return "ultra_performance";
     case 5: return "v2_experimental";
-    default: return "balanced";
+    default: return "auto";
     }
 }
 

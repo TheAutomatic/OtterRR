@@ -71,8 +71,8 @@ public:
     static constexpr uint64_t kUntrackedAge = 10;
     static constexpr uint32_t kOverflowDescSlots = 64;
     static constexpr uint32_t kSlotQueries = 192;  // timestamps per recording
-    static constexpr uint32_t kSlotViews = 18;     // set 0 of the d3d_ kernels per recording: 16 SRVs, then 2 UAVs
-    static constexpr uint32_t kTableViews = 12;    // unified LLPC & RADV/ACO set 0 (336 B <= 384 B): b0 SAMPLED[8]@0, b1 STORAGE[2]@256, b2 SAMPLER[1]@320
+    static constexpr uint32_t kSlotViews = 26;     // set 0 of the d3d_ kernels per recording (816 B <= 832 B): b0 SAMPLED[16]@0, b1 STORAGE[3]@512, b2 SAMPLED[6]@608, b3 SAMPLER[1]@800
+    static constexpr uint32_t kTableViews = 17;    // unified LLPC & RADV/ACO set 0 (528 B <= 544 B): b0 SAMPLED[8]@0, b1 STORAGE[8]@256, b2 SAMPLER[1]@512
     static constexpr uint32_t kSlotStride = kSlotViews + kTableViews;
 
     ~D3dDevice() override;
@@ -113,6 +113,11 @@ public:
     bool views() const { return heap_ != nullptr; }
     void srv(ID3D12Resource* r, uint32_t index, uint32_t dxgi_format);
     void uav(ID3D12Resource* r, uint32_t index, uint32_t dxgi_format);
+    // Write Knife 3 history RW-image views into the bound recording's views table (slots 17..25):
+    // slot 17 (b1[1]) = pmv2_uav; slot 18 (b1[2]) = tl_uav (optional);
+    // slots 19..23 (b2[0..4]) = srvs[0..4]; slot 24 (b2[5]) = tl_srv (optional); slot 25 (b3 @ 800) = tex_smp_.
+    void write_views_hist(const Image* const srvs[5], const Image& pmv2_uav,
+                          const Image* tl_srv = nullptr, const Image* tl_uav = nullptr);
     // the slot's timestamps once its list ran (ticks of timestamp_frequency()); false while they are not written yet
     bool read_stamps(uint32_t slot, std::vector<uint64_t>& ts);
     // a list of its own on a queue of its own (create-time work and tests): begin_own(), recording, submit_own()
@@ -147,6 +152,9 @@ public:
     void fill(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) override;
     void fill_async(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value) override;
     void update(const Buffer& b, VkDeviceSize off, VkDeviceSize size, const void* data) override;
+    void begin_staged_batch();
+    void end_staged_batch();
+    void abort_staged_batch();
     void copy_recorded(const Buffer& src, VkDeviceSize src_off, const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize size) override;
     uint64_t recording_serial() const override { return current_serial_; }
     bool recording_tracked(uint64_t serial) override;
@@ -181,6 +189,8 @@ public:
     void set_texture(uint32_t slot, const Image& i, VkSampler s) override;
     void set_storage_image(uint32_t slot, const Image& i) override;
     void transition_rw_image(Image& i, bool for_write) override;
+    void transition_rw_images(Image* const* imgs, const bool* for_write, uint32_t n);
+    void barrier_and_transition_rw_images(Image* const* imgs, const bool* for_write, uint32_t n);
 
 private:
     friend struct D3dTestAccess;
@@ -193,6 +203,7 @@ private:
     void bind_kernel(const Kernel& k, const void* push, uint32_t push_size);
     void fill_impl(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value, bool sync);
     void staged(const Buffer& b, uint64_t off, uint64_t size, const void* data, uint32_t fill_value, bool is_fill);
+    void flush_staged_batch();
     bool wait_own();
 
     ID3D12Device* dev_ = nullptr;
@@ -268,7 +279,7 @@ private:
     uint8_t tex_smp_[16] = {};
     struct RwView { ID3D12Resource* res = nullptr; uint32_t fmt = 0; };
     RwView rw_srv_[8] = {};
-    RwView rw_uav_[2] = {};
+    RwView rw_uav_[8] = {};
     void write_sampled_tables(uint64_t base_desc);
     std::unique_ptr<Device> srd_;      // descriptors of linear images (alias_image)
     bool srd_ok_ = false;
@@ -280,6 +291,14 @@ private:
     Kernel clear_range_{};
     bool batch_ = false;
     bool batch_dirty_ = false;
+    struct PendingStagedCopy {
+        ID3D12Resource* res = nullptr;
+        uint64_t dst_off = 0;
+        uint64_t ring_off = 0;
+        uint64_t size = 0;
+    };
+    bool staged_batch_ = false;
+    std::vector<PendingStagedCopy> staged_pending_;
     std::mutex own_m_;
     uint32_t hits_ = 0, misses_ = 0;
     std::vector<Grave> grave_;

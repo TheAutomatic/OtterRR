@@ -1217,8 +1217,10 @@ Device::~Device() {
     vset_free_.clear();
     vset_inflight_.clear();
     own_vset_ = {};
+    std::memset(own_vset_views_, 0, sizeof(own_vset_views_));
     views_ = VK_NULL_HANDLE;
     views_bound_ = false;
+    views_hist_mask_ = 0u;
     mem_types_.clear();
     if (set_layout_) vkDestroyDescriptorSetLayout(dev_, set_layout_, nullptr);
     if (fence_) vkDestroyFence(dev_, fence_, nullptr);
@@ -1412,7 +1414,7 @@ void Device::setup_common() {
 
     VkDescriptorSetLayoutBinding binds[3] = {
         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kTexSlots, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorBindingFlags bflags[3] = {
@@ -1441,14 +1443,23 @@ void Device::setup_common() {
     lci.pPushConstantRanges = &pcr;
     check(vkCreatePipelineLayout(dev_, &lci, nullptr, &layout_), "vkCreatePipelineLayout");
 
-    VkDescriptorSetLayoutBinding db[2] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16, VK_SHADER_STAGE_COMPUTE_BIT},
-                                          {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT}};
-    VkDescriptorBindingFlags dflags[2] = {VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+    VkDescriptorSetLayoutBinding db[4] = {
+        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 6, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorBindingFlags dflags[4] = {
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+    };
     VkDescriptorSetLayoutBindingFlagsCreateInfo dfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    dfi.bindingCount = 2;
+    dfi.bindingCount = 4;
     dfi.pBindingFlags = dflags;
     VkDescriptorSetLayoutCreateInfo ddi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &dfi};
-    ddi.bindingCount = 2;
+    ddi.bindingCount = 4;
     ddi.pBindings = db;
     check(vkCreateDescriptorSetLayout(dev_, &ddi, nullptr, &d3d_set_layout_), "vkCreateDescriptorSetLayout");
     lci.pSetLayouts = &d3d_set_layout_;
@@ -1552,7 +1563,12 @@ bool Device::adopt(const HostDevice& h, std::string& err) {
 void Device::bury(const Grave& g) {
     Grave item = g;
     item.wait_own_fence = own_fence_pending_;
+    item.wait_recording = recording_;
     for (const auto& q : active_queries_) item.wait_serials.push_back(q.serial);
+    {
+        std::lock_guard<std::mutex> lock(ext_fences_m_);
+        for (const auto& kv : ext_fences_) item.wait_serials.push_back(kv.first);
+    }
     if (current_serial_) item.wait_serials.push_back(current_serial_);
     grave_.push_back(std::move(item));
     sweep(false);
@@ -1565,6 +1581,34 @@ void Device::sweep(bool all) {
     if (!all && dev_) {
         poll_own_fence();
         const bool dev_gone = vk_device_is_destroyed(dev_);
+        {
+            std::vector<std::pair<uint64_t, VkFence>> ext_snap;
+            {
+                std::lock_guard<std::mutex> lock(ext_fences_m_);
+                ext_snap.reserve(ext_fences_.size());
+                for (const auto& kv : ext_fences_) {
+                    if (dev_gone || kv.second != VK_NULL_HANDLE) ext_snap.push_back(kv);
+                }
+            }
+            std::vector<uint64_t> done_ext;
+            for (const auto& kv : ext_snap) {
+                if (dev_gone) {
+                    if (kv.first != current_serial_) done_ext.push_back(kv.first);
+                    continue;
+                }
+                const VkResult r = vkGetFenceStatus(dev_, kv.second);
+                if (r == VK_SUCCESS) {
+                    done_ext.push_back(kv.first);
+                } else if (r == VK_ERROR_DEVICE_LOST) {
+                    lost_ = true;
+                    done_ext.push_back(kv.first);
+                }
+            }
+            if (!done_ext.empty()) {
+                std::lock_guard<std::mutex> lock(ext_fences_m_);
+                for (uint64_t s : done_ext) ext_fences_.erase(s);
+            }
+        }
         if (!active_queries_.empty()) {
             if (dev_gone) {
                 std::erase_if(active_queries_, [&](const QueryProof& q) {
@@ -1611,9 +1655,14 @@ void Device::sweep(bool all) {
         if (!all) {
             std::erase_if(g.wait_serials, [&](uint64_t s) {
                 if (s == current_serial_) return false;
-                return std::none_of(active_queries_.begin(), active_queries_.end(), [&](const QueryProof& q) { return q.serial == s; });
+                const bool in_aq = std::any_of(active_queries_.begin(), active_queries_.end(),
+                                               [&](const QueryProof& q) { return q.serial == s; });
+                if (in_aq) return false;
+                std::lock_guard<std::mutex> lock(ext_fences_m_);
+                return ext_fences_.find(s) == ext_fences_.end();
             });
-            if (!g.wait_serials.empty() || (g.wait_own_fence && own_fence_pending_)) {
+            if (!g.wait_serials.empty() || (g.wait_own_fence && own_fence_pending_) ||
+                (g.wait_recording && (recording_ || own_fence_pending_))) {
                 if (&grave_[keep] != &g) grave_[keep] = std::move(g);
                 ++keep;
                 continue;
@@ -1652,7 +1701,8 @@ bool Device::pool_retired(VkQueryPool q) {
 
 bool Device::all_retired() {
     sweep(false);
-    return !own_fence_pending_ && grave_.empty() && active_queries_.empty() && vset_inflight_.empty();
+    return !own_fence_pending_ && !recording_ && current_serial_ == 0 && !has_ext_fences() &&
+           grave_.empty() && active_queries_.empty() && vset_inflight_.empty();
 }
 
 Device::RetireDiag Device::retire_diag() const {
@@ -1770,10 +1820,10 @@ void Device::destroy_readback(Buffer& b) {
     // (matching D3dDevice::create_readback / destroy_readback).
     // When hosted_ or own_fence_pending_, defer buffer/memory release into Grave and
     // let vkFreeMemory implicitly unmap on retirement without racing in-flight GPU transfer writes.
-    if (!(hosted_ || own_fence_pending_) && b.mem && dev_ && !vk_device_is_destroyed(dev_)) {
+    if (!has_inflight_work() && b.mem && dev_ && !vk_device_is_destroyed(dev_)) {
         vkUnmapMemory(dev_, b.mem);
     }
-    if ((hosted_ || own_fence_pending_) && (b.buf || b.mem)) {
+    if (has_inflight_work() && (b.buf || b.mem)) {
         Grave g;
         g.buf = b.buf, g.mem = b.mem;
         bury(g);
@@ -1790,7 +1840,7 @@ void Device::destroy_readback(Buffer& b) {
 
 void Device::destroy(Buffer& b) {
     if (b.mem) bytes_ -= std::min(bytes_, uint64_t(b.size));
-    if ((hosted_ || own_fence_pending_) && (b.buf || b.mem)) {
+    if (has_inflight_work() && (b.buf || b.mem)) {
         Grave g;
         g.buf = b.buf, g.mem = b.mem;
         bury(g);
@@ -1935,7 +1985,7 @@ Kernel Device::load(const std::string& path, uint32_t subgroup) {
 
     Kernel k;
     k.name = path;
-    k.views = stem.rfind("d3d_", 0) == 0;
+    k.views = stem.rfind("d3d_", 0) == 0 || stem.rfind("w64_enc0_d3d", 0) == 0;
     if (stem.rfind("enc0_attr", 0) == 0 || stem.rfind("d3d_enc0_attr", 0) == 0) {
         k.no_ds2 = spirv_enc0_attr_no_ds2(reinterpret_cast<const uint8_t*>(code.data()), code.size());
         k.local_size_x = spirv_local_size_x(reinterpret_cast<const uint8_t*>(code.data()), code.size());
@@ -2051,7 +2101,8 @@ std::vector<uint8_t> Device::pipeline_elf(const std::string& path, uint32_t subg
         if (compute_full_subgroups_ && lx != 0 && (lx % subgroup) == 0u)
             cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
-    cpi.layout = path_to_u8(fs_path.stem()).rfind("d3d_", 0) == 0 ? d3d_layout_ : layout_;
+    const std::string pstem = path_to_u8(fs_path.stem());
+    cpi.layout = (pstem.rfind("d3d_", 0) == 0 || pstem.rfind("w64_enc0_d3d", 0) == 0) ? d3d_layout_ : layout_;
     cpi.flags = VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult r = vkCreateComputePipelines(dev_, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);
@@ -2351,30 +2402,55 @@ Image Device::create_rw_image(uint32_t w, uint32_t h, VkFormat fmt) {
         vci.format = fmt;
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         check(vkCreateImageView(dev_, &vci, nullptr, &im.view), "vkCreateImageView(rw_image)");
-        ensure_own_cmd_idle();
-        vkResetCommandBuffer(cmd_, 0);
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        vkBeginCommandBuffer(cmd_, &bi);
-        VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        ib.image = im.img;
-        ib.subresourceRange = vci.subresourceRange;
-        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        di.imageMemoryBarrierCount = 1;
-        di.pImageMemoryBarriers = &ib;
-        vkCmdPipelineBarrier2(cmd_, &di);
-        VkClearColorValue zero{};
-        vkCmdClearColorImage(cmd_, im.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vci.subresourceRange);
-        ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier2(cmd_, &di);
-        vkEndCommandBuffer(cmd_);
-        submit_own();
+        const bool in_recording = recording_ || (current_serial_ != 0);
+        if (in_recording) {
+            VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            ib.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib.image = im.img;
+            ib.subresourceRange = vci.subresourceRange;
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.imageMemoryBarrierCount = 1;
+            di.pImageMemoryBarriers = &ib;
+            vkCmdPipelineBarrier2(cmd_, &di);
+            VkClearColorValue zero{};
+            vkCmdClearColorImage(cmd_, im.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vci.subresourceRange);
+            ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            ib.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            ib.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier2(cmd_, &di);
+        } else {
+            ensure_own_cmd_idle();
+            vkResetCommandBuffer(cmd_, 0);
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            vkBeginCommandBuffer(cmd_, &bi);
+            VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib.image = im.img;
+            ib.subresourceRange = vci.subresourceRange;
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.imageMemoryBarrierCount = 1;
+            di.pImageMemoryBarriers = &ib;
+            vkCmdPipelineBarrier2(cmd_, &di);
+            VkClearColorValue zero{};
+            vkCmdClearColorImage(cmd_, im.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vci.subresourceRange);
+            ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            vkCmdPipelineBarrier2(cmd_, &di);
+            vkEndCommandBuffer(cmd_);
+            submit_own();
+        }
     } catch (...) {
         destroy(im);
         return {};
@@ -2408,15 +2484,106 @@ VkImageView Device::recording_view(VkImage img, VkFormat fmt, VkImageAspectFlags
     return view;
 }
 
+void Device::rotate_dset_without_dead_views() {
+    if (!dev_ || dpools_.empty() || !set_layout_ || vk_device_is_destroyed(dev_)) return;
+    const VkDescriptorSet old_set = set_;
+    const VkDescriptorPool old_pool = set_pool_;
+    PoolSet fresh = alloc_dset();
+    if (old_set && old_pool) {
+        if (set_bound_ && has_inflight_work()) {
+            Grave g;
+            g.set_pool = old_pool;
+            g.set = old_set;
+            bury(g);
+        } else {
+            vkFreeDescriptorSets(dev_, old_pool, 1, &old_set);
+        }
+    }
+    set_pool_ = fresh.pool;
+    set_ = fresh.set;
+    set_bound_ = false;
+    if (bound_set_ == old_set) bound_set_ = VK_NULL_HANDLE;
+    for (uint32_t k = 0; k < kTexSlots; ++k) {
+        if (!slots_[k].imageView) continue;
+        VkDescriptorImageInfo copy_info = slots_[k];
+        copy_info.sampler = VK_NULL_HANDLE;
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set_;
+        w.dstBinding = 0;
+        w.dstArrayElement = k;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        w.pImageInfo = &copy_info;
+        vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+    }
+    for (uint32_t k = 0; k < 8; ++k) {
+        if (!storage_slots_[k].imageView) continue;
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set_;
+        w.dstBinding = 1;
+        w.dstArrayElement = k;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w.pImageInfo = &storage_slots_[k];
+        vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+    }
+    if (tex_smp_) {
+        VkDescriptorImageInfo smp_info{tex_smp_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set_;
+        w.dstBinding = 2;
+        w.dstArrayElement = 0;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        w.pImageInfo = &smp_info;
+        vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+    }
+}
+
 void Device::destroy(Image& i) {
     if (i.mem && i.alloc_bytes) bytes_ -= std::min(bytes_, i.alloc_bytes);
+    bool had_set_ref = false;
     if (i.view) {
         for (auto& sl : slots_)
-            if (sl.imageView == i.view) sl = {};
+            if (sl.imageView == i.view) {
+                sl = {};
+                had_set_ref = true;
+            }
         for (auto& sl : storage_slots_)
-            if (sl.imageView == i.view) sl = {};
+            if (sl.imageView == i.view) {
+                sl = {};
+                had_set_ref = true;
+            }
+        if (had_set_ref) rotate_dset_without_dead_views();
+        if (!hosted_ && own_vset_.set) {
+            bool in_own_vset = false;
+            for (VkImageView v : own_vset_views_) {
+                if (v == i.view) {
+                    in_own_vset = true;
+                    break;
+                }
+            }
+            if (in_own_vset) {
+                std::memset(own_vset_views_, 0, sizeof(own_vset_views_));
+                if (has_inflight_work()) {
+                    Grave g;
+                    g.set_pool = own_vset_.pool;
+                    g.set = own_vset_.set;
+                    bury(g);
+                } else if (dev_ && !vk_device_is_destroyed(dev_)) {
+                    if (views_ == own_vset_.set) {
+                        views_ = VK_NULL_HANDLE;
+                        views_bound_ = false;
+                        views_hist_mask_ = 0u;
+                        if (bound_set_ == own_vset_.set) bound_set_ = VK_NULL_HANDLE;
+                    }
+                    vkFreeDescriptorSets(dev_, own_vset_.pool, 1, &own_vset_.set);
+                }
+                own_vset_ = {};
+            }
+        }
     }
-    if ((hosted_ || own_fence_pending_) && (i.img || i.view || i.mem)) {
+    if (has_inflight_work() && (i.img || i.view || i.mem)) {
         Grave g;
         g.img = i.img, g.view = i.view, g.mem = i.mem;
         bury(g);
@@ -2463,7 +2630,7 @@ void Device::destroy(VkSampler s) {
 }
 
 Device::PoolSet Device::alloc_dset() {
-    if (hosted_) sweep(false);
+    if (hosted_ || !grave_.empty()) sweep(false);
     auto try_alloc = [&](VkDescriptorPool pool, VkDescriptorSet& out_set) -> VkResult {
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dai.descriptorPool = pool;
@@ -2478,10 +2645,10 @@ Device::PoolSet Device::alloc_dset() {
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL)
             check(r, "vkAllocateDescriptorSets");
     }
-    const uint32_t sets = hosted_ ? 64u : 1u;
+    const uint32_t sets = hosted_ ? 64u : 16u;
     VkDescriptorPoolSize ps[3] = {
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kTexSlots * sets},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * sets},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 * sets},
         {VK_DESCRIPTOR_TYPE_SAMPLER, sets},
     };
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -2525,14 +2692,15 @@ Device::PoolSet Device::alloc_vset() {
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL)
             check(r, "vkAllocateDescriptorSets(views)");
     }
-    VkDescriptorPoolSize ps[2] = {
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16 * kViewSlots},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kViewSlots},
+    VkDescriptorPoolSize ps[3] = {
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 22 * kViewSlots},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * kViewSlots},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, kViewSlots},
     };
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dpi.maxSets = kViewSlots;
-    dpi.poolSizeCount = 2;
+    dpi.poolSizeCount = 3;
     dpi.pPoolSizes = ps;
     VkDescriptorPool npool = VK_NULL_HANDLE;
     check(vkCreateDescriptorPool(dev_, &dpi, nullptr, &npool), "vkCreateDescriptorPool(views)");
@@ -2547,13 +2715,18 @@ void Device::set_texture(uint32_t slot, const Image& i, VkSampler s) {
     VkDescriptorImageInfo img_info{VK_NULL_HANDLE, i.view, VK_IMAGE_LAYOUT_GENERAL};
     VkSampler active_smp = s ? s : tex_smp_;
     if (s) tex_smp_ = s;
-    // hosted: a set a recording of the game may still read is not written again; a fresh one takes the slots
-    if (hosted_ && set_bound_) {
+    // Never mutate a descriptor set already bound in a live/in-flight recording (both hosted and Bridge):
+    // allocate a fresh set and defer retiring the bound one until all referencing submissions finish.
+    if (set_bound_) {
         PoolSet fresh = alloc_dset();
-        Grave g;
-        g.set_pool = set_pool_;
-        g.set = set_;
-        bury(g);
+        if (has_inflight_work()) {
+            Grave g;
+            g.set_pool = set_pool_;
+            g.set = set_;
+            bury(g);
+        } else if (set_ && set_pool_) {
+            vkFreeDescriptorSets(dev_, set_pool_, 1, &set_);
+        }
         set_pool_ = fresh.pool;
         set_ = fresh.set;
         set_bound_ = false;
@@ -2570,7 +2743,7 @@ void Device::set_texture(uint32_t slot, const Image& i, VkSampler s) {
             w.pImageInfo = &copy_info;
             vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
         }
-        for (uint32_t k = 0; k < 2; ++k) {
+        for (uint32_t k = 0; k < 8; ++k) {
             if (!storage_slots_[k].imageView) continue;
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = set_;
@@ -2607,16 +2780,20 @@ void Device::set_texture(uint32_t slot, const Image& i, VkSampler s) {
 }
 
 void Device::set_storage_image(uint32_t slot, const Image& i) {
-    if (slot >= 2) throw std::runtime_error("Device::set_storage_image: slot out of range");
+    if (slot >= 8) throw std::runtime_error("Device::set_storage_image: slot out of range");
     if (!i.view) throw std::runtime_error("Device::set_storage_image: null image view");
     if (storage_slots_[slot].imageView == i.view) return;
     VkDescriptorImageInfo img_info{VK_NULL_HANDLE, i.view, VK_IMAGE_LAYOUT_GENERAL};
-    if (hosted_ && set_bound_) {
+    if (set_bound_) {
         PoolSet fresh = alloc_dset();
-        Grave g;
-        g.set_pool = set_pool_;
-        g.set = set_;
-        bury(g);
+        if (has_inflight_work()) {
+            Grave g;
+            g.set_pool = set_pool_;
+            g.set = set_;
+            bury(g);
+        } else if (set_ && set_pool_) {
+            vkFreeDescriptorSets(dev_, set_pool_, 1, &set_);
+        }
         set_pool_ = fresh.pool;
         set_ = fresh.set;
         set_bound_ = false;
@@ -2644,7 +2821,7 @@ void Device::set_storage_image(uint32_t slot, const Image& i) {
             w.pImageInfo = &smp_info;
             vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
         }
-        for (uint32_t k = 0; k < 2; ++k) {
+        for (uint32_t k = 0; k < 8; ++k) {
             if (!storage_slots_[k].imageView || k == slot) continue;
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = set_;
@@ -2677,7 +2854,7 @@ void Device::reset_textures() {
     }
     if (set_bound_) {
         PoolSet fresh = alloc_dset();
-        if (hosted_) {
+        if (has_inflight_work()) {
             Grave g;
             g.set_pool = set_pool_;
             g.set = set_;
@@ -2696,11 +2873,13 @@ void Device::use_views(uint32_t /*slot*/) {
         if (!own_vset_.set) own_vset_ = alloc_vset();
         views_ = own_vset_.set;
         views_bound_ = false;
+        views_hist_mask_ = 0u;
         return;
     }
     PoolSet ps = alloc_vset();
     views_ = ps.set;
     views_bound_ = false;
+    views_hist_mask_ = 0u;
     vset_inflight_.push_back(RetiredViewSet{current_serial_, ps});
 }
 
@@ -2708,16 +2887,42 @@ void Device::set_view(uint32_t index, VkImageView view, VkImageLayout layout) {
     if (!views_) throw std::runtime_error("Device::set_view: no active view descriptor set");
     if (views_bound_)
         throw std::runtime_error("Device::set_view: descriptor set already bound in current recording");
-    if (index >= 18) throw std::runtime_error("Device::set_view: index out of range");
-    VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, index < 16 ? layout : VK_IMAGE_LAYOUT_GENERAL};
+    if (index >= 25) throw std::runtime_error("Device::set_view: index out of range");
+    const bool is_uav = (index >= 16u && index <= 18u);
+    const bool is_hist = (index >= 19u);
+    VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, is_uav ? VK_IMAGE_LAYOUT_GENERAL : layout};
     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = views_;
-    w.dstBinding = index < 16 ? 0 : 1;
-    w.dstArrayElement = index < 16 ? index : index - 16;
+    w.dstBinding = is_hist ? 2u : (is_uav ? 1u : 0u);
+    w.dstArrayElement = is_hist ? (index - 19u) : (is_uav ? (index - 16u) : index);
     w.descriptorCount = 1;
-    w.descriptorType = index < 16 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w.descriptorType = is_uav ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     w.pImageInfo = &ii;
     vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+    if (!hosted_ && views_ == own_vset_.set) own_vset_views_[index] = view;
+    if (view != VK_NULL_HANDLE) {
+        if (index == 17u) views_hist_mask_ |= (1u << 0u);
+        else if (index >= 19u && index <= 23u) views_hist_mask_ |= (1u << (index - 18u));
+        else if (index == 18u) views_hist_mask_ |= (1u << 7u);
+        else if (index == 24u) views_hist_mask_ |= (1u << 8u);
+    }
+}
+
+void Device::set_view_sampler(VkSampler s) {
+    if (!views_) throw std::runtime_error("Device::set_view_sampler: no active view descriptor set");
+    if (views_bound_)
+        throw std::runtime_error("Device::set_view_sampler: descriptor set already bound in current recording");
+    if (!s) throw std::runtime_error("Device::set_view_sampler: null sampler");
+    VkDescriptorImageInfo si{s, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = views_;
+    w.dstBinding = 3u;
+    w.dstArrayElement = 0u;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    w.pImageInfo = &si;
+    vkUpdateDescriptorSets(dev_, 1, &w, 0, nullptr);
+    views_hist_mask_ |= (1u << 6u);
 }
 
 bool Device::calibrate(uint64_t& gpu, uint64_t& qpc) const {
@@ -2732,6 +2937,10 @@ bool Device::calibrate(uint64_t& gpu, uint64_t& qpc) const {
 
 void Device::begin() {
     ensure_own_cmd_idle();
+    if (recording_) {
+        recording_ = false;
+        if (!grave_.empty()) sweep(false);
+    }
     vkResetCommandBuffer(cmd_, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2742,6 +2951,7 @@ void Device::begin() {
     bound_layout_ = VK_NULL_HANDLE;
     bound_set_ = VK_NULL_HANDLE;
     shader_ = transfer_ = false;
+    recording_ = true;
 }
 
 void Device::dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
@@ -2861,8 +3071,11 @@ void Device::note_external_submit(uint64_t serial, VkFence fence) {
 
 void Device::note_external_retired(uint64_t serial) {
     if (!serial) return;
-    std::lock_guard<std::mutex> lock(ext_fences_m_);
-    ext_fences_.erase(serial);
+    {
+        std::lock_guard<std::mutex> lock(ext_fences_m_);
+        ext_fences_.erase(serial);
+    }
+    if (dev_ && !vk_device_is_destroyed(dev_) && !grave_.empty()) sweep(false);
 }
 
 void Device::clear_external_fences() {
@@ -2874,13 +3087,18 @@ bool Device::recording_retired(uint64_t serial) {
     if (!hosted_) {
         if (!serial) return true;
         if (serial == current_serial_) return false;
+        bool tracked_ext = false;
         VkFence f = VK_NULL_HANDLE;
         {
             std::lock_guard<std::mutex> lock(ext_fences_m_);
             auto it = ext_fences_.find(serial);
-            if (it != ext_fences_.end()) f = it->second;
+            if (it != ext_fences_.end()) {
+                tracked_ext = true;
+                f = it->second;
+            }
         }
-        if (f != VK_NULL_HANDLE) {
+        if (tracked_ext) {
+            if (f == VK_NULL_HANDLE) return false;
             if (!dev_ || vk_device_is_destroyed(dev_)) {
                 note_external_retired(serial);
                 return true;
@@ -2933,6 +3151,10 @@ void Device::bind(VkCommandBuffer c, VkQueryPool q, bool preswept) {
                 bury(g);
                 q = fresh;
             }
+        } else {
+            if (!grave_.empty()) sweep(false);
+            std::lock_guard<std::mutex> lock(ext_fences_m_);
+            ext_fences_[current_serial_] = VK_NULL_HANDLE;
         }
         cmd_ = c, qpool_ = q;
         vkCmdResetQueryPool(cmd_, qpool_, 0, kMaxQueries);
@@ -2942,11 +3164,17 @@ void Device::bind(VkCommandBuffer c, VkQueryPool q, bool preswept) {
         bound_set_ = VK_NULL_HANDLE;
         shader_ = transfer_ = false;
     } catch (...) {
+        const uint64_t failed_serial = current_serial_;
         current_serial_ = 0;
+        if (!hosted_ && failed_serial) {
+            std::lock_guard<std::mutex> lock(ext_fences_m_);
+            ext_fences_.erase(failed_serial);
+        }
         cmd_ = own_cmd_, qpool_ = own_qpool_;
         own_cmd_ = VK_NULL_HANDLE, own_qpool_ = VK_NULL_HANDLE;
         views_ = VK_NULL_HANDLE;
         views_bound_ = false;
+        views_hist_mask_ = 0u;
         bound_pipe_ = VK_NULL_HANDLE;
         bound_layout_ = VK_NULL_HANDLE;
         bound_set_ = VK_NULL_HANDLE;
@@ -2973,6 +3201,7 @@ void Device::unbind() {
     own_cmd_ = VK_NULL_HANDLE, own_qpool_ = VK_NULL_HANDLE;
     views_ = VK_NULL_HANDLE;
     views_bound_ = false;
+    views_hist_mask_ = 0u;
     bound_pipe_ = VK_NULL_HANDLE;
     bound_layout_ = VK_NULL_HANDLE;
     bound_set_ = VK_NULL_HANDLE;
@@ -2980,6 +3209,7 @@ void Device::unbind() {
     bound_cmd_pool_ = VK_NULL_HANDLE;
     bound_pool_epoch_ = 0;
     shader_ = transfer_ = false;
+    recording_ = false;
 }
 
 // between kernels: compute to compute only (a wider destination also syncs the command processor); after a fill or
@@ -3013,7 +3243,12 @@ void Device::barrier_wide() {
 std::vector<double> Device::submit() {
     barrier_wide();
     vkEndCommandBuffer(cmd_);
+    recording_ = false;
     submit_own();
+    if (!hosted_ && !own_fence_pending_ && !recording_ && current_serial_ == 0 && !has_ext_fences()) {
+        set_bound_ = false;
+    }
+    if (!grave_.empty()) sweep(false);
     std::vector<double> ms;
     if (nquery_) {
         std::vector<uint64_t> ts(nquery_);

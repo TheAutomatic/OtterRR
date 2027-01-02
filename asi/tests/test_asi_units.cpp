@@ -35,6 +35,7 @@
 #include "selftest_mark.hpp"
 #include "vk_host.hpp"
 #include "../../gpu/src/rr_device_chain_sizes.hpp"
+#include "../../gpu/src/w64_engine.hpp"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -60,6 +61,7 @@ struct VkTestAccess {
     static int run_retirement_and_gate_tests();
     static int run_batch2_sweep_tests();
     static int run_bind_dedup_tests(const std::string& spv_dir);
+    static int run_views_sealed_unit_test();
     static int run_vulkan_bridge_capture_tests(Device& vk, const Weights& w, const std::string& spv_dir,
                                                const std::vector<std::string>& names,
                                                const std::vector<std::string>& flow_names,
@@ -199,7 +201,8 @@ static int test_key_parsing() {
                          mixed_cfg.mode, mixed_cfg.preset, int(mixed_cfg.enabled));
             return 1;
         }
-        if (migrated_fast.mode != 1 || migrated_fast.preset != 3 ||
+        if (cfg_before.preset != openrr::pe::kPresetAuto ||
+            migrated_fast.mode != 1 || migrated_fast.preset != 3 ||
             openrr::pe::network_mode_level("fidelity") != 0 ||
             openrr::pe::network_mode_level("Fidelity") != 0 ||
             openrr::pe::network_mode_level("legacy") != 0 ||
@@ -208,6 +211,10 @@ static int test_key_parsing() {
             openrr::pe::network_mode_level("standard") != 1 ||
             openrr::pe::network_mode_level("new") != 1 ||
             ultra_cfg.mode != 1 || ultra_cfg.preset != 4 ||
+            openrr::pe::performance_preset_level("") != openrr::pe::kPresetAuto ||
+            openrr::pe::performance_preset_level("auto") != openrr::pe::kPresetAuto ||
+            openrr::pe::performance_preset_level("default") != openrr::pe::kPresetAuto ||
+            openrr::pe::performance_preset_level("unknown") != openrr::pe::kPresetAuto ||
             openrr::pe::performance_preset_level("full") != 0 ||
             openrr::pe::performance_preset_level("quality") != 1 ||
             openrr::pe::performance_preset_level("balanced") != 2 ||
@@ -215,6 +222,23 @@ static int test_key_parsing() {
             openrr::pe::performance_preset_level("ultra_performance") != 4 ||
             openrr::pe::performance_preset_level("v2_experimental") != 5 ||
             openrr::pe::performance_preset_level("v2") != 5 ||
+            openrr::pe::resolve_performance_preset(openrr::pe::kPresetAuto, /*gfx11=*/false) != 0 ||
+            openrr::pe::resolve_performance_preset(openrr::pe::kPresetAuto, /*gfx11=*/true) != 1 ||
+            openrr::pe::resolve_performance_preset(0, /*gfx11=*/false) != 0 ||
+            openrr::pe::resolve_performance_preset(0, /*gfx11=*/true) != 0 ||
+            openrr::pe::resolve_performance_preset(1, /*gfx11=*/false) != 1 ||
+            openrr::pe::resolve_performance_preset(1, /*gfx11=*/true) != 1 ||
+            openrr::pe::resolve_performance_preset(2, /*gfx11=*/false) != 0 ||
+            openrr::pe::resolve_performance_preset(3, /*gfx11=*/false) != 0 ||
+            openrr::pe::resolve_performance_preset(4, /*gfx11=*/false) != 0 ||
+            openrr::pe::resolve_performance_preset(5, /*gfx11=*/false) != 0 ||
+            openrr::pe::resolve_performance_preset(2, /*gfx11=*/true) != 2 ||
+            openrr::pe::resolve_performance_preset(3, /*gfx11=*/true) != 3 ||
+            openrr::pe::resolve_performance_preset(4, /*gfx11=*/true) != 4 ||
+            openrr::pe::resolve_performance_preset(5, /*gfx11=*/true) != 5 ||
+            std::string(openrr::pe::performance_preset_key(openrr::pe::kPresetAuto)) != "auto" ||
+            std::string(openrr::pe::performance_preset_key(0)) != "full" ||
+            std::string(openrr::pe::performance_preset_key(99)) != "auto" ||
             std::string(openrr::pe::performance_preset_key(5)) != "v2_experimental" ||
             ultra_cfg.more_presets) {
             std::fprintf(stderr, "FAIL: OpenRR mode/preset migration or parsing failed\n");
@@ -990,12 +1014,13 @@ static int test_d3d12_gpu_and_engine() {
                     vk.info().name.c_str(), vk.info().driver_info.c_str());
         if (vk.info().vendor == 0x1002) {
             const std::string& dkey = d3d.driver_key_for_test();
-            if (dkey.rfind("pci 1002:", 0) != 0) {
-                std::fprintf(stderr, "FAIL: D3DKMT physical PCI ID missing from driver_key_: '%s'\n", dkey.c_str());
+            if (dkey.rfind("pci 1002:", 0) != 0 ||
+                dkey.size() < 8 || dkey.compare(dkey.size() - 8, 8, "|patch 4") != 0) {
+                std::fprintf(stderr, "FAIL: D3DKMT physical PCI ID or '|patch 4' ABI suffix missing from driver_key_: '%s'\n", dkey.c_str());
                 dev->Release();
                 return 1;
             }
-            std::printf("[PASS] D3DKMT physical PCI ID in D3dDevice cache key: %s\n", dkey.c_str());
+            std::printf("[PASS] D3DKMT physical PCI ID & '|patch 4' ABI suffix in D3dDevice cache key: %s\n", dkey.c_str());
         }
 
         wchar_t self_exe[MAX_PATH]{};
@@ -2242,21 +2267,21 @@ static int test_d3d12_gpu_and_engine() {
                         }
                         const char* native_stems[] = {
                             "pooled_history2_lt",
-                            "post_f_lt", "post_f_lx", "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx",
-                            "d3d_enc0_attr_f_w_lt", "d3d_enc0_attr_f_w_lx", "enc0_attr_f_lt", "enc0_attr_f_lx",
-                            "enc0_attr_f_w_lt", "enc0_attr_f_w_lx", "post_dlt_f_lt", "post_dlt_f_lx",
-                            "dec_head_32_64_f_lt", "dec_head_32_64_f_lx", "enc0_stage_32_64_f_lt",
-                            "enc0_stage_32_64_f_lx", "enc0_stage_32_64_k32_f_lt", "enc0_stage_32_64_k32_f_lx", "enc0_stage_32_64_f_w_lt", "enc0_stage_32_64_f_w_lx",
-                            "dec_up_32_64_64_f_lt", "dec_up_32_64_64_f_lx", "enc_stage_64_64_96_f_lt",
+                            "post_f_lt", "d3d_enc0_attr_f_lt",
+                            "d3d_enc0_attr_f_w_lt", "enc0_attr_f_lt",
+                            "enc0_attr_f_w_lt", "post_dlt_f_lt",
+                            "dec_head_32_64_f_lt", "enc0_stage_32_64_f_lt",
+                            "enc0_stage_32_64_k32_f_lt", "enc0_stage_32_64_f_w_lt",
+                            "dec_up_32_64_64_f_lt", "enc_stage_64_64_96_f_lt",
                             "dec_up_64_64_96_f_lt", "dec_dfn_64_64_f_lt", "enc_stage_96_128_128_f_lt",
                             "enc_stage_96_128_128_fl_lt", "dec_up_96_128_128_f_lt", "dec_up_96_128_128_fl_lt",
                             "dec_dfn_96_128_f_lt", "dec_dfn_96_128_fl_lt", "enc_stage_128_128_160_f_lt",
                             "enc_stage_128_128_160_fl_lt", "dec_up_128_128_160_fl_lt", "dec_up_128_128_160_f_lt",
-                            "dec_up_128_128_160_f_lx",
                             "dec_dfn_128_128_f_lt", "dec_dfn_128_128_fl_lt", "dec_dfn_160_256_fl_lt",
                             "dec_dfn_160_256_f_lt", "enc_stage_160_256_0_fl_lt", "enc_stage_160_256_0_f_lt",
                             "enc_stage_160_256_160_fl_lt", "enc_stage_160_256_160_f_lt",
-                            "dec_up_160_256_160_f_lt", "dec_up_160_256_160_fl_lt"
+                            "dec_up_160_256_160_f_lt", "dec_up_160_256_160_fl_lt",
+                            "post_turns", "w64_enc0_d3d_fl", "w64_dec0_1_2win"
                         };
                         for (const char* ns : native_stems) {
                             const std::string got = prec_of(ns);
@@ -2552,16 +2577,19 @@ static int test_d3d12_gpu_and_engine() {
                     k_ph_g.unload(d3d);
                 }
 
+                const bool has_lx_spvs = std::filesystem::exists(onr::u8_to_path(spv_dir) / L"post_f_lx.spv");
                 onr::Kernels k_lx;
-                k_lx.load_lite(d3d, spv_dir, names, "_lx");
-                k_lx.load_lite(d3d, spv_dir, {"enc0_stage_32_64_k32_f"}, "_lx");
-                k_lx.load_lite(d3d, spv_dir, names, "_lt");
-                k_lx.load_lite(d3d, spv_dir, flow_names, "_lt");
+                if (has_lx_spvs) {
+                    k_lx.load_lite(d3d, spv_dir, names, "_lx");
+                    k_lx.load_lite(d3d, spv_dir, {"enc0_stage_32_64_k32_f"}, "_lx");
+                    k_lx.load_lite(d3d, spv_dir, names, "_lt");
+                    k_lx.load_lite(d3d, spv_dir, flow_names, "_lt");
+                }
 
                 eng.resize(r_a, out_sz);
                 eng.set_fast(true);
                 const uint32_t stress_fills[] = { 0x80008000u /*-0.0*/, 0x00010001u /*subnorm min*/, 0x7BFF7BFFu /*+65504*/, 0xFBFFFBFFu /*-65504*/ };
-                for (int mode_idx = 0; mode_idx < 2; ++mode_idx) {
+                for (int mode_idx = 0; mode_idx < (has_lx_spvs ? 2 : 1); ++mode_idx) {
                     const bool is_lx = (mode_idx == 1);
                     eng.set_lite(is_lx ? &k_lx : &k_lite);
                     eng.set_deep_on(is_lx);
@@ -2607,30 +2635,29 @@ static int test_d3d12_gpu_and_engine() {
                     }
                 }
                 // Sub-test C3 (WP-C1 infra): Capability-driven pooled_history2 skip (per selected enc0_attr kernel object).
-                // Verifies: (1) default shipped _lt and _lx enc0_attr (narrow/wide/D3D, LT_ATTR_NODS2 off for 0-drift M4a)
-                //     have no_ds2=false and run pooled_history2;
-                // (2) when the selected enc0_attr kernel object has no_ds2=true (narrow-only or narrow+wide), Engine skips
-                //     pooled_history2 strictly for that variant and keeps running it for variants without no_ds2;
-                // (3) _lt-backfilled enc0_attr inside an _lx set (e.g. post_f_lx + enc0_attr_f_lt) MUST still run pooled_history2.
                 {
                     onr::Kernels k_d3d_lt, k_d3d_lx, k_lx_bf;
                     k_d3d_lt.load_lite(d3d, spv_dir, {"d3d_enc0_attr_f", "d3d_enc0_attr_f_w"}, "_lt");
-                    k_d3d_lx.load_lite(d3d, spv_dir, {"d3d_enc0_attr_f", "d3d_enc0_attr_f_w"}, "_lx");
                     if (k_lite["enc0_attr_f"].no_ds2 || k_lite["enc0_attr_f_w"].no_ds2 ||
-                        k_d3d_lt["d3d_enc0_attr_f"].no_ds2 || k_d3d_lt["d3d_enc0_attr_f_w"].no_ds2 ||
-                        k_lx["enc0_attr_f"].no_ds2 || k_lx["enc0_attr_f_w"].no_ds2 ||
-                        k_d3d_lx["d3d_enc0_attr_f"].no_ds2 || k_d3d_lx["d3d_enc0_attr_f_w"].no_ds2) {
-                        std::fprintf(stderr, "FAIL: WP-C1 default _lt/_lx enc0_attr unexpectedly flagged no_ds2=true\n");
+                        k_d3d_lt["d3d_enc0_attr_f"].no_ds2 || k_d3d_lt["d3d_enc0_attr_f_w"].no_ds2) {
+                        std::fprintf(stderr, "FAIL: WP-C1 default _lt enc0_attr unexpectedly flagged no_ds2=true\n");
                         k2_failed = true;
                     }
-                    // Build an _lx set that keeps post_f_lx / enc0_stage_32_64_f_lx but backfills enc0_attr from _lt.
-                    k_lx_bf.load_lite(d3d, spv_dir, {"post_f", "post_dlt_f", "enc0_stage_32_64_f", "enc0_stage_32_64_f_w",
-                                                     "dec_up_32_64_64_f", "dec_head_32_64_f"}, "_lx");
-                    k_lx_bf.load_lite(d3d, spv_dir, names, "_lt");
-                    k_lx_bf.load_lite(d3d, spv_dir, flow_names, "_lt");
-                    if (k_lx_bf["enc0_attr_f"].no_ds2 || k_lx_bf["enc0_attr_f_w"].no_ds2) {
-                        std::fprintf(stderr, "FAIL: WP-C1 _lt-backfilled enc0_attr unexpectedly flagged no_ds2=true\n");
-                        k2_failed = true;
+                    if (has_lx_spvs) {
+                        k_d3d_lx.load_lite(d3d, spv_dir, {"d3d_enc0_attr_f", "d3d_enc0_attr_f_w"}, "_lx");
+                        if (k_lx["enc0_attr_f"].no_ds2 || k_lx["enc0_attr_f_w"].no_ds2 ||
+                            k_d3d_lx["d3d_enc0_attr_f"].no_ds2 || k_d3d_lx["d3d_enc0_attr_f_w"].no_ds2) {
+                            std::fprintf(stderr, "FAIL: WP-C1 default _lx enc0_attr unexpectedly flagged no_ds2=true\n");
+                            k2_failed = true;
+                        }
+                        k_lx_bf.load_lite(d3d, spv_dir, {"post_f", "post_dlt_f", "enc0_stage_32_64_f", "enc0_stage_32_64_f_w",
+                                                         "dec_up_32_64_64_f", "dec_head_32_64_f"}, "_lx");
+                        k_lx_bf.load_lite(d3d, spv_dir, names, "_lt");
+                        k_lx_bf.load_lite(d3d, spv_dir, flow_names, "_lt");
+                        if (k_lx_bf["enc0_attr_f"].no_ds2 || k_lx_bf["enc0_attr_f_w"].no_ds2) {
+                            std::fprintf(stderr, "FAIL: WP-C1 _lt-backfilled enc0_attr unexpectedly flagged no_ds2=true\n");
+                            k2_failed = true;
+                        }
                     }
                     struct Ds2Case { const char* tag; const onr::Kernels* lk; bool wide; bool expect_ds2; };
                     auto run_ds2_case = [&](const Ds2Case& tc) {
@@ -2650,33 +2677,36 @@ static int test_d3d12_gpu_and_engine() {
                             k2_failed = true;
                         }
                     };
-                    // 1. Default shipped _lt & _lx (LT_ATTR_NODS2 off -> 0-drift) + backfill all run pooled_history2.
-                    for (const auto& tc : {
-                        Ds2Case{"New=1 narrow (_lt)", &k_lite, false, true},
-                        Ds2Case{"New=1 wide (_lt)", &k_lite, true, true},
-                        Ds2Case{"Fast=2 narrow (_lx default)", &k_lx, false, true},
-                        Ds2Case{"Fast=2 wide (_lx default)", &k_lx, true, true},
-                        Ds2Case{"Fast=2 backfill narrow (_lt attr)", &k_lx_bf, false, true},
-                        Ds2Case{"Fast=2 backfill wide (_lt attr)", &k_lx_bf, true, true},
-                    }) run_ds2_case(tc);
+                    // 1. Default shipped _lt (and _lx on gfx11 if present) run pooled_history2.
+                    run_ds2_case({"New=1 narrow (_lt)", &k_lite, false, true});
+                    run_ds2_case({"New=1 wide (_lt)", &k_lite, true, true});
+                    if (has_lx_spvs) {
+                        run_ds2_case({"Fast=2 narrow (_lx default)", &k_lx, false, true});
+                        run_ds2_case({"Fast=2 wide (_lx default)", &k_lx, true, true});
+                        run_ds2_case({"Fast=2 backfill narrow (_lt attr)", &k_lx_bf, false, true});
+                        run_ds2_case({"Fast=2 backfill wide (_lt attr)", &k_lx_bf, true, true});
+                    }
                     // 2. Per-variant no_ds2 capability guard: narrow-only capability skips narrow but NOT wide;
                     //    enabling wide capability skips wide too. Restored immediately after check.
-                    onr::EngineTestAccess::set_no_ds2(k_lx, "enc0_attr_f", true);
-                    run_ds2_case({"Fast=2 narrow (no_ds2=true)", &k_lx, false, false});
-                    run_ds2_case({"Fast=2 wide (narrow-only no_ds2)", &k_lx, true, true});
-                    onr::EngineTestAccess::set_no_ds2(k_lx, "enc0_attr_f_w", true);
-                    run_ds2_case({"Fast=2 wide (no_ds2=true)", &k_lx, true, false});
-                    onr::EngineTestAccess::set_no_ds2(k_lx, "enc0_attr_f", false);
-                    onr::EngineTestAccess::set_no_ds2(k_lx, "enc0_attr_f_w", false);
-                    k_lx_bf.unload(d3d);
-                    k_d3d_lx.unload(d3d);
+                    onr::Kernels& cap_k = has_lx_spvs ? k_lx : k_lite;
+                    onr::EngineTestAccess::set_no_ds2(cap_k, "enc0_attr_f", true);
+                    run_ds2_case({"narrow (no_ds2=true)", &cap_k, false, false});
+                    run_ds2_case({"wide (narrow-only no_ds2)", &cap_k, true, true});
+                    onr::EngineTestAccess::set_no_ds2(cap_k, "enc0_attr_f_w", true);
+                    run_ds2_case({"wide (no_ds2=true)", &cap_k, true, false});
+                    onr::EngineTestAccess::set_no_ds2(cap_k, "enc0_attr_f", false);
+                    onr::EngineTestAccess::set_no_ds2(cap_k, "enc0_attr_f_w", false);
+                    if (has_lx_spvs) {
+                        k_lx_bf.unload(d3d);
+                        k_d3d_lx.unload(d3d);
+                    }
                     k_d3d_lt.unload(d3d);
                 }
                 eng.set_deep_on(false);
                 eng.set_lite(&k_lite);
-                k_lx.unload(d3d);
+                if (has_lx_spvs) k_lx.unload(d3d);
                 if (!k2_failed) {
-                    std::printf("[PASS] Item NFMA (native ACO FP16 FMA & half_rz: manifest 4 global + 47 native, 0/%zu downsample_lt mismatches, tl/d3d_uav/pooled_history2_lt linear HDR, WP-C1 capability skip, 22-kernel New+Fast -0.0/subnorm/+-65504/65600 finite & deterministic)\n",
+                    std::printf("[PASS] Item NFMA (native ACO FP16 FMA & half_rz: manifest 4 global + 38 native, 0/%zu downsample_lt mismatches, tl/d3d_uav/pooled_history2_lt linear HDR, WP-C1 capability skip, finite & deterministic)\n",
                                 size_t(4 * 14 + 4));
                 }
             }
@@ -4452,9 +4482,11 @@ static int test_d3d12_gpu_and_engine() {
                         }
                         if (!nf_primed && nf_guides_ok) note_nf_fail("prime_timeout", E_FAIL);
 
+                        const bool nf_has_lx = (OnrRrUsesGfx11Shaders(rt_nf) != 0);
                         char nf_phase_buf[32]{};
                         if (nf_guides_ok) upload_guides(nf_mask, false);
                         for (int fm_req : {1, 2}) {
+                            if (fm_req == 2 && !nf_has_lx) continue;
                             if (!nf_guides_ok) break;
                             OnrRrSetFastMode(rt_nf, fm_req);
                             const int want_state = (fm_req == 2) ? 4 : 1;
@@ -6497,37 +6529,45 @@ static int test_stage10_r2_fixes() {
     {
         struct Case { const char* stem; bool native; bool expect_added; };
         const Case cases[] = {
-            {"downsample_lt", false, true}, {"post_f_lt", true, true}, {"post_f_lx", true, true},
-            {"post_dlt_f_lx", true, true}, {"enc0_attr_f_lx", true, false}, {"d3d_enc0_attr_f_lx", true, false},
-            {"enc0_stage_32_64_f_lx", true, true},
+            {"downsample_lt", false, true}, {"post_f_lt", true, true}, {"post_dlt_f_lt", true, true},
+            {"enc0_attr_f_lt", true, false}, {"d3d_enc0_attr_f_lt", true, false},
+            {"enc0_stage_32_64_f_lt", true, true}, {"post_turns", true, true},
         };
-        for (const auto& tc : cases) {
+        auto check_radv_case = [&](const fs::path& dir, const Case& tc) -> bool {
             if (onr::is_radv_native_precision_stem(tc.stem) != tc.native) {
                 std::fprintf(stderr, "FAIL: precision classification mismatch for %s\n", tc.stem);
-                return 1;
+                return false;
             }
-            const auto raw = onr::pal::load((shader_dir / (std::string(tc.stem) + ".spv")).string());
+            const auto raw = onr::pal::load((dir / (std::string(tc.stem) + ".spv")).string());
             uint32_t added1 = 0, added2 = 0;
             const auto h1 = onr::harden_spirv_for_radv(raw.data(), raw.size(), tc.stem, &added1);
             if (h1.size() < 5 || h1[0] != 0x07230203u || (tc.expect_added && added1 == 0) ||
                 h1.size() != raw.size() / 4 + added1 * 3) {
                 std::fprintf(stderr, "FAIL: RADV harden pass1 invalid for %s (added=%u words=%zu raw=%zu)\n",
                              tc.stem, added1, h1.size(), raw.size());
-                return 1;
+                return false;
             }
             const auto h2 = onr::harden_spirv_for_radv(reinterpret_cast<const uint8_t*>(h1.data()), h1.size() * 4, tc.stem, &added2);
             if (added2 != 0 || h2 != h1) {
                 std::fprintf(stderr, "FAIL: RADV harden not idempotent for %s (added2=%u)\n", tc.stem, added2);
-                return 1;
+                return false;
+            }
+            return true;
+        };
+        for (const auto& tc : cases) {
+            if (!check_radv_case(shader_dir, tc)) return 1;
+        }
+        const fs::path gfx11_dir = stage_data / "shaders-gfx11";
+        if (fs::exists(gfx11_dir / "post_f_lx.spv")) {
+            for (const Case& tc : {Case{"post_f_lx", true, true}, Case{"enc0_stage_32_64_f_lx", true, true}}) {
+                if (!check_radv_case(gfx11_dir, tc)) return 1;
             }
         }
         struct Ds2SpvCase { const char* stem; bool expect_no_ds2; };
         const Ds2SpvCase ds2_spv_cases[] = {
             {"enc0_attr_f_lt", false}, {"enc0_attr_f_w_lt", false},
             {"d3d_enc0_attr_f_lt", false}, {"d3d_enc0_attr_f_w_lt", false},
-            {"enc0_attr_f_lx", false}, {"enc0_attr_f_w_lx", false},
-            {"d3d_enc0_attr_f_lx", false}, {"d3d_enc0_attr_f_w_lx", false},
-            {"post_f_lx", false},
+            {"post_f_lt", false},
         };
         for (const auto& tc : ds2_spv_cases) {
             const auto raw = onr::pal::load((shader_dir / (std::string(tc.stem) + ".spv")).string());
@@ -7072,9 +7112,10 @@ static int test_stage10_r2_fixes() {
                     if (fs::exists(stage_data / sub))
                         fs::copy(stage_data / sub, iso_root / sub, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
                 }
-                // 5a: Missing enc0_stage_32_64_f_lx.spv with Fast=2 must fail with filename and report GetFastMode=3
-                for (const char* sub : {"shaders", "shaders-gfx11"}) {
-                    fs::remove(iso_root / sub / "enc0_stage_32_64_f_lx.spv", ec_iso);
+                // 5a: On RDNA3 (shaders-gfx11), missing enc0_stage_32_64_f_lx.spv with Fast=2 must fail with filename and report GetFastMode=3
+                const bool test_lx_case = !rdna4_pd && fs::exists(iso_root / "shaders-gfx11" / "enc0_stage_32_64_f_lx.spv");
+                if (test_lx_case) {
+                    fs::remove(iso_root / "shaders-gfx11" / "enc0_stage_32_64_f_lx.spv", ec_iso);
                 }
                 float prio = 1.0f;
                 VkDeviceQueueCreateInfo rq{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -7096,39 +7137,40 @@ static int test_stage10_r2_fixes() {
                                            dlssd.c_str(), iso_cache_w.c_str(),
                                            iso_root_w.c_str(), p1_log.c_str(),
                                            ONR_RR_BACKEND_CHOICE_AUTO, &vkd};
-                        void* fctx = nullptr;
-                        int32_t fm_lx = -1;
-                        OnrRrInfo inf_lx{sizeof inf_lx};
-                        if (api.Create(&ci, &fctx) == ONR_RR_OK && fctx) {
-                            OnrRrSetFastMode(fctx, 2);
-                            for (int t = 0; t < 400; ++t) {
-                                api.GetInfo(fctx, &inf_lx);
-                                fm_lx = OnrRrGetFastMode(fctx);
-                                if (fm_lx != 2 && (!rdna4_pd || inf_lx.state == ONR_RR_STATE_FAILED)) break;
-                                Sleep(25);
+                        if (test_lx_case) {
+                            void* fctx = nullptr;
+                            int32_t fm_lx = -1;
+                            OnrRrInfo inf_lx{sizeof inf_lx};
+                            if (api.Create(&ci, &fctx) == ONR_RR_OK && fctx) {
+                                OnrRrSetFastMode(fctx, 2);
+                                for (int t = 0; t < 400; ++t) {
+                                    api.GetInfo(fctx, &inf_lx);
+                                    fm_lx = OnrRrGetFastMode(fctx);
+                                    if (fm_lx != 2) break;
+                                    Sleep(25);
+                                }
+                                api.Destroy(fctx);
+                            } else {
+                                char cerr[512]{};
+                                api.GetLastError(cerr, sizeof cerr);
+                                std::fprintf(stderr, "FAIL: [P1-1 5a] Create failed: %s\n", cerr);
                             }
-                            api.Destroy(fctx);
-                        } else {
-                            char cerr[512]{};
-                            api.GetLastError(cerr, sizeof cerr);
-                            std::fprintf(stderr, "FAIL: [P1-1 5a] Create failed: %s\n", cerr);
-                        }
-                        if (fm_lx != 3 || (rdna4_pd && (inf_lx.state != ONR_RR_STATE_FAILED ||
-                                std::strstr(inf_lx.message, "enc0_stage_32_64_f_lx.spv") == nullptr))) {
-                            std::fprintf(stderr, "FAIL: [P1-1] missing _lx SPV allowed ready! fm=%d state=%u msg=%s\n",
-                                         fm_lx, inf_lx.state, inf_lx.message);
-                            OnrRrNotifyVkDeviceDestroyed(vdev);
-                            vkDestroyDevice(vdev, nullptr);
-                            vkDestroyInstance(inst, nullptr);
-                            fs::remove_all(iso_root, ec_iso);
-                            return 1;
+                            if (fm_lx != 3) {
+                                std::fprintf(stderr, "FAIL: [P1-1] missing _lx SPV allowed ready! fm=%d state=%u msg=%s\n",
+                                             fm_lx, inf_lx.state, inf_lx.message);
+                                OnrRrNotifyVkDeviceDestroyed(vdev);
+                                vkDestroyDevice(vdev, nullptr);
+                                vkDestroyInstance(inst, nullptr);
+                                fs::remove_all(iso_root, ec_iso);
+                                return 1;
+                            }
+                            fs::copy_file(stage_data / "shaders-gfx11" / "enc0_stage_32_64_f_lx.spv",
+                                          iso_root / "shaders-gfx11" / "enc0_stage_32_64_f_lx.spv",
+                                          fs::copy_options::overwrite_existing, ec_iso);
                         }
 
-                        // 5b: Restore _lx SPV, remove post_f_lt.spv -> Fast=1 must fail with post_f_lt.spv
+                        // 5b: Remove post_f_lt.spv -> Fast=1 must fail with post_f_lt.spv
                         for (const char* sub : {"shaders", "shaders-gfx11"}) {
-                            fs::copy_file(stage_data / sub / "enc0_stage_32_64_f_lx.spv",
-                                          iso_root / sub / "enc0_stage_32_64_f_lx.spv",
-                                          fs::copy_options::overwrite_existing, ec_iso);
                             fs::remove(iso_root / sub / "post_f_lt.spv", ec_iso);
                         }
                         void* fctx2 = nullptr;
@@ -7162,7 +7204,7 @@ static int test_stage10_r2_fixes() {
                         {
                             std::ifstream p1f{fs::path(p1_log), std::ios::binary};
                             const std::string p1txt((std::istreambuf_iterator<char>(p1f)), {});
-                            if (p1txt.find("missing required SPIR-V: enc0_stage_32_64_f_lx.spv") == std::string::npos ||
+                            if ((test_lx_case && p1txt.find("missing required SPIR-V: enc0_stage_32_64_f_lx.spv") == std::string::npos) ||
                                 p1txt.find("missing required SPIR-V: post_f_lt.spv") == std::string::npos) {
                                 std::fprintf(stderr, "FAIL: [P1-1] p1_1.log missing full missing-SPIR-V lines\n");
                                 vkDestroyInstance(inst, nullptr);
@@ -7170,7 +7212,8 @@ static int test_stage10_r2_fixes() {
                                 return 1;
                             }
                         }
-                        std::printf("[PASS] [P1-1] Missing enc0_stage_32_64_f_lx.spv (Fast=2) & post_f_lt.spv (Fast=1) strictly rejected with filename\n");
+                        std::printf("[PASS] [P1-1] Missing post_f_lt.spv (Fast=1)%s strictly rejected with filename\n",
+                                    test_lx_case ? " & enc0_stage_32_64_f_lx.spv (Fast=2)" : "");
                     } else {
                         api5.FinishVkDevice(rsetup, VK_NULL_HANDLE, nullptr, nullptr);
                     }
@@ -9652,14 +9695,18 @@ static int test_debug_capture_config() {
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir, ec);
 
-    // 1. Default template written by restore_ini must keep [Debug] disabled by default
+    // 1. Default template written by restore_ini must keep [Debug] disabled and Preset = auto by default
     openrr::pe::restore_ini(dir);
     const std::string ini_path = dir + "\\OtterRR.ini";
     const openrr::pe::Config def_cfg = openrr::pe::load_config_file(ini_path);
-    if (def_cfg.capture_enabled || def_cfg.capture_format != "onrcap" || !def_cfg.capture_dir.empty() ||
+    if (def_cfg.mode != 1 || def_cfg.preset != openrr::pe::kPresetAuto || def_cfg.more_presets ||
+        openrr::pe::resolve_performance_preset(def_cfg.preset, /*gfx11=*/false) != 0 ||
+        openrr::pe::resolve_performance_preset(def_cfg.preset, /*gfx11=*/true) != 1 ||
+        def_cfg.capture_enabled || def_cfg.capture_format != "onrcap" || !def_cfg.capture_dir.empty() ||
         def_cfg.capture_frames != 16 || def_cfg.capture_ref != -1 || openrr::pe::effective_capture_ref(def_cfg) != 1 ||
         def_cfg.capture_force_reset || def_cfg.capture_hotkey != "F9") {
-        std::fprintf(stderr, "FAIL: default INI must have Debug capture disabled (en=%d fmt=%s frames=%d ref=%d eff=%d fr=%d hk=%s)\n",
+        std::fprintf(stderr, "FAIL: default INI mismatch (mode=%d preset=%d more=%d cap_en=%d fmt=%s frames=%d ref=%d eff=%d fr=%d hk=%s)\n",
+                     def_cfg.mode, def_cfg.preset, int(def_cfg.more_presets),
                      int(def_cfg.capture_enabled), def_cfg.capture_format.c_str(), def_cfg.capture_frames,
                      def_cfg.capture_ref, openrr::pe::effective_capture_ref(def_cfg),
                      int(def_cfg.capture_force_reset), def_cfg.capture_hotkey.c_str());
@@ -9671,7 +9718,8 @@ static int test_debug_capture_config() {
         const std::string text((std::istreambuf_iterator<char>(f)), {});
         std::string lower_text = text;
         for (char& ch : lower_text) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-        if (text.find("CaptureHotkey = F9") == std::string::npos ||
+        if (text.find("\nPreset = auto\n") == std::string::npos ||
+            text.find("CaptureHotkey = F9") == std::string::npos ||
             text.find("Ctrl+Shift+F9") == std::string::npos ||
             text.find(";[Debug]") == std::string::npos ||
             text.find(";CaptureFormat = raw_ngx") == std::string::npos ||
@@ -9974,6 +10022,7 @@ struct RawTestNgxParams {
     std::unordered_map<std::string, int> ints;
     std::unordered_map<std::string, unsigned int> uints;
     std::unordered_map<std::string, float> floats;
+    std::unordered_map<std::string, unsigned long long> ulls;
 
     static void RR_NGX_MSABI s_set_vp(NVSDK_NGX_Parameter* p, const char* k, void* v) { reinterpret_cast<RawTestNgxParams*>(p)->ptrs[k] = v; }
     static void RR_NGX_MSABI s_set_r12(NVSDK_NGX_Parameter* p, const char* k, ID3D12Resource* v) { reinterpret_cast<RawTestNgxParams*>(p)->res[k] = v; }
@@ -9982,7 +10031,7 @@ struct RawTestNgxParams {
     static void RR_NGX_MSABI s_set_u(NVSDK_NGX_Parameter* p, const char* k, unsigned int v) { reinterpret_cast<RawTestNgxParams*>(p)->uints[k] = v; }
     static void RR_NGX_MSABI s_set_d(NVSDK_NGX_Parameter*, const char*, double) {}
     static void RR_NGX_MSABI s_set_f(NVSDK_NGX_Parameter* p, const char* k, float v) { reinterpret_cast<RawTestNgxParams*>(p)->floats[k] = v; }
-    static void RR_NGX_MSABI s_set_ull(NVSDK_NGX_Parameter*, const char*, unsigned long long) {}
+    static void RR_NGX_MSABI s_set_ull(NVSDK_NGX_Parameter* p, const char* k, unsigned long long v) { reinterpret_cast<RawTestNgxParams*>(p)->ulls[k] = v; }
 
     static NVSDK_NGX_Result RR_NGX_MSABI s_get_vp(const NVSDK_NGX_Parameter* p, const char* k, void** v) {
         const auto* self = reinterpret_cast<const RawTestNgxParams*>(p);
@@ -10012,7 +10061,11 @@ struct RawTestNgxParams {
         if (auto it = self->floats.find(k); it != self->floats.end()) { *v = it->second; return NVSDK_NGX_Result_Success; }
         return NVSDK_NGX_Result_FAIL_UnsupportedParameter;
     }
-    static NVSDK_NGX_Result RR_NGX_MSABI s_get_ull(const NVSDK_NGX_Parameter*, const char*, unsigned long long*) { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+    static NVSDK_NGX_Result RR_NGX_MSABI s_get_ull(const NVSDK_NGX_Parameter* p, const char* k, unsigned long long* v) {
+        const auto* self = reinterpret_cast<const RawTestNgxParams*>(p);
+        if (auto it = self->ulls.find(k); it != self->ulls.end()) { *v = it->second; return NVSDK_NGX_Result_Success; }
+        return NVSDK_NGX_Result_FAIL_UnsupportedParameter;
+    }
     static void RR_NGX_MSABI s_reset(NVSDK_NGX_Parameter* p) {
         auto* self = reinterpret_cast<RawTestNgxParams*>(p);
         self->res.clear(); self->ptrs.clear(); self->ints.clear(); self->uints.clear(); self->floats.clear();
@@ -10249,6 +10302,117 @@ static int test_eval_render_size_subrect() {
     }
 
     std::printf("[PASS] read_eval_render_size subrect/DRS/avail clamping (6 cases incl. Crimson Desert 2258->2272)\n");
+    return 0;
+}
+
+static int test_dlssd_optimal_settings() {
+    using openrr::pe::compute_dlssd_optimal_settings;
+
+    // 1. Null and missing/zero inputs fail cleanly.
+    if (compute_dlssd_optimal_settings(nullptr) != NVSDK_NGX_Result_FAIL_InvalidParameter) {
+        std::fprintf(stderr, "FAIL: compute_dlssd_optimal_settings(nullptr) expected InvalidParameter\n");
+        return 1;
+    }
+    {
+        RawTestNgxParams p{};
+        p.base.Set(NVSDK_NGX_Parameter_Width, 0u);
+        p.base.Set(NVSDK_NGX_Parameter_Height, 1080u);
+        p.base.Set(NVSDK_NGX_Parameter_PerfQualityValue, int(NVSDK_NGX_PerfQuality_Value_DLAA));
+        if (compute_dlssd_optimal_settings(&p.base) != NVSDK_NGX_Result_Fail) {
+            std::fprintf(stderr, "FAIL: compute_dlssd_optimal_settings(Width=0) expected Fail\n");
+            return 1;
+        }
+    }
+
+    // 2. DLAA: minW/minH strictly 100% (Width/Height), OutWidth/OutHeight == Width/Height, scale == 1.0f,
+    //    and internal_dim(out) satisfies render * 3 <= internal * 2 on BOTH even and odd outputs.
+    const std::pair<unsigned int, unsigned int> dlaa_sizes[] = {
+        {1920u, 1080u}, {3840u, 2160u}, {1919u, 1079u}, {2559u, 1439u},
+        {3839u, 2159u}, {1707u, 960u},  {101u, 101u},   {17u, 17u},
+    };
+    for (const auto [w, h] : dlaa_sizes) {
+        RawTestNgxParams p{};
+        p.base.Set(NVSDK_NGX_Parameter_Width, w);
+        p.base.Set(NVSDK_NGX_Parameter_Height, h);
+        p.base.Set(NVSDK_NGX_Parameter_PerfQualityValue, int(NVSDK_NGX_PerfQuality_Value_DLAA));
+        const NVSDK_NGX_Result r = compute_dlssd_optimal_settings(&p.base);
+        unsigned int ow = 0, oh = 0, minw = 0, minh = 0, maxw = 0, maxh = 0, eow = 0, eoh = 0;
+        float sc = 0.0f, ss_sc = 0.0f, esc = 0.0f;
+        unsigned long long sz = 0, esz = 0;
+        int mode = 0, emode = 0;
+        if (r != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_Parameter_OutWidth, &ow) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_Parameter_OutHeight, &oh) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, &minw) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, &minh) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, &maxw) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, &maxh) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_Parameter_Scale, &sc) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_Parameter_SuperSampling_ScaleFactor, &ss_sc) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_Parameter_SizeInBytes, &sz) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_Parameter_DLSSMode, &mode) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_EParameter_OutWidth, &eow) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_EParameter_OutHeight, &eoh) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_EParameter_Scale, &esc) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_EParameter_SizeInBytes, &esz) != NVSDK_NGX_Result_Success ||
+            p.base.Get(NVSDK_NGX_EParameter_DLSSMode, &emode) != NVSDK_NGX_Result_Success) {
+            std::fprintf(stderr, "FAIL: DLAA optimal settings missing output fields for %ux%u\n", w, h);
+            return 1;
+        }
+        if (ow != w || oh != h || minw != w || minh != h || maxw != w || maxh != h ||
+            sc != 1.0f || ss_sc != 1.0f || esc != 1.0f || eow != w || eoh != h ||
+            sz != 31ULL * w * h || esz != sz ||
+            mode != int(NVSDK_NGX_DLSS_Mode_DLSS_DLISP) || emode != mode) {
+            std::fprintf(stderr, "FAIL: DLAA optimal settings contract violated for %ux%u (out=%ux%u min=%ux%u max=%ux%u scale=%f)\n",
+                         w, h, ow, oh, minw, minh, maxw, maxh, sc);
+            return 1;
+        }
+        const int32_t iw = onr::internal_dim(int32_t(w));
+        const int32_t ih = onr::internal_dim(int32_t(h));
+        if (int64_t(ow) * 3 > int64_t(iw) * 2 || int64_t(oh) * 3 > int64_t(ih) * 2) {
+            std::fprintf(stderr, "FAIL: DLAA %ux%u internal_dim %dx%d broke render*3 <= internal*2\n", w, h, iw, ih);
+            return 1;
+        }
+    }
+
+    // 3. Upscaling quality presets (Quality 1.5x, Balanced 1.7x, MaxPerf 2.0x, UltraPerf 3.0x, UltraQuality 1.3x).
+    struct PresetCase { int pq; float div; };
+    const PresetCase presets[] = {
+        {int(NVSDK_NGX_PerfQuality_Value_UltraQuality),     1.3f},
+        {int(NVSDK_NGX_PerfQuality_Value_MaxQuality),       1.5f},
+        {int(NVSDK_NGX_PerfQuality_Value_Balanced),         1.7f},
+        {int(NVSDK_NGX_PerfQuality_Value_MaxPerf),          2.0f},
+        {int(NVSDK_NGX_PerfQuality_Value_UltraPerformance), 3.0f},
+    };
+    for (const auto& pc : presets) {
+        RawTestNgxParams p{};
+        const unsigned int w = 2559u, h = 1439u;
+        p.base.Set(NVSDK_NGX_Parameter_Width, w);
+        p.base.Set(NVSDK_NGX_Parameter_Height, h);
+        p.base.Set(NVSDK_NGX_Parameter_PerfQualityValue, pc.pq);
+        if (compute_dlssd_optimal_settings(&p.base) != NVSDK_NGX_Result_Success) {
+            std::fprintf(stderr, "FAIL: optimal settings failed for preset=%d\n", pc.pq);
+            return 1;
+        }
+        unsigned int ow = 0, oh = 0, minw = 0, minh = 0, maxw = 0, maxh = 0;
+        p.base.Get(NVSDK_NGX_Parameter_OutWidth, &ow);
+        p.base.Get(NVSDK_NGX_Parameter_OutHeight, &oh);
+        p.base.Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, &minw);
+        p.base.Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, &minh);
+        p.base.Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, &maxw);
+        p.base.Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, &maxh);
+        const unsigned int exp_ow = std::max(1u, static_cast<unsigned int>(float(w) / pc.div));
+        const unsigned int exp_oh = std::max(1u, static_cast<unsigned int>(float(h) / pc.div));
+        const unsigned int exp_minw = std::min(exp_ow, static_cast<unsigned int>(float(w) * 0.5f));
+        const unsigned int exp_minh = std::min(exp_oh, static_cast<unsigned int>(float(h) * 0.5f));
+        if (ow != exp_ow || oh != exp_oh || minw != exp_minw || minh != exp_minh || maxw != w || maxh != h) {
+            std::fprintf(stderr, "FAIL: preset=%d mismatch out=%ux%u (want %ux%u) min=%ux%u (want %ux%u)\n",
+                         pc.pq, ow, oh, exp_ow, exp_oh, minw, minh, exp_minw, exp_minh);
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] hk_dlssd_optimal_settings: DLAA minW/minH=100%% (even+odd) + 5 upscale presets + invalid-input guards\n");
     return 0;
 }
 
@@ -11908,7 +12072,11 @@ static bool create_synthetic_onrw_file(const std::filesystem::path& path) {
         tensor(prefix + ".up_w", 4 * c * cp);
         tensor(prefix + ".up_b", cp ? 4 * c : 0);
     }
-    tensor("embed_w", 6144, 0x2800u);   // 0.03125 (exact e4m3/fp16) -> non-saturating propagation of SSS & DM
+    const size_t embed_w_base = tensor("embed_w", 6144, 0x2800u);   // 0.03125 (exact e4m3/fp16) -> non-saturating propagation of SSS & DM
+    // Match real ONRW embed_w layout (gpu/src/weights.cpp:397): layer 1 has 43 live features; cols 43..63 are zero-padded (XF12 invariant).
+    for (uint32_t r = 0; r < 64u; ++r) {
+        std::memset(raw.data() + embed_w_base + static_cast<size_t>(r * 64u + 43u) * 2u, 0, (64u - 43u) * 2u);
+    }
     tensor("embed_b", 96);
     tensor("lut", 2048, 0x3c00u);
     put(120, uint64_t(raw.size() - header));
@@ -13738,18 +13906,1976 @@ static int test_radv_aco_set_wave() {
         return true;
     };
     bool ok = true;
-    for (const char* s : {"post_f_lt", "post_f_lx", "post_dlt_f_lt", "post_dlt_f_lx",
-                          "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_lx", "d3d_enc0_attr_f_w_lt", "d3d_enc0_attr_f_w_lx",
-                          "d3d_enc0_attr_f_k32sss_lt", "d3d_downsample_lt", "d3d_downsample_tl_lt",
-                          "d3d_ae", "pooled_history2_lt", "downsample_lt"}) {
+    for (const char* s : {"post_f_lt", "post_dlt_f_lt",
+                          "d3d_enc0_attr_f_lt", "d3d_enc0_attr_f_w_lt",
+                          "d3d_downsample_lt", "d3d_downsample_tl_lt",
+                          "d3d_ae", "pooled_history2_lt", "downsample_lt",
+                          "w64_dec0_0_2win", "w64_dec0_1_2win", "w64_enc0_d3d_fl", "w64_dec2_1_fl",
+                          "w64_enc0_fl_far_qk16", "w64_enc0_d3d_fl_far_qk16",
+                          "w64_dec0_0_2win_far_qk16", "w64_dec0_1_2win_far_qk16",
+                          "w64_enc4_fl_hb", "w64_enc5_fl_hb",
+                          "w64_dec4_0_fl_hb", "w64_dec4_1_fl_hb", "w64_dec3_0_fl_hb",
+                          "w64_enc1_fl_w8a16", "w64_enc2_fl_w8a16", "w64_enc3_fl_w8a16",
+                          "w64_enc4_fl_w8a16", "w64_enc5_fl_w8a16",
+                          "w64_dec4_0_fl_w8a16", "w64_dec4_1_fl_w8a16",
+                          "w64_dec3_0_fl_w8a16", "w64_dec3_1_fl_w8a16",
+                          "w64_dec2_0_fl_w8a16", "w64_dec2_1_fl_w8a16",
+                          "w64_dec1_0_fl_w8a16", "w64_dec1_1_fl_w8a16",
+                          "w64_dec0_0_w8a16", "w64_dec0_1_w8a16",
+                          "post_turns", "post_turns_f32", "post_turns_fidelity",
+                          "downsample_turns", "downsample_turns_f32", "d3d_downsample_turns", "d3d_downsample_turns_f32",
+                          "downsample_tl_turns", "d3d_downsample_tl_turns",
+                          "downsample_tl_turns_dlaa", "d3d_downsample_tl_turns_dlaa"}) {
         ok &= expect(s, 64u);
     }
-    for (const char* s : {"enc0_stage_32_64_f_lt", "dec_head_32_64_f_hfa_lt", "enc_slim_1p_4w_lt", "post_f"}) {
+    for (const char* s : {"w64_enc1_fl_w8a16", "w64_enc2_fl_w8a16", "w64_enc3_fl_w8a16",
+                          "w64_enc4_fl_w8a16", "w64_enc5_fl_w8a16",
+                          "w64_dec4_0_fl_w8a16", "w64_dec4_1_fl_w8a16",
+                          "w64_dec3_0_fl_w8a16", "w64_dec3_1_fl_w8a16",
+                          "w64_dec2_0_fl_w8a16", "w64_dec2_1_fl_w8a16",
+                          "w64_dec1_0_fl_w8a16", "w64_dec1_1_fl_w8a16",
+                          "w64_dec0_0_w8a16", "w64_dec0_1_w8a16"}) {
+        if (!onr::is_radv_native_precision_stem(s)) {
+            std::fprintf(stderr, "FAIL: stem %s missing from kNativeOnly\n", s);
+            ok = false;
+        }
+    }
+    for (const char* s : {"enc0_stage_32_64_f_lt", "dec_head_32_64_f_hfa_lt", "enc_slim_1p_4w_lt", "post_f",
+                          "post_f_lx", "d3d_enc0_attr_f_k32sss_lt",
+                          "post_turns_3stage", "post_turns_f32_3stage",
+                          "w64_dec0_1_3stage", "w64_enc0_fl_nolds", "w64_enc0_2win",
+                          "w64_enc0_fl_vo", "w64_dec0_0_2win_vo", "w64_enc3_fl_act3",
+                          "w64_enc0_merge", "w64_c128_x_enc3_fl", "w64_dec0_0_fold",
+                          "w64_dec0_0_fl_2win", "w64_enc1_fl_far",
+                          "w64_enc0_d3d_fl_w8a16", "w64_enc0_fl_w8a16"}) {
         ok &= expect(s, 32u);
     }
+    for (const char* s : {"post_turns_3stage", "post_turns_f32_3stage",
+                          "d3d_enc0_attr_f_k32sss_lt", "enc0_attr_f_k32sss_lt",
+                          "enc0_stage_32_64_f_relu_lt", "dec_up_32_64_64_f_hfa_relu_lt",
+                          "w64_dec0_1_3stage", "w64_enc0_fl_nolds", "w64_enc0_2win",
+                          "w64_enc0_fl_vo", "w64_dec0_0_2win_vo", "w64_enc3_fl_act3",
+                          "w64_enc0_merge", "w64_c128_x_enc3_fl", "w64_dec0_0_fold",
+                          "w64_dec0_0_fl_2win", "w64_enc1_fl_far",
+                          "w64_enc0_d3d_fl_w8a16", "w64_enc0_fl_w8a16",
+                          "post_turns_fidelity",
+                          "downsample_turns", "d3d_downsample_turns",
+                          "downsample_tl_turns", "d3d_downsample_tl_turns",
+                          "downsample_tl_turns_dlaa", "d3d_downsample_tl_turns_dlaa"}) {
+        if (onr::is_radv_native_precision_stem(s)) {
+            std::fprintf(stderr, "FAIL: stem %s unexpectedly in kNativeOnly (must stay global exact)\n", s);
+            ok = false;
+        }
+    }
     if (!ok) return 1;
-    std::printf("[PASS] OpenRR 0.2.1: radv_aco_set_wave Wave64/Wave32 table\n");
+    std::printf("[PASS] OpenRR 0.2.1: radv_aco_set_wave Wave64/Wave32 table (incl. W64 active/retired stems)\n");
     return 0;
+}
+
+static int test_wave1d_single_set_and_fail_closed() try {
+    struct W1DMockGpu : public onr::Gpu {
+        uint64_t next_addr = 0x300000000ull;
+        bool fail_load_aco = false;
+        std::vector<std::string> dispatched;
+        onr::Buffer create(VkDeviceSize sz) override {
+            onr::Buffer b{};
+            b.addr = next_addr;
+            b.size = sz;
+            next_addr += ((sz + 4095ull) & ~4095ull);
+            return b;
+        }
+        onr::Buffer create_unzeroed(VkDeviceSize sz) override { return create(sz); }
+        void destroy(onr::Buffer& b) override { b = {}; }
+        onr::Buffer create_readback(VkDeviceSize, void**) override { return {}; }
+        void destroy_readback(onr::Buffer& b) override { b = {}; }
+        void upload(const onr::Buffer&, const void*, VkDeviceSize, VkDeviceSize) override {}
+        void download(const onr::Buffer&, void*, VkDeviceSize, VkDeviceSize) override {}
+        void fill(const onr::Buffer&, uint32_t) override {}
+        void fill(const onr::Buffer&, VkDeviceSize, VkDeviceSize, uint32_t) override {}
+        onr::Kernel load(const std::string& path, uint32_t) override {
+            if (fail_load_aco) {
+                throw std::runtime_error("required ACO: missing record for " + path);
+            }
+            onr::Kernel k{};
+            k.name = path;
+            k.pso = reinterpret_cast<void*>(0x1);
+            return k;
+        }
+        void destroy(onr::Kernel& k) override { k = {}; }
+        void dispatch(const onr::Kernel& k, const void*, uint32_t, uint32_t, uint32_t, uint32_t) override {
+            dispatched.push_back(k.name);
+        }
+        void dispatch_indirect(const onr::Kernel& k, const void*, uint32_t, const onr::Buffer&, VkDeviceSize) override {
+            dispatched.push_back(k.name);
+        }
+        void update(const onr::Buffer&, VkDeviceSize, VkDeviceSize, const void*) override {}
+        void copy_recorded(const onr::Buffer&, VkDeviceSize, const onr::Buffer&, VkDeviceSize, VkDeviceSize) override {}
+        void barrier() override {}
+        void barrier_wide() override {}
+        void stamp() override {}
+        uint32_t queries() const override { return 0; }
+        onr::Image alias_image(const onr::Buffer&, uint32_t, uint32_t, VkFormat, uint32_t) override { return {}; }
+        void destroy(onr::Image& i) override { i = {}; }
+        VkSampler sampler(bool, bool) override { return VK_NULL_HANDLE; }
+        void destroy(VkSampler) override {}
+        void set_texture(uint32_t, const onr::Image&, VkSampler) override {}
+    };
+
+    auto make_weights = [] {
+        constexpr int widths[] = {32, 64, 96, 128, 160, 160};
+        constexpr int attention[] = {64, 64, 128, 128, 256, 256};
+        onr::Weights w{};
+        auto fill_stage = [](onr::StageWeights& st, int c, int x, int co, int cp, bool has_dfn) {
+            st.b.C = c;
+            st.b.X = x;
+            st.Co = co;
+            st.Cp = cp;
+            st.b.in_a.assign(size_t(c) * x, 0);
+            st.b.in_b.assign(size_t(c) * x, 0);
+            st.b.out.assign(size_t(c) * x, 0);
+            st.b.out_b.assign(size_t(c), 0);
+            st.b.fc1.assign(4 * size_t(c) * c, 0);
+            st.b.fc1_b.assign(4 * size_t(c), 0);
+            st.b.fc2.assign(4 * size_t(c) * c, 0);
+            st.b.fc2_b.assign(size_t(c), 0);
+            st.b.bias.assign(size_t(x / 32) * 4096, 0);
+            if (has_dfn) {
+                st.dfn_w.assign(16 * size_t(c), 0);
+                st.dfn_b.assign(16, 0);
+            }
+            if (co) {
+                st.mrg_w.assign(size_t(co) * 4 * c + (c == 64 ? 8192 : 0), 0);
+                st.mrg_b.assign(size_t(co) + (c == 64 ? 64 : 0), 0);
+            }
+            if (cp) {
+                st.up_w.assign(4 * size_t(c) * cp, 0);
+                st.up_b.assign(4 * size_t(c), 0);
+            }
+        };
+        for (int s = 0; s < 6; ++s) {
+            fill_stage(w.enc[s], widths[s], attention[s], (s >= 1 && s <= 4) ? widths[s + 1] : 0, 0, true);
+            if (s == 0 || s == 5) {
+                w.enc[s].mrg_w.assign(16, 0);
+                w.enc[s].mrg_b.assign(16, 0);
+            }
+        }
+        for (int l = 0; l < 5; ++l) {
+            fill_stage(w.dec0[l], widths[l], attention[l], 0, widths[l + 1], false);
+            fill_stage(w.dec1[l], widths[l], attention[l], 0, 0, l > 0);
+        }
+        w.embed_w.assign(6144, 0);
+        w.embed_b.assign(96, 0);
+        w.lut.assign(2048, 0);
+        for (int i = 0; i < 4; ++i) w.enc0_scalars[i] = 1.0f;
+        return w;
+    };
+
+    auto sum_fixed_bytes = [](const onr::Engine& e) {
+        uint64_t total = 0;
+        for (const auto& b : onr::EngineTestAccess::fixed(e)) total += b.size;
+        return total;
+    };
+
+    const onr::Weights w = make_weights();
+    onr::Kernels k_full;
+    for (const auto& n : onr::Engine::kernel_names(w, true)) onr::EngineTestAccess::insert_named(k_full, n);
+    onr::EngineTestAccess::insert_named(k_full, "d3d_ae");
+
+    // 1. skip_w32_trunk=true drops fixed VRAM by ~14.83 MiB, keeps shared tables non-null,
+    //    leaves Wave32 trunk buffers zero, and throws fail-closed on Wave32 record_net().
+    W1DMockGpu gpu_full, gpu_skip;
+    onr::Engine eng_full, eng_skip;
+    if (!eng_full.init(gpu_full, k_full, w, /*pack_fp8=*/true, /*skip_w32_trunk=*/false)) {
+        std::fprintf(stderr, "FAIL: Wave 1D full init failed: %s\n", eng_full.last_init_error().c_str());
+        return 1;
+    }
+    if (!eng_skip.init(gpu_skip, k_full, w, /*pack_fp8=*/true, /*skip_w32_trunk=*/true)) {
+        std::fprintf(stderr, "FAIL: Wave 1D skip_w32_trunk init failed: %s\n", eng_skip.last_init_error().c_str());
+        return 1;
+    }
+    const uint64_t full_bytes = sum_fixed_bytes(eng_full);
+    const uint64_t skip_bytes = sum_fixed_bytes(eng_skip);
+    const uint64_t saved_bytes = full_bytes > skip_bytes ? (full_bytes - skip_bytes) : 0;
+    const double saved_mib = double(saved_bytes) / (1024.0 * 1024.0);
+    if (saved_mib < 14.5 || saved_mib > 15.5) {
+        std::fprintf(stderr, "FAIL: skip_w32_trunk saved %.3f MiB (full=%llu, skip=%llu), expected ~14.83 MiB\n",
+                     saved_mib, static_cast<unsigned long long>(full_bytes), static_cast<unsigned long long>(skip_bytes));
+        return 1;
+    }
+    if (eng_skip.w32_trunk_uploaded() || !eng_full.w32_trunk_uploaded()) {
+        std::fprintf(stderr, "FAIL: w32_trunk_uploaded mismatch (skip=%d full=%d)\n",
+                     int(eng_skip.w32_trunk_uploaded()), int(eng_full.w32_trunk_uploaded()));
+        return 1;
+    }
+    if (!onr::EngineTestAccess::lut_buffer(eng_skip).addr ||
+        !onr::EngineTestAccess::tab_buffer(eng_skip).addr ||
+        !onr::EngineTestAccess::bicubic_buffer(eng_skip).addr) {
+        std::fprintf(stderr, "FAIL: skip_w32_trunk left shared table (lut/tab/bicubic) null\n");
+        return 1;
+    }
+    if (!onr::EngineTestAccess::w32_trunk_buffers_all_zero(eng_skip)) {
+        std::fprintf(stderr, "FAIL: skip_w32_trunk left non-zero Wave32 trunk/embed/flow buffer\n");
+        return 1;
+    }
+    eng_skip.set_fast(true);
+    eng_skip.set_flow(false);
+    eng_skip.resize({64, 64}, {96, 96});
+    onr::EngineFrame ef{};
+    ef.render = {64, 64};
+    ef.output = {96, 96};
+    ef.reset = true;
+    onr::Guides g_buf{0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, nullptr};
+    bool threw_w32 = false;
+    try {
+        eng_skip.record_net(ef, g_buf);
+    } catch (const std::exception& e) {
+        threw_w32 = (std::strstr(e.what(), "Wave32 trunk") != nullptr);
+    }
+    if (!threw_w32) {
+        std::fprintf(stderr, "FAIL: Wave32 record_net() did not fail-closed when skip_w32_trunk=true\n");
+        return 1;
+    }
+
+    // 2. ensure_w32_trunk() lazily uploads Wave32 weights so Wave32 record_net() succeeds + fills FrameRuntimeDiag.
+    if (!eng_skip.ensure_w32_trunk(/*pack_fp8=*/true) || !eng_skip.w32_trunk_uploaded()) {
+        std::fprintf(stderr, "FAIL: ensure_w32_trunk() failed: %s\n", eng_skip.last_init_error().c_str());
+        return 1;
+    }
+    eng_skip.record_net(ef, g_buf);
+    if (eng_skip.last_frame_diag().w64_ran) {
+        std::fprintf(stderr, "FAIL: Wave32 record_net unexpectedly reported w64_ran=true\n");
+        return 1;
+    }
+
+    // 3. W64 wide-guide direct-read decoupling + lazy attr_kernel + fail-closed load_one_kmap ("required ACO").
+    struct ScopedEnvVar {
+        const char* name;
+        bool had = false;
+        std::string prev;
+        ScopedEnvVar(const char* n, const char* val) : name(n) {
+            if (const char* cur = std::getenv(n)) { had = true; prev = cur; }
+            _putenv_s(n, val ? val : "");
+        }
+        ~ScopedEnvVar() { _putenv_s(name, had ? prev.c_str() : ""); }
+    };
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "otterrr_wave1d_test_spv";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    struct DirGuard {
+        std::filesystem::path p;
+        ~DirGuard() { std::error_code e; std::filesystem::remove_all(p, e); }
+    } dir_guard{tmp_dir};
+    const char* w64_stems[] = {
+        "w64_enc0", "w64_enc0_d3d", "w64_enc1", "w64_enc2", "w64_enc3", "w64_enc4", "w64_enc5",
+        "w64_dec4_0", "w64_dec4_1", "w64_dec3_0", "w64_dec3_1",
+        "w64_dec2_0", "w64_dec2_1", "w64_dec1_0", "w64_dec1_1",
+        "w64_dec0_0", "w64_dec0_1", "w64_dec0_0_2win", "w64_dec0_1_2win"
+    };
+    for (const char* st : w64_stems) {
+        std::ofstream f(tmp_dir / (std::string(st) + ".spv"), std::ios::binary);
+        const uint32_t dummy = 0x07230203u;
+        f.write(reinterpret_cast<const char*>(&dummy), sizeof(dummy));
+    }
+
+    {
+        ScopedEnvVar e_w64("ONR_RR_W64", "1");
+        ScopedEnvVar e_flow("ONR_RR_W64_FLOW", "0");
+        ScopedEnvVar e_turns("ONR_RR_POST_TURNS", "0");
+        ScopedEnvVar e_2win("ONR_RR_W64_DEC0_2WIN", "1");
+
+        // 3a. Missing required ACO in dev.load() must NOT be swallowed by load_one_kmap.
+        W1DMockGpu gpu_aco_fail;
+        gpu_aco_fail.fail_load_aco = true;
+        onr::Kernels k_min;
+        onr::EngineTestAccess::insert_named(k_min, "d3d_ae");
+        onr::EngineTestAccess::insert_named(k_min, "ae");
+        onr::Engine eng_fail;
+        if (!eng_fail.init(gpu_aco_fail, k_min, w, /*pack_fp8=*/true, /*skip_w32_trunk=*/true)) {
+            std::fprintf(stderr, "FAIL: eng_fail.init failed\n");
+            return 1;
+        }
+        const bool ok_fail = eng_fail.init_w64(gpu_aco_fail, tmp_dir.string(), /*is_gfx12=*/true, /*allow_d3d_enc0=*/true);
+        if (ok_fail || eng_fail.w64_initialized() || eng_fail.w64_active() ||
+            eng_fail.last_init_error().find("required ACO") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: init_w64 swallowed required ACO error (ok=%d err='%s')\n",
+                         int(ok_fail), eng_fail.last_init_error().c_str());
+            return 1;
+        }
+
+        // 3b. W64 active with ONLY d3d_ae in Kernels (NO legacy Wave32 d3d_enc0_attr_f* / _w kernels!):
+        //     Fidelity (lite_on=false) MUST NOT expose W64 capabilities or W64 plans;
+        //     once lite_on=true, pre-resize w64_initialized() enables direct_guides_ok(), direct_wide_guides_ok(), wide_attr_ok();
+        //     post-resize w64_active() becomes true while w32_trunk_uploaded() stays false (-14.88 MiB preserved);
+        //     and record_net() with DOF+RESP+GuideTable succeeds without touching legacy attr_kernel!
+        W1DMockGpu gpu_w64;
+        onr::Engine eng_w64;
+        if (!eng_w64.init(gpu_w64, k_min, w, /*pack_fp8=*/true, /*skip_w32_trunk=*/true)) {
+            std::fprintf(stderr, "FAIL: eng_w64.init failed\n");
+            return 1;
+        }
+        if (!eng_w64.init_w64(gpu_w64, tmp_dir.string(), /*is_gfx12=*/true, /*allow_d3d_enc0=*/true) ||
+            !eng_w64.w64_initialized() || eng_w64.w64_active()) {
+            std::fprintf(stderr, "FAIL: eng_w64.init_w64 state mismatch (init=%d active=%d err='%s')\n",
+                         int(eng_w64.w64_initialized()), int(eng_w64.w64_active()), eng_w64.last_init_error().c_str());
+            return 1;
+        }
+        if (eng_w64.direct_guides_ok() || eng_w64.direct_wide_guides_ok() || eng_w64.wide_attr_ok()) {
+            std::fprintf(stderr, "FAIL: Fidelity (lite_on=false) leaked W64 capabilities (dg=%d dwg=%d wa=%d)\n",
+                         int(eng_w64.direct_guides_ok()), int(eng_w64.direct_wide_guides_ok()),
+                         int(eng_w64.wide_attr_ok()));
+            return 1;
+        }
+        eng_w64.set_lite(&k_min);
+        eng_w64.set_lite_on(true);
+        if (!eng_w64.direct_guides_ok() || !eng_w64.direct_wide_guides_ok() || !eng_w64.wide_attr_ok()) {
+            std::fprintf(stderr, "FAIL: W64 pre-resize wide-guide decoupling failed (dg=%d dwg=%d wa=%d)\n",
+                         int(eng_w64.direct_guides_ok()), int(eng_w64.direct_wide_guides_ok()),
+                         int(eng_w64.wide_attr_ok()));
+            return 1;
+        }
+        eng_w64.set_fast(true);
+        eng_w64.resize({64, 64}, {96, 96});
+        if (!eng_w64.w64_active() || eng_w64.w32_trunk_uploaded() ||
+            !onr::EngineTestAccess::w32_trunk_buffers_all_zero(eng_w64)) {
+            std::fprintf(stderr, "FAIL: W64 post-resize state mismatch (active=%d w32_up=%d zero=%d)\n",
+                         int(eng_w64.w64_active()), int(eng_w64.w32_trunk_uploaded()),
+                         int(onr::EngineTestAccess::w32_trunk_buffers_all_zero(eng_w64)));
+            return 1;
+        }
+        const uint64_t w64_fixed_bytes = sum_fixed_bytes(eng_w64);
+        const double w64_saved_mib = double(full_bytes > w64_fixed_bytes ? (full_bytes - w64_fixed_bytes) : 0) / (1024.0 * 1024.0);
+        if (w64_saved_mib < 14.5 || w64_saved_mib > 15.5) {
+            std::fprintf(stderr, "FAIL: W64 post-resize fixed savings %.3f MiB out of [14.5, 15.5] MiB\n", w64_saved_mib);
+            return 1;
+        }
+        onr::GuideTable gt{};
+        for (int s = 0; s < 8; ++s) {
+            gt.g[s][0] = uint32_t(s);
+            gt.g[s][2] = 8u << 16;  // direct view
+        }
+        onr::EngineFrame ef_wide = ef;
+        ef_wide.depth_of_field = 0x9000ull;
+        ef_wide.responsivity = 0xA000ull;
+        onr::Guides g_dir{0, 0, 0, 0, 0, 0, 0, 0, &gt};
+        eng_w64.record_net(ef_wide, g_dir);
+        if (eng_w64.w32_trunk_uploaded()) {
+            std::fprintf(stderr, "FAIL: W64 record_net unexpectedly uploaded Wave32 trunk\n");
+            return 1;
+        }
+        const auto& fd = eng_w64.last_frame_diag();
+        if (!fd.w64_ran || fd.w64_flow || !fd.dec0_2win ||
+            std::strcmp(fd.enc0_stem, "w64_enc0_d3d") != 0 ||
+            std::strcmp(fd.dec0_1_stem, "w64_dec0_1_2win") != 0) {
+            std::fprintf(stderr, "FAIL: W64 FrameRuntimeDiag mismatch (w64=%d flow=%d 2win=%d enc0=%s dec0_1=%s)\n",
+                         int(fd.w64_ran), int(fd.w64_flow), int(fd.dec0_2win),
+                         fd.enc0_stem ? fd.enc0_stem : "", fd.dec0_1_stem ? fd.dec0_1_stem : "");
+            return 1;
+        }
+        eng_w64.destroy();
+        eng_fail.destroy();
+    }
+
+    eng_skip.destroy();
+    eng_full.destroy();
+    std::printf("[PASS] Wave 1D: skip_w32_trunk (-%.2f MiB), wide-guide W64 decoupling, FrameRuntimeDiag, and fail-closed ACO guard\n",
+                saved_mib);
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: test_wave1d_single_set_and_fail_closed threw: %s\n", e.what());
+    return 1;
+}
+
+static int test_w64_fidelity_isolation_and_spin_diag_warning() try {
+    struct W64FidMockGpu : public onr::Gpu {
+        uint64_t next_addr = 0x500000000ull;
+        std::vector<std::string> dispatches;
+        std::vector<uint64_t> post_turns_rows_addrs;
+        onr::Buffer create(VkDeviceSize sz) override {
+            onr::Buffer b{};
+            b.addr = next_addr;
+            b.size = sz;
+            next_addr += ((sz + 4095ull) & ~4095ull);
+            return b;
+        }
+        onr::Buffer create_unzeroed(VkDeviceSize sz) override { return create(sz); }
+        void destroy(onr::Buffer& b) override { b = {}; }
+        onr::Buffer create_readback(VkDeviceSize, void**) override { return {}; }
+        void destroy_readback(onr::Buffer& b) override { b = {}; }
+        void upload(const onr::Buffer&, const void*, VkDeviceSize, VkDeviceSize) override {}
+        void download(const onr::Buffer&, void*, VkDeviceSize, VkDeviceSize) override {}
+        void fill(const onr::Buffer&, uint32_t) override {}
+        void fill(const onr::Buffer&, VkDeviceSize, VkDeviceSize, uint32_t) override {}
+        onr::Kernel load(const std::string& path, uint32_t) override {
+            onr::Kernel k{};
+            k.name = std::filesystem::path(path).stem().string();
+            k.pso = reinterpret_cast<void*>(0x1);
+            return k;
+        }
+        void destroy(onr::Kernel& k) override { k = {}; }
+        void dispatch(const onr::Kernel& k, const void* pc, uint32_t pc_sz, uint32_t, uint32_t, uint32_t) override {
+            dispatches.push_back(k.name);
+            if (k.name == "post_turns_fidelity" && pc && pc_sz >= sizeof(onr::w64::PostTurnsPC)) {
+                onr::w64::PostTurnsPC ppc{};
+                std::memcpy(&ppc, pc, sizeof(ppc));
+                post_turns_rows_addrs.push_back(ppc.rows_addr);
+            }
+        }
+        void dispatch_indirect(const onr::Kernel&, const void*, uint32_t, const onr::Buffer&, VkDeviceSize) override {}
+        void update(const onr::Buffer&, VkDeviceSize, VkDeviceSize, const void*) override {}
+        void copy_recorded(const onr::Buffer&, VkDeviceSize, const onr::Buffer&, VkDeviceSize, VkDeviceSize) override {}
+        void barrier() override {}
+        void barrier_wide() override {}
+        void stamp() override {}
+        uint32_t queries() const override { return 0; }
+        bool supports_rw_image(VkFormat) const override { return true; }
+        onr::Image create_rw_image(uint32_t w, uint32_t h, VkFormat) override {
+            onr::Image img{};
+            img.img = reinterpret_cast<VkImage>(0x1);
+            img.w = w;
+            img.h = h;
+            return img;
+        }
+        onr::Image alias_image(const onr::Buffer&, uint32_t w, uint32_t h, VkFormat, uint32_t) override {
+            onr::Image img{};
+            img.img = reinterpret_cast<VkImage>(0x1);
+            img.w = w;
+            img.h = h;
+            return img;
+        }
+        void destroy(onr::Image& i) override { i = {}; }
+        VkSampler sampler(bool, bool) override { return reinterpret_cast<VkSampler>(0x1); }
+        void destroy(VkSampler) override {}
+        void set_texture(uint32_t, const onr::Image&, VkSampler) override {}
+        void set_storage_image(uint32_t, const onr::Image&) override {}
+        void transition_rw_image(onr::Image&, bool) override {}
+    };
+
+    auto make_weights = [] {
+        constexpr int widths[] = {32, 64, 96, 128, 160, 160};
+        constexpr int attention[] = {64, 64, 128, 128, 256, 256};
+        onr::Weights w{};
+        auto fill_stage = [](onr::StageWeights& st, int c, int x, int co, int cp, bool has_dfn) {
+            st.b.C = c;
+            st.b.X = x;
+            st.Co = co;
+            st.Cp = cp;
+            st.b.in_a.assign(size_t(c) * x, 0);
+            st.b.in_b.assign(size_t(c) * x, 0);
+            st.b.out.assign(size_t(c) * x, 0);
+            st.b.out_b.assign(size_t(c), 0);
+            st.b.fc1.assign(4 * size_t(c) * c, 0);
+            st.b.fc1_b.assign(4 * size_t(c), 0);
+            st.b.fc2.assign(4 * size_t(c) * c, 0);
+            st.b.fc2_b.assign(size_t(c), 0);
+            st.b.bias.assign(size_t(x / 32) * 4096, 0);
+            if (has_dfn) {
+                st.dfn_w.assign(16 * size_t(c), 0);
+                st.dfn_b.assign(16, 0);
+            }
+            if (co) {
+                st.mrg_w.assign(size_t(co) * 4 * c + (c == 64 ? 8192 : 0), 0);
+                st.mrg_b.assign(size_t(co) + (c == 64 ? 64 : 0), 0);
+            }
+            if (cp) {
+                st.up_w.assign(4 * size_t(c) * cp, 0);
+                st.up_b.assign(4 * size_t(c), 0);
+            }
+        };
+        for (int s = 0; s < 6; ++s) {
+            fill_stage(w.enc[s], widths[s], attention[s], (s >= 1 && s <= 4) ? widths[s + 1] : 0, 0, true);
+            if (s == 0 || s == 5) {
+                w.enc[s].mrg_w.assign(16, 0);
+                w.enc[s].mrg_b.assign(16, 0);
+            }
+        }
+        for (int l = 0; l < 5; ++l) {
+            fill_stage(w.dec0[l], widths[l], attention[l], 0, widths[l + 1], false);
+            fill_stage(w.dec1[l], widths[l], attention[l], 0, 0, l > 0);
+        }
+        w.embed_w.assign(6144, 0);
+        w.embed_b.assign(96, 0);
+        w.lut.assign(2048, 0);
+        for (int i = 0; i < 4; ++i) w.enc0_scalars[i] = 1.0f;
+        return w;
+    };
+
+    struct ScopedEnvVar {
+        const char* name;
+        bool had = false;
+        std::string prev;
+        ScopedEnvVar(const char* n, const char* val) : name(n) {
+            if (const char* cur = std::getenv(n)) { had = true; prev = cur; }
+            _putenv_s(n, val ? val : "");
+        }
+        ~ScopedEnvVar() { _putenv_s(name, had ? prev.c_str() : ""); }
+    };
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "otterrr_w64_fidelity_test_spv";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    struct DirGuard {
+        std::filesystem::path p;
+        ~DirGuard() { std::error_code e; std::filesystem::remove_all(p, e); }
+    } dir_guard{tmp_dir};
+
+    const char* spv_stems[] = {
+        "w64_enc0", "w64_enc0_d3d", "w64_enc1", "w64_enc2", "w64_enc3", "w64_enc4", "w64_enc5",
+        "w64_dec4_0", "w64_dec4_1", "w64_dec3_0", "w64_dec3_1",
+        "w64_dec2_0", "w64_dec2_1", "w64_dec1_0", "w64_dec1_1",
+        "w64_dec0_0", "w64_dec0_1", "w64_dec0_0_2win", "w64_dec0_1_2win",
+        "w64_enc0_fl", "w64_enc0_d3d_fl",
+        "w64_enc1_fl_w8a16", "w64_enc2_fl_w8a16", "w64_enc3_fl_w8a16",
+        "w64_enc4_fl_w8a16", "w64_enc5_fl_w8a16",
+        "w64_dec4_0_fl_w8a16", "w64_dec4_1_fl_w8a16",
+        "w64_dec3_0_fl_w8a16", "w64_dec3_1_fl_w8a16",
+        "w64_dec2_0_fl_w8a16", "w64_dec2_1_fl_w8a16",
+        "w64_dec1_0_fl_w8a16", "w64_dec1_1_fl_w8a16",
+        "w64_dec0_0_w8a16", "w64_dec0_1_w8a16",
+        "post_turns", "post_turns_fidelity",
+        "downsample_turns", "downsample_turns_f32",
+        "d3d_downsample_turns", "d3d_downsample_turns_f32",
+        "downsample_tl_turns", "d3d_downsample_tl_turns"
+    };
+    for (const char* st : spv_stems) {
+        std::ofstream f(tmp_dir / (std::string(st) + ".spv"), std::ios::binary);
+        const uint32_t dummy = 0x07230203u;
+        f.write(reinterpret_cast<const char*>(&dummy), sizeof(dummy));
+    }
+
+    const onr::Weights w = make_weights();
+    // Deliberately omit d3d_enc0_attr_f_w / enc0_attr_f_w / enc0_stage_32_64_f_w so W64 vs Wave32
+    // capability queries are unmistakably distinguishable.
+    onr::Kernels k_full, k_lite;
+    for (const auto& n : onr::Engine::kernel_names(w, true)) {
+        onr::EngineTestAccess::insert_named(k_full, n);
+        onr::EngineTestAccess::insert_named(k_lite, n);
+    }
+    onr::EngineTestAccess::insert_named(k_full, "d3d_ae");
+    onr::EngineTestAccess::insert_named(k_lite, "d3d_ae");
+
+    onr::EngineFrame ef{};
+    ef.render = {64, 64};
+    ef.output = {96, 96};
+    ef.reset = true;
+    const onr::Guides g_buf{0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, nullptr};
+
+    // (a) + (b) Mid-context Full -> Fidelity toggle: W64 runs in Full (lite_on=true) with skip_w32_trunk,
+    //     then set_lite_on(false) disables W64 capabilities/plans/dispatch and allows ensure_w32_trunk()
+    //     to lazily upload Wave32 weights and execute Wave32 cleanly (zero W64, zero post_turns).
+    {
+        ScopedEnvVar e_w64("ONR_RR_W64", "1");
+        ScopedEnvVar e_flow("ONR_RR_W64_FLOW", "0");
+        ScopedEnvVar e_turns("ONR_RR_POST_TURNS", "1");
+        ScopedEnvVar e_f32("ONR_RR_POST_F32", "0");
+        ScopedEnvVar e_diag("ONR_RR_W64_SPIN_DIAG", "1");
+
+        W64FidMockGpu gpu;
+        onr::Engine eng;
+        std::vector<std::string> diag_lines;
+        eng.set_diag_log_cb([&](const char* msg) {
+            if (msg) diag_lines.emplace_back(msg);
+        });
+        if (!eng.init(gpu, k_full, w, /*pack_fp8=*/true, /*skip_w32_trunk=*/true)) {
+            std::fprintf(stderr, "FAIL: fidelity isolation eng.init failed: %s\n", eng.last_init_error().c_str());
+            return 1;
+        }
+        eng.set_fast(true);
+        eng.set_flow(false);
+        if (!eng.init_w64(gpu, tmp_dir.string(), /*is_gfx12=*/true, /*allow_d3d_enc0=*/true)) {
+            std::fprintf(stderr, "FAIL: fidelity isolation init_w64 failed: %s\n", eng.last_init_error().c_str());
+            return 1;
+        }
+
+        // (c) Verify ONR_RR_W64_SPIN_DIAG=1 warning behavior matches compile-time ONR_W64_SPIN_DIAG_BUILT.
+        int warn_hits = 0;
+        for (const auto& line : diag_lines) {
+            if (line.find("ONR_RR_W64_SPIN_DIAG=1 set, but shaders were built without W64_SPIN_DIAG=1") != std::string::npos) {
+                ++warn_hits;
+            }
+        }
+#if defined(ONR_W64_SPIN_DIAG_BUILT) && ONR_W64_SPIN_DIAG_BUILT
+        if (warn_hits != 0) {
+            std::fprintf(stderr, "FAIL: unexpected SPIN_DIAG unbuilt warning when ONR_W64_SPIN_DIAG_BUILT=1\n");
+            return 1;
+        }
+#else
+        if (warn_hits != 1) {
+            std::fprintf(stderr, "FAIL: expected 1 SPIN_DIAG unbuilt warning, got %d\n", warn_hits);
+            return 1;
+        }
+#endif
+
+        // (a) Before lite_on=true (Fidelity default): NO W64 capabilities, NO W64 plans.
+        const auto fid_plan = eng.plan_mode_for({64, 64}, {96, 96}, onr::DfnEdit::none);
+        if (eng.direct_guides_ok() || eng.direct_wide_guides_ok() || eng.wide_attr_ok() ||
+            fid_plan.want_w64_compact || fid_plan.want_hist_rw) {
+            std::fprintf(stderr, "FAIL: Fidelity (lite_on=false) exposed W64 caps/plan (dg=%d dwg=%d wa=%d cmp=%d hrw=%d)\n",
+                         int(eng.direct_guides_ok()), int(eng.direct_wide_guides_ok()), int(eng.wide_attr_ok()),
+                         int(fid_plan.want_w64_compact), int(fid_plan.want_hist_rw));
+            return 1;
+        }
+
+        // Enable Standard/Full (lite_on=true): W64 capabilities & plans activate, W64 + post_turns run on frame 0.
+        eng.set_lite(&k_lite);
+        eng.set_lite_on(true);
+        const auto full_plan = eng.plan_mode_for({64, 64}, {96, 96}, onr::DfnEdit::none);
+        if (!eng.direct_guides_ok() || !eng.direct_wide_guides_ok() || !eng.wide_attr_ok() ||
+            !full_plan.want_w64_compact || !full_plan.want_hist_rw) {
+            std::fprintf(stderr, "FAIL: Full (lite_on=true) did not enable W64 caps/plan (dg=%d dwg=%d wa=%d cmp=%d hrw=%d)\n",
+                         int(eng.direct_guides_ok()), int(eng.direct_wide_guides_ok()), int(eng.wide_attr_ok()),
+                         int(full_plan.want_w64_compact), int(full_plan.want_hist_rw));
+            return 1;
+        }
+        eng.resize({64, 64}, {96, 96});
+        eng.record(ef, g_buf, 0xA0000ull);
+        if (!eng.last_frame_diag().w64_ran || !eng.last_frame_diag().post_turns || eng.w32_trunk_uploaded()) {
+            std::fprintf(stderr, "FAIL: Full frame 0 did not run W64 + post_turns cleanly (w64=%d pt=%d w32=%d)\n",
+                         int(eng.last_frame_diag().w64_ran), int(eng.last_frame_diag().post_turns),
+                         int(eng.w32_trunk_uploaded()));
+            return 1;
+        }
+
+        // (b) Mid-context Full -> Fidelity toggle: set_lite_on(false) disables W64 caps/plans,
+        //     invalidates sized_for_mode(), allows ensure_w32_trunk(), and runs Wave32 cleanly.
+        eng.set_lite(nullptr);
+        eng.set_lite_on(false);
+        const auto post_toggle_plan = eng.plan_mode_for({64, 64}, {96, 96}, onr::DfnEdit::none);
+        if (eng.direct_guides_ok() || eng.direct_wide_guides_ok() || eng.wide_attr_ok() ||
+            post_toggle_plan.want_w64_compact || post_toggle_plan.want_hist_rw || eng.sized_for_mode()) {
+            std::fprintf(stderr, "FAIL: mid-context set_lite_on(false) did not disable W64/invalidate layout (dg=%d dwg=%d wa=%d cmp=%d hrw=%d sized=%d)\n",
+                         int(eng.direct_guides_ok()), int(eng.direct_wide_guides_ok()), int(eng.wide_attr_ok()),
+                         int(post_toggle_plan.want_w64_compact), int(post_toggle_plan.want_hist_rw),
+                         int(eng.sized_for_mode()));
+            return 1;
+        }
+        eng.resize({64, 64}, {96, 96});
+        if (!eng.sized_for_mode() || !eng.ensure_w32_trunk(/*pack_fp8=*/true) || !eng.w32_trunk_uploaded()) {
+            std::fprintf(stderr, "FAIL: mid-context Fidelity resize + ensure_w32_trunk failed (sized=%d w32=%d err='%s')\n",
+                         int(eng.sized_for_mode()), int(eng.w32_trunk_uploaded()), eng.last_init_error().c_str());
+            return 1;
+        }
+        ef.reset = false;
+        eng.record(ef, g_buf, 0xA0000ull);
+        if (eng.last_frame_diag().w64_ran || eng.last_frame_diag().post_turns) {
+            std::fprintf(stderr, "FAIL: Fidelity frame after mid-context toggle unexpectedly ran W64/post_turns (w64=%d pt=%d)\n",
+                         int(eng.last_frame_diag().w64_ran), int(eng.last_frame_diag().post_turns));
+            return 1;
+        }
+        eng.destroy();
+    }
+
+    // (d) Wave 5B/5C W8A16 Fidelity (0xfffe + RGBA16F): default ON (ONR_RR_W64_FIDELITY=1) runs
+    //     w64_enc0{,_d3d}_fl (W8A8) + 15 W8A16 trunk kernels + post_turns_fidelity + [d3d_]downsample[_tl]_turns[_f32]
+    //     with lite_on=false, want_hist_opt=false (RGBA16F history), and skip_w32_trunk=true,
+    //     and handles special TL (TLMV) via standalone post_turns_fidelity (rows_addr=0) + downsample_tl.
+    //     ONR_RR_W64_FIDELITY=0 disables w64_fidelity/w64/post_turns cleanly for legacy Wave32 Fidelity.
+    {
+        {
+            ScopedEnvVar e_w64("ONR_RR_W64", "1");
+            ScopedEnvVar e_fid("ONR_RR_W64_FIDELITY", "0");
+            const auto off_fid = onr::w64::load_w64_config(onr::w64::make_w64_fidelity_defaults());
+            if (off_fid.w64_fidelity || off_fid.w64 || off_fid.post_turns) {
+                std::fprintf(stderr, "FAIL: ONR_RR_W64_FIDELITY=0 did not disable W8A16 Fidelity (fid=%d w64=%d pt=%d)\n",
+                             int(off_fid.w64_fidelity), int(off_fid.w64), int(off_fid.post_turns));
+                return 1;
+            }
+        }
+        {
+            ScopedEnvVar e_w64("ONR_RR_W64", "1");
+            ScopedEnvVar e_fid("ONR_RR_W64_FIDELITY", "1");
+            ScopedEnvVar e_flow("ONR_RR_W64_FLOW", "1");
+            ScopedEnvVar e_turns("ONR_RR_POST_TURNS", "1");
+            const auto fcfg = onr::w64::load_w64_config(onr::w64::make_w64_fidelity_defaults());
+            if (!fcfg.w64 || !fcfg.w64_fidelity || !fcfg.w64_flow || !fcfg.post_turns || !fcfg.post_f32 ||
+                fcfg.w64_dec0_2win || fcfg.w64_far != 0u || fcfg.w64_qk16_mask != 0u || fcfg.w64_vo_mask != 0u) {
+                std::fprintf(stderr, "FAIL: make_w64_fidelity_defaults() loaded unexpected flags\n");
+                return 1;
+            }
+
+            W64FidMockGpu gpu;
+            onr::Engine eng;
+            if (!eng.init(gpu, k_full, w, /*pack_fp8=*/true, /*skip_w32_trunk=*/true)) {
+                std::fprintf(stderr, "FAIL: W8A16 Fidelity eng.init failed: %s\n", eng.last_init_error().c_str());
+                return 1;
+            }
+            eng.set_fast(true);
+            eng.set_flow(false);
+            if (!eng.init_w64(gpu, tmp_dir.string(), /*is_gfx12=*/true, /*allow_d3d_enc0=*/true, &fcfg)) {
+                std::fprintf(stderr, "FAIL: W8A16 Fidelity init_w64 failed: %s\n", eng.last_init_error().c_str());
+                return 1;
+            }
+            // Fidelity mode keeps lite_on=false and lk_=nullptr, activates W64 caps & compact Arena,
+            // routes stage 0 to W8A8 w64_enc0{,_d3d}_fl (0xfffe), and uses RGBA16F history (want_hist_opt=false).
+            const auto fplan = eng.plan_mode_for({64, 64}, {96, 96}, onr::DfnEdit::none);
+            if (!eng.w64_fidelity_enabled() || !eng.direct_guides_ok() || !eng.direct_wide_guides_ok() ||
+                !eng.wide_attr_ok() || !fplan.want_w64_compact || !fplan.want_hist_rw || fplan.want_hist_opt) {
+                std::fprintf(stderr, "FAIL: W8A16 Fidelity caps/plan mismatch (fid=%d dg=%d dwg=%d wa=%d cmp=%d hrw=%d ho=%d)\n",
+                             int(eng.w64_fidelity_enabled()), int(eng.direct_guides_ok()),
+                             int(eng.direct_wide_guides_ok()), int(eng.wide_attr_ok()),
+                             int(fplan.want_w64_compact), int(fplan.want_hist_rw), int(fplan.want_hist_opt));
+                return 1;
+            }
+            eng.resize({64, 64}, {96, 96});
+
+            // Frame 0: plain 0xfffe + RGBA16F W8A16 Fidelity -> 0x2ffe flow, w64_enc0_fl, 1WIN dec0_1_w8a16,
+            // post_turns_fidelity + downsample_turns_f32, hist_opt=false.
+            onr::EngineFrame f0{};
+            f0.render = {64, 64};
+            f0.output = {96, 96};
+            f0.reset = true;
+            gpu.dispatches.clear();
+            gpu.post_turns_rows_addrs.clear();
+            eng.record(f0, g_buf, 0xA0000ull);
+            const auto& d0 = eng.last_frame_diag();
+            if (!d0.w64_ran || !d0.w64_fidelity || !d0.w64_flow || d0.chain_mask != 0x2ffeu ||
+                d0.dec0_2win || !d0.post_turns || d0.hist_opt || eng.hist_opt_active() || eng.w32_trunk_uploaded() ||
+                std::strcmp(d0.enc0_stem, "w64_enc0_fl") != 0 ||
+                std::strcmp(d0.dec0_1_stem, "w64_dec0_1_w8a16") != 0) {
+                std::fprintf(stderr, "FAIL: W8A16 Fidelity frame 0 diag mismatch (ran=%d fid=%d fl=%d mask=0x%x 2w=%d pt=%d ho=%d w32=%d e0=%s d01=%s)\n",
+                             int(d0.w64_ran), int(d0.w64_fidelity), int(d0.w64_flow), unsigned(d0.chain_mask),
+                             int(d0.dec0_2win), int(d0.post_turns), int(d0.hist_opt), int(eng.w32_trunk_uploaded()),
+                             d0.enc0_stem, d0.dec0_1_stem);
+                return 1;
+            }
+            auto has_dispatch = [&](const char* name) {
+                return std::find(gpu.dispatches.begin(), gpu.dispatches.end(), name) != gpu.dispatches.end();
+            };
+            if (!has_dispatch("post_turns_fidelity") || !has_dispatch("downsample_turns_f32")) {
+                std::fprintf(stderr, "FAIL: W8A16 Fidelity frame 0 missing post_turns_fidelity or downsample_turns_f32\n");
+                return 1;
+            }
+
+            // Frame 1: standard TL -> post_turns_fidelity + downsample_tl_turns
+            onr::EngineFrame f1 = f0;
+            f1.reset = false;
+            f1.transparency = 0xB0000ull;
+            gpu.dispatches.clear();
+            gpu.post_turns_rows_addrs.clear();
+            eng.record(f1, g_buf, 0xA0000ull);
+            if (!eng.last_frame_diag().w64_fidelity || !eng.last_frame_diag().post_turns ||
+                !has_dispatch("post_turns_fidelity") || !has_dispatch("downsample_tl_turns")) {
+                std::fprintf(stderr, "FAIL: W8A16 Fidelity standard TL did not run post_turns_fidelity + downsample_tl_turns\n");
+                return 1;
+            }
+
+            // Frame 2: special TL (TLMV) -> standalone post_turns_fidelity (rows_addr=0) + downsample_tl
+            onr::EngineFrame f2 = f1;
+            f2.transparency_motion = 0xC0000ull;
+            f2.transparency_motion_size = {96, 96};
+            gpu.dispatches.clear();
+            gpu.post_turns_rows_addrs.clear();
+            eng.record(f2, g_buf, 0xA0000ull);
+            if (!eng.last_frame_diag().w64_fidelity || eng.last_frame_diag().post_turns ||
+                !has_dispatch("post_turns_fidelity") || !has_dispatch("downsample_tl") ||
+                gpu.post_turns_rows_addrs.size() != 1u || gpu.post_turns_rows_addrs[0] != 0u) {
+                std::fprintf(stderr, "FAIL: W8A16 Fidelity special TL (TLMV) fallback mismatch (pt=%d n_post=%zu rows_addr=%llu)\n",
+                             int(eng.last_frame_diag().post_turns), gpu.post_turns_rows_addrs.size(),
+                             gpu.post_turns_rows_addrs.empty() ? 999ull : (unsigned long long)gpu.post_turns_rows_addrs[0]);
+                return 1;
+            }
+            eng.destroy();
+        }
+    }
+
+    std::printf("[PASS] W64 Fidelity isolation (lite_on=false), mid-context Full->Fidelity toggle, W8A16 Fidelity (plain/TL/TLMV), and SPIN_DIAG warning\n");
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: test_w64_fidelity_isolation_and_spin_diag_warning threw: %s\n", e.what());
+    return 1;
+}
+
+static int test_spec2d_tl_turns_and_reset_ph2_skip() try {
+    struct Spec2DMockGpu : public onr::Gpu {
+        uint64_t next_addr = 0x400000000ull;
+        struct DispatchRec {
+            std::string name;
+            std::vector<uint8_t> pc;
+        };
+        std::vector<DispatchRec> dispatches;
+        onr::Buffer create(VkDeviceSize sz) override {
+            onr::Buffer b{};
+            b.addr = next_addr;
+            b.size = sz;
+            next_addr += ((sz + 4095ull) & ~4095ull);
+            return b;
+        }
+        onr::Buffer create_unzeroed(VkDeviceSize sz) override { return create(sz); }
+        void destroy(onr::Buffer& b) override { b = {}; }
+        onr::Buffer create_readback(VkDeviceSize, void**) override { return {}; }
+        void destroy_readback(onr::Buffer& b) override { b = {}; }
+        void upload(const onr::Buffer&, const void*, VkDeviceSize, VkDeviceSize) override {}
+        void download(const onr::Buffer&, void*, VkDeviceSize, VkDeviceSize) override {}
+        void fill(const onr::Buffer&, uint32_t) override {}
+        void fill(const onr::Buffer&, VkDeviceSize, VkDeviceSize, uint32_t) override {}
+        onr::Kernel load(const std::string& path, uint32_t) override {
+            onr::Kernel k{};
+            k.name = std::filesystem::path(path).stem().string();
+            k.pso = reinterpret_cast<void*>(0x1);
+            return k;
+        }
+        void destroy(onr::Kernel& k) override { k = {}; }
+        void dispatch(const onr::Kernel& k, const void* pc, uint32_t sz, uint32_t, uint32_t, uint32_t) override {
+            DispatchRec rec{};
+            rec.name = k.name;
+            if (pc && sz) {
+                const auto* p = static_cast<const uint8_t*>(pc);
+                rec.pc.assign(p, p + sz);
+            }
+            dispatches.push_back(std::move(rec));
+        }
+        void dispatch_indirect(const onr::Kernel& k, const void*, uint32_t, const onr::Buffer&, VkDeviceSize) override {
+            dispatches.push_back({k.name, {}});
+        }
+        void update(const onr::Buffer&, VkDeviceSize, VkDeviceSize, const void*) override {}
+        void copy_recorded(const onr::Buffer&, VkDeviceSize, const onr::Buffer&, VkDeviceSize, VkDeviceSize) override {}
+        void barrier() override {}
+        void barrier_wide() override {}
+        void stamp() override {}
+        uint32_t queries() const override { return 0; }
+        onr::Image alias_image(const onr::Buffer&, uint32_t w, uint32_t h, VkFormat, uint32_t) override {
+            onr::Image img{};
+            img.img = reinterpret_cast<VkImage>(0x1);
+            img.w = w;
+            img.h = h;
+            return img;
+        }
+        void destroy(onr::Image& i) override { i = {}; }
+        VkSampler sampler(bool, bool) override { return reinterpret_cast<VkSampler>(0x1); }
+        void destroy(VkSampler) override {}
+        void set_texture(uint32_t, const onr::Image&, VkSampler) override {}
+    };
+
+    auto make_weights = [] {
+        constexpr int widths[] = {32, 64, 96, 128, 160, 160};
+        constexpr int attention[] = {64, 64, 128, 128, 256, 256};
+        onr::Weights w{};
+        auto fill_stage = [](onr::StageWeights& st, int c, int x, int co, int cp, bool has_dfn) {
+            st.b.C = c;
+            st.b.X = x;
+            st.Co = co;
+            st.Cp = cp;
+            st.b.in_a.assign(size_t(c) * x, 0);
+            st.b.in_b.assign(size_t(c) * x, 0);
+            st.b.out.assign(size_t(c) * x, 0);
+            st.b.out_b.assign(size_t(c), 0);
+            st.b.fc1.assign(4 * size_t(c) * c, 0);
+            st.b.fc1_b.assign(4 * size_t(c), 0);
+            st.b.fc2.assign(4 * size_t(c) * c, 0);
+            st.b.fc2_b.assign(size_t(c), 0);
+            st.b.bias.assign(size_t(x / 32) * 4096, 0);
+            if (has_dfn) {
+                st.dfn_w.assign(16 * size_t(c), 0);
+                st.dfn_b.assign(16, 0);
+            }
+            if (co) {
+                st.mrg_w.assign(size_t(co) * 4 * c + (c == 64 ? 8192 : 0), 0);
+                st.mrg_b.assign(size_t(co) + (c == 64 ? 64 : 0), 0);
+            }
+            if (cp) {
+                st.up_w.assign(4 * size_t(c) * cp, 0);
+                st.up_b.assign(4 * size_t(c), 0);
+            }
+        };
+        for (int s = 0; s < 6; ++s) {
+            fill_stage(w.enc[s], widths[s], attention[s], (s >= 1 && s <= 4) ? widths[s + 1] : 0, 0, true);
+            if (s == 0 || s == 5) {
+                w.enc[s].mrg_w.assign(16, 0);
+                w.enc[s].mrg_b.assign(16, 0);
+            }
+        }
+        for (int l = 0; l < 5; ++l) {
+            fill_stage(w.dec0[l], widths[l], attention[l], 0, widths[l + 1], false);
+            fill_stage(w.dec1[l], widths[l], attention[l], 0, 0, l > 0);
+        }
+        w.embed_w.assign(6144, 0);
+        w.embed_b.assign(96, 0);
+        w.lut.assign(2048, 0);
+        for (int i = 0; i < 4; ++i) w.enc0_scalars[i] = 1.0f;
+        return w;
+    };
+
+    struct ScopedEnvVar {
+        const char* name;
+        bool had = false;
+        std::string prev;
+        ScopedEnvVar(const char* n, const char* val) : name(n) {
+            if (const char* cur = std::getenv(n)) { had = true; prev = cur; }
+            _putenv_s(n, val ? val : "");
+        }
+        ~ScopedEnvVar() { _putenv_s(name, had ? prev.c_str() : ""); }
+    };
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "otterrr_spec2d_test_spv";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    struct DirGuard {
+        std::filesystem::path p;
+        ~DirGuard() { std::error_code e; std::filesystem::remove_all(p, e); }
+    } dir_guard{tmp_dir};
+    for (const char* st : {"post_turns", "downsample_turns", "d3d_downsample_turns",
+                           "downsample_tl_turns", "d3d_downsample_tl_turns",
+                           "downsample_tl_turns_dlaa", "d3d_downsample_tl_turns_dlaa"}) {
+        std::ofstream f(tmp_dir / (std::string(st) + ".spv"), std::ios::binary);
+        const uint32_t dummy = 0x07230203u;
+        f.write(reinterpret_cast<const char*>(&dummy), sizeof(dummy));
+    }
+
+    ScopedEnvVar e_w64("ONR_RR_W64", "0");
+    ScopedEnvVar e_turns("ONR_RR_POST_TURNS", "1");
+    ScopedEnvVar e_f32("ONR_RR_POST_F32", "0");
+
+    const onr::Weights w = make_weights();
+    onr::Kernels k_full, k_lite;
+    for (const auto& n : onr::Engine::kernel_names(w, true)) {
+        onr::EngineTestAccess::insert_named(k_full, n);
+        onr::EngineTestAccess::insert_named(k_lite, n);
+    }
+    for (const char* extra : {"d3d_ae", "d3d_downsample", "d3d_downsample_tl"}) {
+        onr::EngineTestAccess::insert_named(k_full, extra);
+        onr::EngineTestAccess::insert_named(k_lite, extra);
+    }
+
+    Spec2DMockGpu gpu;
+    onr::Engine eng;
+    if (!eng.init(gpu, k_full, w, /*pack_fp8=*/true, /*skip_w32_trunk=*/false)) {
+        std::fprintf(stderr, "FAIL: Spec2D eng.init failed: %s\n", eng.last_init_error().c_str());
+        return 1;
+    }
+    eng.set_fast(true);
+    eng.set_flow(false);
+    eng.set_lite(&k_lite);
+    eng.set_lite_on(true);
+    if (!eng.init_w64(gpu, tmp_dir.string(), /*is_gfx12=*/true, /*allow_d3d_enc0=*/false)) {
+        std::fprintf(stderr, "FAIL: Spec2D eng.init_w64 (post_turns) failed: %s\n", eng.last_init_error().c_str());
+        return 1;
+    }
+    eng.resize({64, 64}, {96, 96});
+    if (!eng.post_turns_active()) {
+        std::fprintf(stderr, "FAIL: Spec2D post_turns_active() unexpectedly false\n");
+        return 1;
+    }
+
+    onr::Guides g{0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, nullptr};
+    onr::EngineFrame ef{};
+    ef.render = {64, 64};
+    ef.output = {96, 96};
+
+    auto count_stem = [&](const char* stem) -> size_t {
+        size_t n = 0;
+        for (const auto& d : gpu.dispatches) {
+            if (d.name == stem) ++n;
+        }
+        return n;
+    };
+    auto find_last_tl_turns_pc = [&](const char* stem, onr::w64::DownsampleTlTurnsPC& out_pc) -> bool {
+        for (auto it = gpu.dispatches.rbegin(); it != gpu.dispatches.rend(); ++it) {
+            if (it->name == stem && it->pc.size() == sizeof(onr::w64::DownsampleTlTurnsPC)) {
+                std::memcpy(&out_pc, it->pc.data(), sizeof(out_pc));
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Frame 0: initial reset -> PH2 skipped, TL turns runs (reset bit 0 == 1, known_zero armed).
+    gpu.dispatches.clear();
+    ef.reset = true;
+    ef.transparency = 0x90000ull;
+    eng.record(ef, g, 0xA0000ull);
+    onr::w64::DownsampleTlTurnsPC pc0{};
+    if (onr::EngineTestAccess::last_ds2_ran(eng) ||
+        !eng.last_frame_diag().post_turns || !eng.last_frame_diag().tl_active ||
+        count_stem("downsample_tl_turns") == 0 ||
+        !find_last_tl_turns_pc("downsample_tl_turns", pc0) ||
+        pc0.tl != ef.transparency || (pc0.reset & 1u) != 1u ||
+        pc0.zero_addr == 0ull || pc0.zero_epoch == 0u || pc0.zero_tiles_x != 6u ||
+        !onr::EngineTestAccess::tl_last(eng) || onr::EngineTestAccess::to_last(eng)) {
+        std::fprintf(stderr, "FAIL: Spec2D frame 0 initial TL turns / PH2 / known_zero check failed\n");
+        return 1;
+    }
+
+    // Frame 1: steady state -> PH2 runs, TL turns runs with reset bit 0 == 0 and OTHER physical zero_flags buffer.
+    gpu.dispatches.clear();
+    ef.reset = false;
+    eng.record(ef, g, 0xA0000ull);
+    onr::w64::DownsampleTlTurnsPC pc1{};
+    if (!onr::EngineTestAccess::last_ds2_ran(eng) ||
+        !eng.last_frame_diag().post_turns ||
+        !find_last_tl_turns_pc("downsample_tl_turns", pc1) ||
+        (pc1.reset & 1u) != 0u ||
+        pc1.zero_addr == 0ull || pc1.zero_addr == pc0.zero_addr ||
+        pc1.zero_epoch != pc0.zero_epoch || pc1.zero_tiles_x != 6u) {
+        std::fprintf(stderr, "FAIL: Spec2D frame 1 steady TL turns / PH2 / double-buffered known_zero check failed\n");
+        return 1;
+    }
+
+    // Frame 2: explicit mid-stream f.reset=true (fresh_net==false) -> PH2 MUST be skipped!
+    // Also toggle TL off -> non-TL turns runs and tl_last becomes false.
+    gpu.dispatches.clear();
+    ef.reset = true;
+    ef.transparency = 0;
+    eng.record(ef, g, 0xA0000ull);
+    if (onr::EngineTestAccess::last_ds2_ran(eng) ||
+        !eng.last_frame_diag().post_turns ||
+        count_stem("downsample_turns") == 0 || count_stem("downsample_tl_turns") != 0 ||
+        onr::EngineTestAccess::tl_last(eng)) {
+        std::fprintf(stderr, "FAIL: Spec2D frame 2 mid-stream f.reset=true PH2 skip or TL-off toggle failed (ds2=%d)\n",
+                     int(onr::EngineTestAccess::last_ds2_ran(eng)));
+        return 1;
+    }
+
+    // Frame 3: steady f.reset=false, TL back ON -> PH2 runs again; TL turns sees tl_reset==1 (off->on toggle)
+    // and bumped known_zero epoch.
+    gpu.dispatches.clear();
+    ef.reset = false;
+    ef.transparency = 0x90000ull;
+    eng.record(ef, g, 0xA0000ull);
+    onr::w64::DownsampleTlTurnsPC pc3{};
+    if (!onr::EngineTestAccess::last_ds2_ran(eng) ||
+        !eng.last_frame_diag().post_turns ||
+        !find_last_tl_turns_pc("downsample_tl_turns", pc3) ||
+        (pc3.reset & 1u) != 1u || pc3.zero_epoch <= pc1.zero_epoch ||
+        !onr::EngineTestAccess::tl_last(eng)) {
+        std::fprintf(stderr, "FAIL: Spec2D frame 3 steady PH2 resume or TL off->on reset/epoch bump failed\n");
+        return 1;
+    }
+
+    // Frame 4: TLMV != 0 -> clean fallback (post_turns == false, degrade_reason == "tl_mvec"), bumps cur=0 epoch.
+    gpu.dispatches.clear();
+    ef.transparency_motion = 0xB0000ull;
+    ef.transparency_motion_size = {96, 96};
+    eng.record(ef, g, 0xA0000ull);
+    if (eng.last_frame_diag().post_turns ||
+        count_stem("downsample_tl_turns") != 0 ||
+        std::strcmp(eng.last_frame_diag().degrade_reason, "tl_mvec") != 0 ||
+        !onr::EngineTestAccess::tl_last(eng)) {
+        std::fprintf(stderr, "FAIL: Spec2D frame 4 TLMV!=0 fallback failed (turns=%d reason=%s)\n",
+                     int(eng.last_frame_diag().post_turns), eng.last_frame_diag().degrade_reason);
+        return 1;
+    }
+
+    // Frame 5: TLO != 0 -> clean fallback (post_turns == false, degrade_reason == "tl_opacity", to_last == true), bumps cur=1 epoch.
+    gpu.dispatches.clear();
+    ef.transparency_motion = 0;
+    ef.transparency_opacity = 0xC0000ull;
+    eng.record(ef, g, 0xA0000ull);
+    if (eng.last_frame_diag().post_turns ||
+        count_stem("downsample_tl_turns") != 0 ||
+        std::strcmp(eng.last_frame_diag().degrade_reason, "tl_opacity") != 0 ||
+        !onr::EngineTestAccess::tl_last(eng) || !onr::EngineTestAccess::to_last(eng)) {
+        std::fprintf(stderr, "FAIL: Spec2D frame 5 TLO!=0 fallback failed (turns=%d reason=%s)\n",
+                     int(eng.last_frame_diag().post_turns), eng.last_frame_diag().degrade_reason);
+        return 1;
+    }
+
+    // Frame 6: D3D views direct tl_view with non-zero tl_origin -> dispatches d3d_downsample_tl_turns on cur=0
+    // and MUST see the bumped epoch from Frame 4's TLMV fallback.
+    gpu.dispatches.clear();
+    eng.set_output_image(true);
+    ef.transparency = 0;
+    ef.transparency_opacity = 0;
+    ef.transparency_view = 4u;
+    ef.transparency_origin = 16u | (32u << 16u);
+    eng.record(ef, g, 0u);
+    onr::w64::DownsampleTlTurnsPC pc6{};
+    if (!eng.last_frame_diag().post_turns || !eng.last_frame_diag().tl_view ||
+        count_stem("d3d_downsample_tl_turns") == 0 ||
+        !find_last_tl_turns_pc("d3d_downsample_tl_turns", pc6) ||
+        pc6.tl != 0ull || pc6.tl_view != 4u || pc6.tl_origin != (16u | (32u << 16u)) ||
+        pc6.zero_addr != pc0.zero_addr || pc6.zero_epoch <= pc3.zero_epoch || pc6.zero_tiles_x != 6u ||
+        !onr::EngineTestAccess::tl_last(eng) || onr::EngineTestAccess::to_last(eng)) {
+        std::fprintf(stderr, "FAIL: Spec2D frame 6 d3d_downsample_tl_turns direct view / fallback epoch bump failed\n");
+        return 1;
+    }
+
+    // Frame 7: ONR_RR_TL_KNOWN_ZERO=0 disables zero_flags cleanly and bumps cur=1 epoch on exit.
+    {
+        _putenv_s("ONR_RR_TL_KNOWN_ZERO", "0");
+        gpu.dispatches.clear();
+        eng.record(ef, g, 0u);
+        onr::w64::DownsampleTlTurnsPC pc7{};
+        const bool ok7 = eng.last_frame_diag().post_turns &&
+                         find_last_tl_turns_pc("d3d_downsample_tl_turns", pc7) &&
+                         count_stem("d3d_downsample_tl_turns_dlaa") == 0 &&
+                         pc7.zero_addr == 0ull && pc7.zero_epoch == 0u && pc7.zero_tiles_x == 0u;
+        _putenv_s("ONR_RR_TL_KNOWN_ZERO", "");
+        if (!ok7) {
+            std::fprintf(stderr, "FAIL: Spec2D frame 7 ONR_RR_TL_KNOWN_ZERO=0 override failed\n");
+            return 1;
+        }
+    }
+
+    // Frame 8..10: DLAA (>80%) vs <=80% TL turns kernel routing check (unit threshold + BDA + D3D views).
+    if (onr::w64::use_dlaa_tl_turns({1280, 720}, {2560, 1440}) ||
+        onr::w64::use_dlaa_tl_turns({1707, 960}, {2560, 1440}) ||
+        onr::w64::use_dlaa_tl_turns({1971, 1109}, {2560, 1440}) ||
+        onr::w64::use_dlaa_tl_turns({2048, 1152}, {2560, 1440}) ||
+        !onr::w64::use_dlaa_tl_turns({2049, 1152}, {2560, 1440}) ||
+        !onr::w64::use_dlaa_tl_turns({2048, 1153}, {2560, 1440}) ||
+        !onr::w64::use_dlaa_tl_turns({2560, 1440}, {2560, 1440})) {
+        std::fprintf(stderr, "FAIL: Spec2D use_dlaa_tl_turns() threshold check failed\n");
+        return 1;
+    }
+
+    // Exact 80% (64x64 -> 80x80): MUST stay on 16x16 downsample_tl_turns (0 *_dlaa dispatches).
+    eng.resize({64, 64}, {80, 80});
+    eng.set_output_image(false);
+    ef.render = {64, 64};
+    ef.output = {80, 80};
+    ef.reset = true;
+    ef.transparency = 0x90000ull;
+    ef.transparency_view = 0u;
+    ef.transparency_origin = 0u;
+    gpu.dispatches.clear();
+    eng.record(ef, g, 0xA0000ull);
+    if (!eng.last_frame_diag().post_turns ||
+        count_stem("downsample_tl_turns") == 0 || count_stem("downsample_tl_turns_dlaa") != 0) {
+        std::fprintf(stderr, "FAIL: Spec2D 80%% scale did not stay on 16x16 downsample_tl_turns\n");
+        return 1;
+    }
+
+    // DLAA 100% (96x96 -> 96x96): BDA path selects downsample_tl_turns_dlaa (20x20 LDS).
+    eng.resize({96, 96}, {96, 96});
+    eng.set_output_image(false);
+    ef.render = {96, 96};
+    ef.output = {96, 96};
+    ef.reset = true;
+    ef.transparency = 0x90000ull;
+    ef.transparency_view = 0u;
+    gpu.dispatches.clear();
+    eng.record(ef, g, 0xA0000ull);
+    if (!eng.last_frame_diag().post_turns ||
+        count_stem("downsample_tl_turns_dlaa") == 0 || count_stem("downsample_tl_turns") != 0) {
+        std::fprintf(stderr, "FAIL: Spec2D DLAA BDA path did not select downsample_tl_turns_dlaa\n");
+        return 1;
+    }
+
+    // DLAA 100% (96x96 -> 96x96): D3D views path selects d3d_downsample_tl_turns_dlaa (20x20 LDS).
+    eng.set_output_image(true);
+    ef.reset = false;
+    ef.transparency = 0;
+    ef.transparency_view = 4u;
+    ef.transparency_origin = 0u;
+    gpu.dispatches.clear();
+    eng.record(ef, g, 0u);
+    if (!eng.last_frame_diag().post_turns ||
+        count_stem("d3d_downsample_tl_turns_dlaa") == 0 || count_stem("d3d_downsample_tl_turns") != 0) {
+        std::fprintf(stderr, "FAIL: Spec2D DLAA D3D views path did not select d3d_downsample_tl_turns_dlaa\n");
+        return 1;
+    }
+
+    eng.destroy();
+    std::printf("[PASS] Spec 2D: TL turns (TLMV=0/TLO=0, BDA + d3d_view, <=80%% vs DLAA 20x20 routing, off->on reset, TLMV/TLO fallback, known_zero epochs) & mid-stream f.reset PH2 skip\n");
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: test_spec2d_tl_turns_and_reset_ph2_skip threw: %s\n", e.what());
+    return 1;
+}
+
+static int test_p1_k2_tl_known_zero_ghosting() try {
+    std::filesystem::path bdir = "build/asi";
+    wchar_t self_exe[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
+        const auto exe_dir = std::filesystem::path(self_exe).parent_path();
+        if (std::filesystem::exists(exe_dir / "stage" / "OtterRR" / "shaders")) bdir = exe_dir;
+        else if (std::filesystem::exists(exe_dir / "OtterRR" / "shaders")) bdir = exe_dir;
+    }
+    const std::filesystem::path spv_root = std::filesystem::exists(bdir / "stage" / "OtterRR" / "shaders")
+        ? (bdir / "stage" / "OtterRR" / "shaders")
+        : (bdir / "OtterRR" / "shaders");
+    const std::string spv_path = onr::path_to_u8(spv_root / "downsample_tl_turns.spv");
+    if (!std::filesystem::exists(spv_path)) {
+        std::printf("[SKIP] P1-1 K2 live disappearing-glass ghosting test: missing %s\n", spv_path.c_str());
+        return 0;
+    }
+
+    constexpr int kLrW = 192, kLrH = 192;
+    constexpr int kOutW = 256, kOutH = 256;
+    constexpr int kInW = 384, kInH = 384;
+    constexpr uint32_t kTilesX = uint32_t((kOutW + 15) / 16);
+    constexpr uint32_t kTilesY = uint32_t((kOutH + 15) / 16);
+    constexpr size_t kTilesN = size_t(kTilesX) * size_t(kTilesY);
+
+    auto f32_to_f16 = [](float x) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &x, 4);
+        const uint32_t s = (u >> 16) & 0x8000u;
+        int e = int((u >> 23) & 0xffu) - 127 + 15;
+        uint32_t m = u & 0x7fffffu;
+        if (e <= 0) return uint16_t(s);
+        if (e >= 31) return uint16_t(s | 0x7c00u);
+        return uint16_t(s | (uint32_t(e) << 10) | (m >> 13));
+    };
+
+    std::vector<uint16_t> h_rg(size_t(kInW) * kInH * 2);
+    std::vector<uint16_t> h_b(size_t(kInW) * kInH);
+    for (int y = 0; y < kInH; ++y) {
+        for (int x = 0; x < kInW; ++x) {
+            const size_t i = size_t(y) * kInW + x;
+            h_rg[2 * i + 0] = f32_to_f16(0.25f + 0.5f * float((x * 7 + y * 3) & 63) / 63.0f);
+            h_rg[2 * i + 1] = f32_to_f16(0.20f + 0.5f * float((x * 5 + y * 11) & 63) / 63.0f);
+            h_b[i]          = f32_to_f16(0.15f + 0.5f * float((x * 13 + y * 2) & 63) / 63.0f);
+        }
+    }
+    const float h_exp[2] = {1.0f, 1.0f};
+    std::vector<uint16_t> h_pmv(size_t(kLrW) * kLrH * 4, 0);
+    const uint16_t mv_p4 = f32_to_f16(4.0f);
+    for (size_t i = 0; i < size_t(kLrW) * kLrH; ++i) {
+        h_pmv[4 * i + 0] = mv_p4;
+        h_pmv[4 * i + 1] = mv_p4;
+    }
+
+    auto make_tl = [&](int x0, int y0, int x1, int y1, float r, float g, float b, float a) {
+        std::vector<uint16_t> v(size_t(kLrW) * kLrH * 4, 0);
+        const uint16_t hr = f32_to_f16(r), hg = f32_to_f16(g), hb = f32_to_f16(b), ha = f32_to_f16(a);
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const size_t i = size_t(y) * kLrW + x;
+                v[4 * i + 0] = hr; v[4 * i + 1] = hg; v[4 * i + 2] = hb; v[4 * i + 3] = ha;
+            }
+        }
+        return v;
+    };
+    const auto h_tl_glass0 = make_tl(48, 48, 144, 144, 4.0f, 2.0f, 1.0f, 0.8f);
+    const auto h_tl_glass1 = make_tl(80, 80, 176, 176, 3.0f, 1.5f, 2.5f, 0.75f);
+    const std::vector<uint16_t> h_tl_empty(size_t(kLrW) * kLrH * 4, 0);
+    const std::vector<uint16_t> h_dirty_hist(size_t(kOutW) * kOutH * 4, f32_to_f16(5.0f));
+
+    struct FrameStep {
+        const char* tag;
+        bool reset;
+        int tl_kind;            // 0=empty, 1=glass0, 2=glass1
+        bool sim_fallback;      // simulate non-turns overwrite of hist[cur] + epoch bump
+    };
+    const FrameStep steps[] = {
+        {"F0_reset_glass",       true,  1, false},
+        {"F1_steady_glass",      false, 1, false},
+        {"F2_disappear_buf0",    false, 0, false},
+        {"F3_disappear_buf1",    false, 0, false},
+        {"F4_known_zero_skip",   false, 0, false},
+        {"F5_reappear_shifted",  false, 2, false},
+        {"F6_disappear_again",   false, 0, false},
+        {"F7_sim_fallback_buf1", false, 0, true},
+        {"F8_post_fallback_clr", false, 0, false},
+    };
+
+    auto run_backend = [&](const char* label, onr::Gpu& g,
+                           const std::function<void()>& begin_fn,
+                           const std::function<void()>& submit_fn) -> int {
+        auto k = g.load(spv_path, 64);
+        auto b_rg = g.create(h_rg.size() * 2 + 64);
+        auto b_b = g.create(h_b.size() * 2 + 64);
+        auto b_exp = g.create(64);
+        auto b_pmv = g.create(h_pmv.size() * 2 + 64);
+        auto b_tl0 = g.create(h_tl_glass0.size() * 2 + 64);
+        auto b_tl1 = g.create(h_tl_glass1.size() * 2 + 64);
+        auto b_tle = g.create(h_tl_empty.size() * 2 + 64);
+        auto b_dst = g.create(size_t(kOutW) * kOutH * 8 + 64);
+        onr::Buffer b_hist[2] = {g.create(size_t(kOutW) * kOutH * 8 + 64), g.create(size_t(kOutW) * kOutH * 8 + 64)};
+        onr::Buffer b_zero[2] = {g.create(kTilesN * 4 + 64), g.create(kTilesN * 4 + 64)};
+
+        g.upload(b_rg, h_rg.data(), h_rg.size() * 2);
+        g.upload(b_b, h_b.data(), h_b.size() * 2);
+        g.upload(b_exp, h_exp, sizeof(h_exp));
+        g.upload(b_pmv, h_pmv.data(), h_pmv.size() * 2);
+        g.upload(b_tl0, h_tl_glass0.data(), h_tl_glass0.size() * 2);
+        g.upload(b_tl1, h_tl_glass1.data(), h_tl_glass1.size() * 2);
+        g.upload(b_tle, h_tl_empty.data(), h_tl_empty.size() * 2);
+
+        auto run_seq = [&](bool enable_zero,
+                           std::vector<std::vector<uint16_t>>& out_dsts,
+                           std::vector<std::vector<uint16_t>>& out_hists,
+                           uint32_t& f4_marked_tiles,
+                           uint32_t& f5_invalidated_tiles) {
+            out_dsts.clear();
+            out_hists.clear();
+            f4_marked_tiles = 0;
+            f5_invalidated_tiles = 0;
+            const std::vector<uint8_t> zeros_hist(size_t(kOutW) * kOutH * 8, 0);
+            const std::vector<uint32_t> zeros_flag(kTilesN, 0u);
+            g.upload(b_hist[0], zeros_hist.data(), zeros_hist.size());
+            g.upload(b_hist[1], zeros_hist.data(), zeros_hist.size());
+            g.upload(b_zero[0], zeros_flag.data(), zeros_flag.size() * 4);
+            g.upload(b_zero[1], zeros_flag.data(), zeros_flag.size() * 4);
+            uint32_t epoch[2] = {1u, 1u};
+
+            for (size_t fi = 0; fi < std::size(steps); ++fi) {
+                const auto& st = steps[fi];
+                const int cur = int(fi & 1u), old = cur ^ 1;
+                if (st.reset) { ++epoch[0]; ++epoch[1]; }
+                if (st.sim_fallback) {
+                    // Simulate non-turns fallback writing bright glass into hist[cur] without touching zero_flags[cur],
+                    // followed by host bumping epoch[cur].
+                    g.upload(b_hist[cur], h_dirty_hist.data(), h_dirty_hist.size() * 2);
+                    ++epoch[cur];
+                    std::vector<uint16_t> dummy_dst(size_t(kOutW) * kOutH * 4, 0);
+                    out_dsts.push_back(std::move(dummy_dst));
+                    out_hists.push_back(h_dirty_hist);
+                    continue;
+                }
+                // Extra check for F8: keep F8 writing to buf 1 (same buffer that F7 dirtied)
+                const int eff_cur = (fi == 8) ? 1 : cur;
+                const int eff_old = eff_cur ^ 1;
+                const uint64_t tl_addr = (st.tl_kind == 1) ? b_tl0.addr : (st.tl_kind == 2 ? b_tl1.addr : b_tle.addr);
+
+                onr::w64::DownsampleTlTurnsPC pc{};
+                pc.d.rg = b_rg.addr;
+                pc.d.b = b_b.addr;
+                pc.d.dst = b_dst.addr;
+                pc.d.exposure = b_exp.addr;
+                pc.d.in_size = {kInW, kInH};
+                pc.d.out_size = {kOutW, kOutH};
+                pc.d.out_origin = {0, 0};
+                pc.d.out_end = {kOutW, kOutH};
+                pc.d.slice = {kInW, kInH};
+                pc.d.slice_x = {0, kInW};
+                pc.tl = tl_addr;
+                pc.pmv = b_pmv.addr;
+                pc.hist_in = b_hist[eff_old].addr;
+                pc.hist_out = b_hist[eff_cur].addr;
+                pc.lr_size = {kLrW, kLrH};
+                pc.scale[0] = float(kLrW) / float(kOutW);
+                pc.scale[1] = float(kLrH) / float(kOutH);
+                pc.mv_scale[0] = float(kOutW) / float(kInW);
+                pc.mv_scale[1] = float(kOutH) / float(kInH);
+                pc.weight = 0.25f;
+                pc.reset = st.reset ? 1u : 0u;
+                if (enable_zero) {
+                    pc.zero_addr = b_zero[eff_cur].addr;
+                    pc.zero_epoch = epoch[eff_cur];
+                    pc.zero_tiles_x = kTilesX;
+                }
+
+                begin_fn();
+                g.dispatch(k, &pc, sizeof(pc), kTilesX, kTilesY);
+                submit_fn();
+
+                std::vector<uint16_t> dst_rb(size_t(kOutW) * kOutH * 4);
+                std::vector<uint16_t> hist_rb(size_t(kOutW) * kOutH * 4);
+                g.download(b_dst, dst_rb.data(), dst_rb.size() * 2);
+                g.download(b_hist[eff_cur], hist_rb.data(), hist_rb.size() * 2);
+                if (enable_zero && (fi == 4 || fi == 5)) {
+                    std::vector<uint32_t> flg(kTilesN);
+                    g.download(b_zero[eff_cur], flg.data(), flg.size() * 4);
+                    if (fi == 4) {
+                        for (uint32_t v : flg) if (v == epoch[eff_cur]) ++f4_marked_tiles;
+                    } else if (fi == 5) {
+                        for (uint32_t v : flg) if (v == 0u) ++f5_invalidated_tiles;
+                    }
+                }
+                out_dsts.push_back(std::move(dst_rb));
+                out_hists.push_back(std::move(hist_rb));
+            }
+        };
+
+        std::vector<std::vector<uint16_t>> ref_dsts, ref_hists, opt_dsts, opt_hists;
+        uint32_t dummy0 = 0, dummy1 = 0, f4_marked = 0, f5_inval = 0;
+        run_seq(false, ref_dsts, ref_hists, dummy0, dummy1);
+        run_seq(true, opt_dsts, opt_hists, f4_marked, f5_inval);
+
+        int rc = 0;
+        for (size_t fi = 0; fi < std::size(steps); ++fi) {
+            size_t dst_diff = 0, hist_diff = 0, nonzero_hist = 0;
+            for (size_t i = 0; i < ref_dsts[fi].size(); ++i) {
+                if (ref_dsts[fi][i] != opt_dsts[fi][i]) ++dst_diff;
+                if (ref_hists[fi][i] != opt_hists[fi][i]) ++hist_diff;
+                if (opt_hists[fi][i] != 0u) ++nonzero_hist;
+            }
+            if (dst_diff != 0 || hist_diff != 0) {
+                std::fprintf(stderr, "FAIL: P1-1 K2 [%s] %s 0-ULP mismatch: dst_diff=%zu hist_diff=%zu\n",
+                             label, steps[fi].tag, dst_diff, hist_diff);
+                rc = 1;
+            }
+            if ((fi == 2 || fi == 3 || fi == 4 || fi == 8) && nonzero_hist != 0) {
+                std::fprintf(stderr, "FAIL: P1-1 K2 [%s] %s stale glass ghosting! nonzero_hist=%zu\n",
+                             label, steps[fi].tag, nonzero_hist);
+                rc = 1;
+            }
+        }
+        if (f4_marked != kTilesN || f5_inval == 0u) {
+            std::fprintf(stderr, "FAIL: P1-1 K2 [%s] known_zero flag activity check failed: f4_marked=%u/%zu f5_inval=%u\n",
+                         label, f4_marked, kTilesN, f5_inval);
+            rc = 1;
+        }
+        if (rc == 0 && g.supports_rw_image(VK_FORMAT_R16G16B16A16_SFLOAT)) {
+            // Also verify P1-2 K3 OPTIMAL 2D RGBA16F TL history (bit 3 = use_tl_opt, slot 7 SRV/UAV, BDA hist_in/out=0)
+            // matches BDA ref_dsts at strict 0-ULP across F0..F8 (with F7 reset/re-sync on OPTIMAL<->BDA switch).
+            onr::Image im_hist[2] = {
+                g.create_rw_image(uint32_t(kOutW), uint32_t(kOutH), VK_FORMAT_R16G16B16A16_SFLOAT),
+                g.create_rw_image(uint32_t(kOutW), uint32_t(kOutH), VK_FORMAT_R16G16B16A16_SFLOAT),
+            };
+            VkSampler smp = g.sampler(true, true);
+            if (!im_hist[0].img || !im_hist[1].img || !smp) {
+                std::fprintf(stderr, "FAIL: P1-2 K3 [%s] create_rw_image/sampler failed\n", label);
+                rc = 1;
+            } else {
+                uint32_t ep[2] = {1u, 1u};
+                g.fill(b_zero[0], 0u);
+                g.fill(b_zero[1], 0u);
+                for (size_t fi = 0; fi < std::size(steps); ++fi) {
+                    const auto& st = steps[fi];
+                    const int cur = int(fi & 1u);
+                    if (st.sim_fallback) {
+                        // Simulate switching to non-turns BDA fallback: bumps both epochs & next frame resets
+                        ++ep[0];
+                        ++ep[1];
+                        continue;
+                    }
+                    const int eff_cur = (fi == 8) ? 1 : cur;
+                    const int eff_old = eff_cur ^ 1;
+                    const bool eff_reset = st.reset || (fi == 8);
+                    if (eff_reset) { ++ep[0]; ++ep[1]; }
+                    const uint64_t tl_addr = (st.tl_kind == 1) ? b_tl0.addr : (st.tl_kind == 2 ? b_tl1.addr : b_tle.addr);
+
+                    onr::w64::DownsampleTlTurnsPC pc{};
+                    pc.d.rg = b_rg.addr;
+                    pc.d.b = b_b.addr;
+                    pc.d.dst = b_dst.addr;
+                    pc.d.exposure = b_exp.addr;
+                    pc.d.in_size = {kInW, kInH};
+                    pc.d.out_size = {kOutW, kOutH};
+                    pc.d.out_origin = {0, 0};
+                    pc.d.out_end = {kOutW, kOutH};
+                    pc.d.slice = {kInW, kInH};
+                    pc.d.slice_x = {0, kInW};
+                    pc.tl = tl_addr;
+                    pc.pmv = b_pmv.addr;
+                    pc.hist_in = 0;
+                    pc.hist_out = 0;
+                    pc.lr_size = {kLrW, kLrH};
+                    pc.scale[0] = float(kLrW) / float(kOutW);
+                    pc.scale[1] = float(kLrH) / float(kOutH);
+                    pc.mv_scale[0] = float(kOutW) / float(kInW);
+                    pc.mv_scale[1] = float(kOutH) / float(kInH);
+                    pc.weight = 0.25f;
+                    pc.reset = (eff_reset ? 1u : 0u) | 8u;
+                    pc.zero_addr = b_zero[eff_cur].addr;
+                    pc.zero_epoch = ep[eff_cur];
+                    pc.zero_tiles_x = kTilesX;
+
+                    begin_fn();
+                    g.set_texture(7u, im_hist[eff_old], smp);
+                    g.set_storage_image(7u, im_hist[eff_cur]);
+                    g.transition_rw_image(im_hist[eff_old], false);
+                    g.transition_rw_image(im_hist[eff_cur], true);
+                    g.dispatch(k, &pc, sizeof(pc), kTilesX, kTilesY);
+                    submit_fn();
+
+                    std::vector<uint16_t> dst_rb(size_t(kOutW) * kOutH * 4);
+                    g.download(b_dst, dst_rb.data(), dst_rb.size() * 2);
+                    size_t dst_diff = 0;
+                    for (size_t i = 0; i < ref_dsts[fi].size(); ++i)
+                        if (ref_dsts[fi][i] != dst_rb[i]) ++dst_diff;
+                    if (dst_diff != 0) {
+                        std::fprintf(stderr, "FAIL: P1-2 K3 OPTIMAL [%s] %s 0-ULP mismatch: dst_diff=%zu\n",
+                                     label, st.tag, dst_diff);
+                        rc = 1;
+                    }
+                }
+                if (rc == 0) {
+                    std::printf("[PASS] P1-2 K3 OPTIMAL [%s aco=%d] 9-frame disappearing-glass + known_zero + fallback reset: 0-ULP across F0..F8\n",
+                                label, int(k.aco));
+                }
+            }
+            if (smp) g.destroy(smp);
+            g.destroy(im_hist[0]);
+            g.destroy(im_hist[1]);
+        }
+
+        if (rc == 0) {
+            std::printf("[PASS] P1-1 K2 [%s aco=%d] 9-frame disappearing-glass ghosting + fallback test: 0-ULP across F0..F8 (f4_known_zero=%u/%zu, f5_reappear_inval=%u)\n",
+                        label, int(k.aco), f4_marked, kTilesN, f5_inval);
+        }
+
+        g.destroy(k);
+        g.destroy(b_rg); g.destroy(b_b); g.destroy(b_exp); g.destroy(b_pmv);
+        g.destroy(b_tl0); g.destroy(b_tl1); g.destroy(b_tle); g.destroy(b_dst);
+        g.destroy(b_hist[0]); g.destroy(b_hist[1]);
+        g.destroy(b_zero[0]); g.destroy(b_zero[1]);
+        return rc;
+    };
+
+    // 1. Live Vulkan
+    {
+        onr::Device vk;
+        std::string err;
+        if (!vk.init(err)) {
+            std::printf("[SKIP] P1-1 K2 live Vulkan ghosting test: %s\n", err.c_str());
+        } else {
+            if (run_backend("Vulkan", vk, [&] { vk.begin(); }, [&] { vk.submit(); }) != 0) return 1;
+        }
+    }
+
+    // 2. Live D3D12 (with ACO when available)
+    ID3D12Device* dev = nullptr;
+    if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev))) && dev) {
+        struct DevGuard { ID3D12Device* d; ~DevGuard() { if (d) d->Release(); } } dg{dev};
+        onr::Device vk;
+        onr::DeviceOptions opt;
+        LUID luid = dev->GetAdapterLuid();
+        opt.luid = reinterpret_cast<const uint8_t*>(&luid);
+        std::string err;
+        if (vk.init(err, opt)) {
+            onr::D3dDevice d3d;
+            if (d3d.init(dev, &vk, L"", err)) {
+                std::string serr;
+                (void)d3d.init_sampler(serr);
+                d3d.set_compiler(true);
+                if (run_backend("D3D12-ACO", d3d, [&] { d3d.begin_own(); }, [&] { d3d.submit_own(); }) != 0) return 1;
+            }
+        }
+    }
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: test_p1_k2_tl_known_zero_ghosting threw: %s\n", e.what());
+    return 1;
+}
+
+static int test_p0_tl_opt_bda_switch_vram_and_continuity() try {
+    std::filesystem::path bdir = "build/asi";
+    wchar_t self_exe[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) != 0) {
+        const auto exe_dir = std::filesystem::path(self_exe).parent_path();
+        if (std::filesystem::exists(exe_dir / "stage" / "OtterRR" / "shaders")) bdir = exe_dir;
+        else if (std::filesystem::exists(exe_dir / "OtterRR" / "shaders")) bdir = exe_dir;
+    }
+    const std::filesystem::path spv_root = std::filesystem::exists(bdir / "stage" / "OtterRR" / "shaders")
+        ? (bdir / "stage" / "OtterRR" / "shaders")
+        : (bdir / "OtterRR" / "shaders");
+    const std::string spv_dir = onr::path_to_u8(spv_root);
+    if (!std::filesystem::exists(spv_root / "downsample_tl_turns.spv") ||
+        !std::filesystem::exists(spv_root / "w64_enc0.spv")) {
+        std::printf("[SKIP] P0 OPTIMAL<->BDA TL VRAM/continuity test: missing W64 shaders in %s\n", spv_dir.c_str());
+        return 0;
+    }
+
+    struct ScopedEnvVar {
+        const char* name;
+        bool had = false;
+        std::string prev;
+        ScopedEnvVar(const char* n, const char* val) : name(n) {
+            if (const char* cur = std::getenv(n)) { had = true; prev = cur; }
+            _putenv_s(n, val ? val : "");
+        }
+        ~ScopedEnvVar() { _putenv_s(name, had ? prev.c_str() : ""); }
+    };
+
+    // Load real DLSSD weights when OPENRR_DLSSD is present, otherwise deterministic synthetic weights.
+    onr::Weights w{};
+    bool real_weights = false;
+    const char* dlssd = std::getenv("OPENRR_DLSSD");
+    if (dlssd && *dlssd && std::filesystem::exists(dlssd)) {
+        std::string werr;
+        if (!onr::build_weights(std::filesystem::path(dlssd).wstring(), w, werr)) {
+            std::fprintf(stderr, "FAIL: P0 TL switch test build_weights failed: %s\n", werr.c_str());
+            return 1;
+        }
+        real_weights = true;
+    } else {
+        constexpr int widths[] = {32, 64, 96, 128, 160, 160};
+        constexpr int attention[] = {64, 64, 128, 128, 256, 256};
+        auto fill_stage = [](onr::StageWeights& st, int c, int x, int co, int cp, bool has_dfn) {
+            st.b.C = c; st.b.X = x; st.Co = co; st.Cp = cp;
+            st.b.in_a.assign(size_t(c) * x, 0);
+            st.b.in_b.assign(size_t(c) * x, 0);
+            st.b.out.assign(size_t(c) * x, 0);
+            st.b.out_b.assign(size_t(c), 0);
+            st.b.fc1.assign(4 * size_t(c) * c, 0);
+            st.b.fc1_b.assign(4 * size_t(c), 0);
+            st.b.fc2.assign(4 * size_t(c) * c, 0);
+            st.b.fc2_b.assign(size_t(c), 0);
+            st.b.bias.assign(size_t(x / 32) * 4096, 0);
+            if (has_dfn) { st.dfn_w.assign(16 * size_t(c), 0); st.dfn_b.assign(16, 0); }
+            if (co) {
+                st.mrg_w.assign(size_t(co) * 4 * c + (c == 64 ? 8192 : 0), 0);
+                st.mrg_b.assign(size_t(co) + (c == 64 ? 64 : 0), 0);
+            }
+            if (cp) { st.up_w.assign(4 * size_t(c) * cp, 0); st.up_b.assign(4 * size_t(c), 0); }
+        };
+        for (int s = 0; s < 6; ++s) {
+            fill_stage(w.enc[s], widths[s], attention[s], (s >= 1 && s <= 4) ? widths[s + 1] : 0, 0, true);
+            if (s == 0 || s == 5) { w.enc[s].mrg_w.assign(16, 0); w.enc[s].mrg_b.assign(16, 0); }
+        }
+        for (int l = 0; l < 5; ++l) {
+            fill_stage(w.dec0[l], widths[l], attention[l], 0, widths[l + 1], false);
+            fill_stage(w.dec1[l], widths[l], attention[l], 0, 0, l > 0);
+        }
+        w.embed_w.assign(6144, 0);
+        w.embed_b.assign(96, 0);
+        w.lut.assign(2048, 0);
+        for (int i = 0; i < 4; ++i) w.enc0_scalars[i] = 1.0f;
+    }
+
+    constexpr onr::I2 kRender{384, 216};
+    constexpr onr::I2 kOutput{768, 432};
+    constexpr size_t kLrPx = size_t(kRender.x) * size_t(kRender.y);
+    constexpr size_t kOutPx = size_t(kOutput.x) * size_t(kOutput.y);
+    constexpr uint64_t kTlBackingBytes = uint64_t(kOutPx) * 8ull * 2ull;  // ~5.06 MiB
+    constexpr uint32_t kTilesX = uint32_t((kOutput.x + 15) / 16);
+    constexpr uint32_t kTilesY = uint32_t((kOutput.y + 15) / 16);
+    constexpr size_t kTilesN = size_t(kTilesX) * size_t(kTilesY);
+
+    auto f32_to_f16 = [](float x) -> uint16_t {
+        uint32_t u = 0; std::memcpy(&u, &x, 4);
+        const uint32_t s = (u >> 16) & 0x8000u;
+        int e = int((u >> 23) & 0xffu) - 127 + 15;
+        uint32_t m = u & 0x7fffffu;
+        if (e <= 0) return uint16_t(s);
+        if (e >= 31) return uint16_t(s | 0x7c00u);
+        return uint16_t(s | (uint32_t(e) << 10) | (m >> 13));
+    };
+    auto has_nonfinite_f16 = [](const std::vector<uint16_t>& v) -> size_t {
+        size_t bad = 0;
+        for (uint16_t h : v)
+            if ((h & 0x7c00u) == 0x7c00u) ++bad;
+        return bad;
+    };
+
+    // Deterministic guide inputs: exact power-of-2 TL values (0.5, 0.25, 0.125, 1.0) so static mix(h, tl, 0.25) == tl bit-exact,
+    // allowing strict 0-ULP verification across OPTIMAL <-> BDA switches with f.reset=false.
+    std::vector<uint16_t> h_rgba(kLrPx * 4, 0), h_rg(kLrPx * 2, 0), h_r(kLrPx, 0);
+    std::vector<float> h_depth(kLrPx, 0.5f);
+    std::vector<uint16_t> h_tl_const(kLrPx * 4, 0), h_tl_half_zero(kLrPx * 4, 0);
+    const uint16_t hf_half = f32_to_f16(0.5f), hf_qtr = f32_to_f16(0.25f),
+                   hf_eighth = f32_to_f16(0.125f), hf_one = f32_to_f16(1.0f);
+    for (int y = 0; y < kRender.y; ++y) {
+        for (int x = 0; x < kRender.x; ++x) {
+            const size_t i = size_t(y) * size_t(kRender.x) + size_t(x);
+            h_rgba[4 * i + 0] = f32_to_f16(0.2f + 0.3f * float((x + y) & 31) / 31.0f);
+            h_rgba[4 * i + 1] = f32_to_f16(0.3f + 0.2f * float((x * 3 + y) & 31) / 31.0f);
+            h_rgba[4 * i + 2] = f32_to_f16(0.4f + 0.1f * float((x + y * 5) & 31) / 31.0f);
+            h_rgba[4 * i + 3] = hf_one;
+            h_r[i] = hf_half;
+            h_tl_const[4 * i + 0] = hf_half;
+            h_tl_const[4 * i + 1] = hf_qtr;
+            h_tl_const[4 * i + 2] = hf_eighth;
+            h_tl_const[4 * i + 3] = hf_one;
+            if (x >= kRender.x / 2) {
+                h_tl_half_zero[4 * i + 0] = hf_half;
+                h_tl_half_zero[4 * i + 1] = hf_qtr;
+                h_tl_half_zero[4 * i + 2] = hf_eighth;
+                h_tl_half_zero[4 * i + 3] = hf_one;
+            }
+        }
+    }
+
+    auto run_backend = [&](const char* label, onr::Gpu& g,
+                           std::function<uint64_t()> get_bytes,
+                           std::function<void()> begin_fn,
+                           std::function<void()> submit_fn) -> int {
+        if (!g.supports_rw_image(VK_FORMAT_R16G16B16A16_SFLOAT)) {
+            std::printf("[SKIP] P0 TL switch [%s]: no RGBA16F RW image support\n", label);
+            return 0;
+        }
+        ScopedEnvVar e_w64("ONR_RR_W64", "1");
+        ScopedEnvVar e_turns("ONR_RR_POST_TURNS", "1");
+        ScopedEnvVar e_f32("ONR_RR_POST_F32", "0");
+        ScopedEnvVar e_opt("ONR_RR_TL_HIST_OPT", "1");
+        ScopedEnvVar e_kz("ONR_RR_TL_KNOWN_ZERO", "1");
+
+        onr::Kernels k_full, k_lite;
+        auto names = onr::Engine::kernel_names(w, true);
+        k_full.load(g, spv_dir, names);
+        k_lite.load_lite(g, spv_dir, names);
+
+        // Allocate shared guide buffers once before creating Engines so dev.bytes() deltas reflect Engine state cleanly.
+        onr::Buffer b_color = g.create(h_rgba.size() * 2);
+        onr::Buffer b_albedo = g.create(h_rgba.size() * 2);
+        onr::Buffer b_spec = g.create(h_rgba.size() * 2);
+        onr::Buffer b_norm = g.create(h_rgba.size() * 2);
+        onr::Buffer b_rough = g.create(h_r.size() * 2);
+        onr::Buffer b_depth = g.create(h_depth.size() * 4);
+        onr::Buffer b_mv = g.create(h_rg.size() * 2);
+        onr::Buffer b_hit = g.create(h_r.size() * 2);
+        onr::Buffer b_tl_const = g.create(h_tl_const.size() * 2);
+        onr::Buffer b_tl_half = g.create(h_tl_half_zero.size() * 2);
+        onr::Buffer b_tlmv = g.create(kOutPx * 4);
+        onr::Buffer b_out = g.create(kOutPx * 8);
+        onr::Buffer b_ref = g.create(kOutPx * 8);
+
+        g.upload(b_color, h_rgba.data(), h_rgba.size() * 2);
+        g.upload(b_albedo, h_rgba.data(), h_rgba.size() * 2);
+        g.upload(b_spec, h_rgba.data(), h_rgba.size() * 2);
+        g.upload(b_norm, h_rgba.data(), h_rgba.size() * 2);
+        g.upload(b_rough, h_r.data(), h_r.size() * 2);
+        g.upload(b_depth, h_depth.data(), h_depth.size() * 4);
+        g.fill(b_mv, 0u);
+        g.upload(b_hit, h_r.data(), h_r.size() * 2);
+        g.upload(b_tl_const, h_tl_const.data(), h_tl_const.size() * 2);
+        g.upload(b_tl_half, h_tl_half_zero.data(), h_tl_half_zero.size() * 2);
+        g.fill(b_tlmv, 0u);
+
+        onr::Guides gd{b_color.addr, b_albedo.addr, b_spec.addr, b_norm.addr,
+                       b_rough.addr, b_depth.addr, b_mv.addr, b_hit.addr, nullptr};
+        onr::EngineFrame ef{};
+        ef.render = kRender;
+        ef.output = kOutput;
+        for (int i = 0; i < 4; ++i) {
+            ef.world_to_view[i * 5] = 1.0f;
+            ef.view_to_clip[i * 5] = 1.0f;
+        }
+        ef.mv_scale[0] = ef.mv_scale[1] = 1.0f;
+
+        auto make_engine = [&](onr::Engine& e) -> bool {
+            if (!e.init(g, k_full, w, /*pack_fp8=*/true, /*skip_w32_trunk=*/true)) return false;
+            e.set_fast(true);
+            e.set_flow(true);
+            e.set_lite(&k_lite);
+            e.set_lite_on(true);
+            if (!e.init_w64(g, spv_dir, /*is_gfx12=*/true, /*allow_d3d_enc0=*/false)) return false;
+            e.resize(kRender, kOutput);
+            return e.post_turns_active() && e.hist_rw_opt_active();
+        };
+
+        int rc = 0;
+        // 1. Run reference BDA-only Engine across F0..F8 (ONR_RR_TL_HIST_OPT=0 throughout) to capture exact reference outputs.
+        std::vector<std::vector<uint16_t>> ref_outs(9);
+        {
+            _putenv_s("ONR_RR_TL_HIST_OPT", "0");
+            onr::Engine ref_eng;
+            if (!make_engine(ref_eng)) {
+                std::fprintf(stderr, "FAIL: P0 TL switch [%s] ref_eng setup failed (%s)\n",
+                             label, ref_eng.last_init_error().c_str());
+                rc = 1;
+            } else {
+                for (int fi = 0; fi < 9; ++fi) {
+                    // Match DUT's backing-switch tl_reset at F3 (OPTIMAL->BDA) and F6 (BDA->OPTIMAL) without resetting post/net.
+                    if (fi == 3 || fi == 6) onr::EngineTestAccess::clear_tl_last(ref_eng);
+                    onr::EngineFrame f = ef;
+                    f.reset = (fi == 0);
+                    f.transparency = b_tl_half.addr;
+                    f.transparency_motion = (fi == 4) ? b_tlmv.addr : 0ull;
+                    f.transparency_motion_size = (fi == 4) ? kOutput : onr::I2{0, 0};
+                    begin_fn();
+                    ref_eng.record(f, gd, b_ref.addr);
+                    submit_fn();
+                    ref_outs[fi].resize(kOutPx * 4);
+                    g.download(b_ref, ref_outs[fi].data(), ref_outs[fi].size() * 2);
+                }
+            }
+            ref_eng.destroy();
+            _putenv_s("ONR_RR_TL_HIST_OPT", "1");
+        }
+
+        // 2. Run DUT Engine across OPTIMAL (F0..F2) -> BDA (F3..F5, incl. TLMV on F4) -> OPTIMAL (F6..F8) and assert VRAM + 0-ULP.
+        if (rc == 0) {
+            onr::Engine eng;
+            if (!make_engine(eng)) {
+                std::fprintf(stderr, "FAIL: P0 TL switch [%s] eng setup failed (%s)\n",
+                             label, eng.last_init_error().c_str());
+                rc = 1;
+            } else {
+                const uint64_t bytes_pre_tl = get_bytes();
+                if (onr::EngineTestAccess::tl_opt_live(eng) ||
+                    onr::EngineTestAccess::tl_bda_live(eng) ||
+                    onr::EngineTestAccess::tl_zero_live(eng)) {
+                    std::fprintf(stderr, "FAIL: P0 TL switch [%s] unexpected TL allocations pre-TL\n", label);
+                    rc = 1;
+                }
+
+                uint64_t bytes_opt = 0, bytes_bda = 0, bytes_back_opt = 0;
+                uint32_t ep_before_f3 = 0, ep_before_f6 = 0;
+
+                for (int fi = 0; fi < 9 && rc == 0; ++fi) {
+                    const bool want_opt = (fi <= 2 || fi >= 6);
+                    _putenv_s("ONR_RR_TL_HIST_OPT", want_opt ? "1" : "0");
+                    if (fi == 3) ep_before_f3 = onr::EngineTestAccess::tl_zero_epoch(eng, 0);
+                    if (fi == 6) ep_before_f6 = onr::EngineTestAccess::tl_zero_epoch(eng, 0);
+
+                    onr::EngineFrame f = ef;
+                    f.reset = (fi == 0);
+                    f.transparency = b_tl_half.addr;
+                    f.transparency_motion = (fi == 4) ? b_tlmv.addr : 0ull;
+                    f.transparency_motion_size = (fi == 4) ? kOutput : onr::I2{0, 0};
+
+                    begin_fn();
+                    eng.record(f, gd, b_out.addr);
+                    submit_fn();
+
+                    const uint64_t cur_bytes = get_bytes();
+                    const auto diag = eng.last_frame_diag();
+                    const bool opt_live = onr::EngineTestAccess::tl_opt_live(eng);
+                    const bool bda_live = onr::EngineTestAccess::tl_bda_live(eng);
+                    const bool zero_live = onr::EngineTestAccess::tl_zero_live(eng);
+
+                    std::vector<uint16_t> out_rb(kOutPx * 4);
+                    g.download(b_out, out_rb.data(), out_rb.size() * 2);
+                    const size_t nonfinite = has_nonfinite_f16(out_rb);
+                    if (nonfinite != 0) {
+                        std::fprintf(stderr, "FAIL: P0 TL switch [%s] F%d non-finite=%zu\n", label, fi, nonfinite);
+                        rc = 1;
+                        break;
+                    }
+                    // On F0..F6, TL is constant exact power-of-2 with zero MV, so OPTIMAL<->BDA reset matches BDA ref at 0-ULP!
+                    // On F7..F8 (half-zero TL), F6 already had identical TL_const history, so F7..F8 ALSO match BDA ref at 0-ULP!
+                    size_t diff_ulp = 0;
+                    for (size_t i = 0; i < out_rb.size(); ++i)
+                        if (out_rb[i] != ref_outs[fi][i]) ++diff_ulp;
+                    if (diff_ulp != 0) {
+                        std::fprintf(stderr, "FAIL: P0 TL switch [%s] F%d 0-ULP mismatch vs BDA ref: diff=%zu\n",
+                                     label, fi, diff_ulp);
+                        rc = 1;
+                        break;
+                    }
+
+                    if (fi <= 2) {
+                        if (!diag.post_turns || !diag.tl_hist_opt || !opt_live || bda_live || !zero_live) {
+                            std::fprintf(stderr, "FAIL: P0 TL switch [%s] F%d OPTIMAL invariants failed (turns=%d opt=%d live=%d/%d/%d)\n",
+                                         label, fi, int(diag.post_turns), int(diag.tl_hist_opt),
+                                         int(opt_live), int(bda_live), int(zero_live));
+                            rc = 1;
+                            break;
+                        }
+                        if (fi == 0) {
+                            bytes_opt = cur_bytes;
+                            if (bytes_opt <= bytes_pre_tl) {
+                                std::fprintf(stderr, "FAIL: P0 TL switch [%s] F0 bytes_opt (%llu) <= pre_tl (%llu)\n",
+                                             label, (unsigned long long)bytes_opt, (unsigned long long)bytes_pre_tl);
+                                rc = 1;
+                                break;
+                            }
+                        } else if (cur_bytes != bytes_opt) {
+                            std::fprintf(stderr, "FAIL: P0 TL switch [%s] F%d steady OPTIMAL bytes drift (%llu vs %llu)\n",
+                                         label, fi, (unsigned long long)cur_bytes, (unsigned long long)bytes_opt);
+                            rc = 1;
+                            break;
+                        }
+                    } else if (fi <= 5) {
+                        const bool expect_turns = (fi != 4);
+                        if (diag.post_turns != expect_turns || diag.tl_hist_opt || opt_live || !bda_live) {
+                            std::fprintf(stderr, "FAIL: P0 TL switch [%s] F%d BDA invariants failed (turns=%d opt=%d live=%d/%d)\n",
+                                         label, fi, int(diag.post_turns), int(diag.tl_hist_opt),
+                                         int(opt_live), int(bda_live));
+                            rc = 1;
+                            break;
+                        }
+                        if (fi == 3) {
+                            bytes_bda = cur_bytes;
+                            const uint32_t ep_after_f3 = onr::EngineTestAccess::tl_zero_epoch(eng, 0);
+                            if (ep_after_f3 <= ep_before_f3) {
+                                std::fprintf(stderr, "FAIL: P0 TL switch [%s] F3 OPTIMAL->BDA did not fire tl_reset (epoch %u->%u)\n",
+                                             label, ep_before_f3, ep_after_f3);
+                                rc = 1;
+                                break;
+                            }
+                            if (bytes_bda > bytes_opt + (kTlBackingBytes / 2ull)) {
+                                std::fprintf(stderr, "FAIL: P0 TL switch [%s] F3 dual-residency leak! bytes_bda=%llu bytes_opt=%llu backing=%llu\n",
+                                             label, (unsigned long long)bytes_bda, (unsigned long long)bytes_opt,
+                                             (unsigned long long)kTlBackingBytes);
+                                rc = 1;
+                                break;
+                            }
+                        } else if (cur_bytes != bytes_bda) {
+                            std::fprintf(stderr, "FAIL: P0 TL switch [%s] F%d steady BDA bytes drift (%llu vs %llu)\n",
+                                         label, fi, (unsigned long long)cur_bytes, (unsigned long long)bytes_bda);
+                            rc = 1;
+                            break;
+                        }
+                    } else {
+                        if (!diag.post_turns || !diag.tl_hist_opt || !opt_live || bda_live || !zero_live) {
+                            std::fprintf(stderr, "FAIL: P0 TL switch [%s] F%d return-to-OPTIMAL invariants failed (turns=%d opt=%d live=%d/%d/%d)\n",
+                                         label, fi, int(diag.post_turns), int(diag.tl_hist_opt),
+                                         int(opt_live), int(bda_live), int(zero_live));
+                            rc = 1;
+                            break;
+                        }
+                        if (fi == 6) {
+                            bytes_back_opt = cur_bytes;
+                            const uint32_t ep_after_f6 = onr::EngineTestAccess::tl_zero_epoch(eng, 0);
+                            if (ep_after_f6 <= ep_before_f6) {
+                                std::fprintf(stderr, "FAIL: P0 TL switch [%s] F6 BDA->OPTIMAL did not fire tl_reset (epoch %u->%u)\n",
+                                             label, ep_before_f6, ep_after_f6);
+                                rc = 1;
+                                break;
+                            }
+                            if (bytes_back_opt != bytes_opt) {
+                                std::fprintf(stderr, "FAIL: P0 TL switch [%s] F6 BDA->OPTIMAL VRAM did not return to bytes_opt (%llu vs %llu)\n",
+                                             label, (unsigned long long)bytes_back_opt, (unsigned long long)bytes_opt);
+                                rc = 1;
+                                break;
+                            }
+                        } else if (cur_bytes != bytes_opt) {
+                            std::fprintf(stderr, "FAIL: P0 TL switch [%s] F%d steady return OPTIMAL bytes drift (%llu vs %llu)\n",
+                                         label, fi, (unsigned long long)cur_bytes, (unsigned long long)bytes_opt);
+                            rc = 1;
+                            break;
+                        }
+                    }
+                }
+
+                // Verify known_zero re-armed cleanly on F7..F8 (half-zero TL marks zero tiles in tlh_zero_).
+                if (rc == 0) {
+                    const int last_cur = 8 & 1;
+                    const uint32_t ep_last = onr::EngineTestAccess::tl_zero_epoch(eng, last_cur);
+                    std::vector<uint32_t> zflags(kTilesN, 0u);
+                    g.download(onr::EngineTestAccess::tl_zero_buffer(eng, last_cur), zflags.data(), zflags.size() * 4);
+                    uint32_t marked = 0u;
+                    for (uint32_t v : zflags) if (v == ep_last) ++marked;
+                    if (marked < kTilesN / 4) {
+                        std::fprintf(stderr, "FAIL: P0 TL switch [%s] known_zero failed to re-arm after BDA->OPTIMAL (marked=%u/%zu)\n",
+                                     label, marked, kTilesN);
+                        rc = 1;
+                    } else {
+                        std::printf("[PASS] P0 OPTIMAL<->BDA TL switch [%s real_w=%d] 9f 0-ULP + zero dual-residency "
+                                    "(pre=%llu opt=%llu bda=%llu back=%llu B, known_zero=%u/%zu)\n",
+                                    label, int(real_weights),
+                                    (unsigned long long)bytes_pre_tl, (unsigned long long)bytes_opt,
+                                    (unsigned long long)bytes_bda, (unsigned long long)bytes_back_opt,
+                                    marked, kTilesN);
+                    }
+                }
+            }
+            eng.destroy();
+        }
+
+        g.destroy(b_color); g.destroy(b_albedo); g.destroy(b_spec); g.destroy(b_norm);
+        g.destroy(b_rough); g.destroy(b_depth); g.destroy(b_mv); g.destroy(b_hit);
+        g.destroy(b_tl_const); g.destroy(b_tl_half); g.destroy(b_tlmv);
+        g.destroy(b_out); g.destroy(b_ref);
+        k_full.unload(g);
+        k_lite.unload(g);
+        return rc;
+    };
+
+    // 1. Live Vulkan
+    {
+        onr::Device vk;
+        std::string err;
+        if (!vk.init(err)) {
+            std::printf("[SKIP] P0 OPTIMAL<->BDA TL switch live Vulkan test: %s\n", err.c_str());
+        } else if (vk.info().fp8_coopmat) {
+            if (run_backend("Vulkan", vk, [&] { return vk.bytes(); },
+                            [&] { vk.begin(); }, [&] { vk.submit(); }) != 0) return 1;
+        }
+    }
+
+    // 2. Live D3D12-ACO
+    ID3D12Device* dev = nullptr;
+    if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev))) && dev) {
+        struct DevGuard { ID3D12Device* d; ~DevGuard() { if (d) d->Release(); } } dg{dev};
+        onr::Device vk;
+        onr::DeviceOptions opt;
+        LUID luid = dev->GetAdapterLuid();
+        opt.luid = reinterpret_cast<const uint8_t*>(&luid);
+        std::string err;
+        if (vk.init(err, opt) && vk.info().fp8_coopmat) {
+            onr::D3dDevice d3d;
+            if (d3d.init(dev, &vk, L"", err)) {
+                std::string serr;
+                (void)d3d.init_sampler(serr);
+                d3d.set_compiler(true);
+                if (run_backend("D3D12-ACO", d3d, [&] { return d3d.bytes(); },
+                                [&] { d3d.begin_own(); }, [&] { d3d.submit_own(); }) != 0) return 1;
+            }
+        }
+    }
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: test_p0_tl_opt_bda_switch_vram_and_continuity threw: %s\n", e.what());
+    return 1;
 }
 
 namespace onr {
@@ -13834,6 +15960,11 @@ int VkTestAccess::run_bind_dedup_tests(const std::string& spv_dir) {
         auto k_ae = vk.load(spv_dir + "/d3d_ae.spv");
         k_ae.views = true;
         vk.use_views(0);
+        if (!vk.has_views_set() || vk.views_sealed() || !vk.has_views() || vk.views_hist_ready()) {
+            std::fprintf(stderr, "FAIL: Vk views pre-seal state unexpected (set=%d sealed=%d writable=%d hist=%d)\n",
+                         int(vk.has_views_set()), int(vk.views_sealed()), int(vk.has_views()), int(vk.views_hist_ready()));
+            return 1;
+        }
         vk.begin();
         vk.dispatch(k_clr, &cp1, sizeof cp1, 2);
         const uint64_t pb1 = vk.vk_pipe_binds_, sb1 = vk.vk_set_binds_;
@@ -13842,6 +15973,21 @@ int VkTestAccess::run_bind_dedup_tests(const std::string& spv_dir) {
         if (pb2 != pb1 + 1 || sb2 != sb1 + 1) {
             std::fprintf(stderr, "FAIL: Vk dedup layout/views switch expected +1/+1, got %llu->%llu / %llu->%llu\n",
                          (unsigned long long)pb1, (unsigned long long)pb2, (unsigned long long)sb1, (unsigned long long)sb2);
+            return 1;
+        }
+        if (!vk.has_views_set() || !vk.views_sealed() || vk.has_views() || vk.views_hist_ready()) {
+            std::fprintf(stderr, "FAIL: Vk views post-seal state unexpected (set=%d sealed=%d writable=%d hist=%d)\n",
+                         int(vk.has_views_set()), int(vk.views_sealed()), int(vk.has_views()), int(vk.views_hist_ready()));
+            return 1;
+        }
+        bool threw_set_view = false;
+        try {
+            vk.set_view(17u, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL);
+        } catch (const std::exception&) {
+            threw_set_view = true;
+        }
+        if (!threw_set_view) {
+            std::fprintf(stderr, "FAIL: Vk set_view(17) did not throw after k.views dispatch sealed views_\n");
             return 1;
         }
         // Reset command buffer without submitting dummy d3d_ae addresses
@@ -13873,6 +16019,77 @@ int VkTestAccess::run_bind_dedup_tests(const std::string& spv_dir) {
     vk.destroy(k_lane);
     vk.destroy(b_clr);
     vk.destroy(b_lane);
+    return 0;
+}
+
+int VkTestAccess::run_views_sealed_unit_test() {
+    Device vk;
+    // Simulate a view descriptor set sealed by a prior k.views dispatch (e.g. d3d_ingest)
+    // before slots 17..22 + hist_smp_ were populated.
+    vk.views_ = reinterpret_cast<VkDescriptorSet>(uintptr_t(0x1234));
+    vk.views_bound_ = true;
+    vk.views_hist_mask_ = 0u;
+    if (!vk.has_views_set() || !vk.views_sealed() || vk.has_views() || vk.views_hist_ready()) {
+        std::fprintf(stderr, "FAIL: sealed views_ state flags wrong (set=%d sealed=%d writable=%d hist=%d)\n",
+                     int(vk.has_views_set()), int(vk.views_sealed()), int(vk.has_views()), int(vk.views_hist_ready()));
+        vk.views_ = VK_NULL_HANDLE;
+        vk.views_bound_ = false;
+        return 1;
+    }
+    bool threw_view = false;
+    try {
+        vk.set_view(17u, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL);
+    } catch (const std::exception&) {
+        threw_view = true;
+    }
+    bool threw_smp = false;
+    try {
+        vk.set_view_sampler(reinterpret_cast<VkSampler>(uintptr_t(0x5678)));
+    } catch (const std::exception&) {
+        threw_smp = true;
+    }
+    Engine eng;
+    EngineTestAccess::set_hist_rw_opt_for_test(eng, true);
+    bool threw_bind = false;
+    try {
+        eng.bind_vk_views_hist(vk);
+    } catch (const std::exception&) {
+        threw_bind = true;
+    }
+    EngineTestAccess::set_hist_rw_opt_for_test(eng, false);
+    // Simulate complete mask (slots 17..22 + sampler = 0x7Fu) while sealed -> views_hist_ready() == true.
+    vk.views_hist_mask_ = 0x7Fu;
+    const bool ready_when_full = vk.has_views_set() && vk.views_sealed() && vk.views_hist_ready() && !vk.has_views();
+    vk.views_ = VK_NULL_HANDLE;
+    vk.views_bound_ = false;
+    vk.views_hist_mask_ = 0u;
+    if (!threw_view || !threw_smp || !threw_bind || !ready_when_full) {
+        std::fprintf(stderr, "FAIL: sealed views_ fail-closed assertions failed (view=%d smp=%d bind=%d full=%d)\n",
+                     int(threw_view), int(threw_smp), int(threw_bind), int(ready_when_full));
+        return 1;
+    }
+    std::printf("[PASS] Spec 1B.1 Vulkan views_ 3-state seal / fail-closed bind_vk_views_hist assertions\n");
+
+    // Verify W64EngineState monotonic flow_epoch_ survives Engine::frame_ reset (0 -> 1 -> 0) and flags 2^32 wrap.
+    {
+        onr::w64::W64EngineState st;
+        const uint32_t e0 = st.advance_flow_epoch();  // frame 0
+        const uint32_t e1 = st.advance_flow_epoch();  // frame 1
+        const uint32_t e2 = st.advance_flow_epoch();  // frame 0 again after align_phase()
+        if (e0 != 1u || e1 != 2u || e2 != 3u || st.flow_epoch_wrapped_pending()) {
+            std::fprintf(stderr, "FAIL: W64EngineState flow_epoch_ not monotonic (%u,%u,%u wrap=%d)\n",
+                         e0, e1, e2, int(st.flow_epoch_wrapped_pending()));
+            return 1;
+        }
+        st.set_flow_epoch_for_test(0xffffffffu);
+        const uint32_t ew = st.advance_flow_epoch();
+        if (ew != 1u || !st.flow_epoch_wrapped_pending()) {
+            std::fprintf(stderr, "FAIL: W64EngineState flow_epoch_ wrap check failed (ew=%u wrap=%d)\n",
+                         ew, int(st.flow_epoch_wrapped_pending()));
+            return 1;
+        }
+        std::printf("[PASS] W64EngineState monotonic flow_epoch_ (0->1->0 distinct non-zero + 0xffffffff wrap flag)\n");
+    }
     return 0;
 }
 }  // namespace onr
@@ -14130,8 +16347,9 @@ static int test_six_lossless_optimizations() try {
     if (onr::VkTestAccess::run_bind_dedup_tests(spv_dir) != 0) return 1;
 
     // Opt #3 & #4: live D3D12 unified sampled table + table_gen_ cache + ACO partial root constants
-    if (onr::D3dDevice::kSlotStride != 30) {
-        std::fprintf(stderr, "FAIL: Opt #3 D3dDevice::kSlotStride=%u (expected 30)\n", onr::D3dDevice::kSlotStride);
+    if (onr::D3dDevice::kSlotViews != 26 || onr::D3dDevice::kTableViews != 17 || onr::D3dDevice::kSlotStride != 43) {
+        std::fprintf(stderr, "FAIL: Opt #3 D3dDevice layout views=%u table=%u stride=%u (expected 26/17/43)\n",
+                     onr::D3dDevice::kSlotViews, onr::D3dDevice::kTableViews, onr::D3dDevice::kSlotStride);
         return 1;
     }
     ID3D12Device* dev = nullptr;
@@ -14208,7 +16426,7 @@ static int test_six_lossless_optimizations() try {
                          (unsigned long long)w4, (unsigned long long)w5, (unsigned long long)w6);
             return 1;
         }
-        std::printf("[PASS] Opt #3 D3D12 unified table (kSlotStride=30) & table_gen_ cache (writes: 1,1,2,2,3,4)\n");
+        std::printf("[PASS] Opt #3 D3D12 unified table (kSlotStride=43) & table_gen_ cache (writes: 1,1,2,2,3,4)\n");
 
         // Opt #4: ACO partial root constants + uses_set0 / bound_rc61_ skip + 0-ULP readback + LLPC switch
         auto k_clr = d3d.load(spv_dir + "/clear_range.spv");
@@ -14879,8 +17097,312 @@ extern "C" void onr_test_exception_what_bad_alloc(int custom_msg, char* out, siz
 extern "C" int onr_test_cancel_reset_integrity();
 extern "C" int onr_test_ctx_retired_d3d_disabled(void* d3d12_dev);
 extern "C" int onr_test_quality_rollback_guard();
+extern "C" int onr_test_w64_quality_routing();
 extern "C" int onr_test_drs_grow_headroom();
 extern "C" int onr_test_d3d12_smaller_guide_and_tight_alignment(void* d3d12_dev);
+
+static int test_spec3b_w64_quality_suite() try {
+    // 1. Runtime stock-weight routing policy (RDNA4 W64 Quality vs Full/Fidelity/gfx11/W64=0/other presets).
+    if (const int rc = onr_test_w64_quality_routing(); rc != 0) {
+        std::fprintf(stderr, "FAIL: onr_test_w64_quality_routing failed (step=%d)\n", rc);
+        return 1;
+    }
+
+    struct ScopedEnvVar {
+        const char* name;
+        bool had = false;
+        std::string prev;
+        ScopedEnvVar(const char* n, const char* val) : name(n) {
+            if (const char* cur = std::getenv(n)) { had = true; prev = cur; }
+            _putenv_s(n, val ? val : "");
+        }
+        ~ScopedEnvVar() { _putenv_s(name, had ? prev.c_str() : ""); }
+    };
+
+    // 2. W64Config defaults (default-ON w64/w64_flow/post_turns), make_w64_quality_defaults() = QC-1
+    //    (FAR=1, QK16=0x7, VO=0, 2WIN=1, MODE5=0), explicit =0 env kill-switches, and env parsers.
+    {
+        ScopedEnvVar e0("ONR_RR_W64", ""), e1("ONR_RR_W64_FLOW", ""), e2("ONR_RR_POST_TURNS", "");
+        ScopedEnvVar e3("ONR_RR_W64_FOLD", ""), e4("ONR_RR_W64_QK16", ""), e5("ONR_RR_W64_VO", "");
+        ScopedEnvVar e6("ONR_RR_W64_FAR", ""), e7("ONR_RR_W64_DEC0_2WIN", ""), e8("ONR_RR_W64_MODE5_L45", "");
+        const auto base = onr::w64::load_w64_config();
+        if (!base.w64 || !base.w64_flow || !base.post_turns || !base.w64_flow_barrier || base.w64_fold ||
+            base.w64_qk16_mask != 0u || base.w64_vo_mask != 0u || base.w64_far != 0u ||
+            !base.w64_dec0_2win || base.w64_mode5_l45) {
+            std::fprintf(stderr, "FAIL: W64Config{} base defaults unexpected (w64=%d flow=%d turns=%d)\n",
+                         int(base.w64), int(base.w64_flow), int(base.post_turns));
+            return 1;
+        }
+        const auto qdef = onr::w64::make_w64_quality_defaults();
+        if (!qdef.w64 || !qdef.w64_flow || !qdef.post_turns || !qdef.w64_flow_barrier ||
+            qdef.w64_far != 1u || qdef.w64_qk16_mask != 0x7u || qdef.w64_vo_mask != 0u ||
+            !qdef.w64_dec0_2win || qdef.w64_mode5_l45) {
+            std::fprintf(stderr, "FAIL: make_w64_quality_defaults() expected default-ON QC-1 (w64=1 flow=1 turns=1 far=1 qk16=0x7 vo=0 2win=1 mode5=0)\n");
+            return 1;
+        }
+        const auto qloaded = onr::w64::load_w64_config(qdef);
+        if (!qloaded.w64 || !qloaded.w64_flow || !qloaded.post_turns ||
+            qloaded.w64_far != 1u || qloaded.w64_qk16_mask != 0x7u || qloaded.w64_vo_mask != 0u ||
+            !qloaded.w64_dec0_2win || qloaded.w64_mode5_l45) {
+            std::fprintf(stderr, "FAIL: load_w64_config(qdef) did not preserve QC-1 quality defaults\n");
+            return 1;
+        }
+    }
+    {
+        ScopedEnvVar e0("ONR_RR_W64", "0"), e1("ONR_RR_W64_FLOW", "0"), e2("ONR_RR_POST_TURNS", "0");
+        const auto off_base = onr::w64::load_w64_config();
+        const auto off_q = onr::w64::load_w64_config(onr::w64::make_w64_quality_defaults());
+        if (off_base.w64 || off_base.w64_flow || off_base.post_turns ||
+            off_q.w64 || off_q.w64_flow || off_q.post_turns) {
+            std::fprintf(stderr, "FAIL: explicit =0 env kill-switches did not override default-ON W64/flow/post_turns\n");
+            return 1;
+        }
+    }
+    {
+        ScopedEnvVar e_fold("ONR_RR_W64_FOLD", "1");
+        ScopedEnvVar e_qk("ONR_RR_W64_QK16", "dec0");
+        ScopedEnvVar e_vo("ONR_RR_W64_VO", "");
+        ScopedEnvVar e_m5("ONR_RR_W64_MODE5_L45", "1");
+        const auto cfg = onr::w64::load_w64_config();
+        // FOLD=1 sets both to 0x7, then QK16=dec0 overrides QK16 to 0x6 (dec0_0|dec0_1).
+        if (cfg.w64_qk16_mask != 0x6u || cfg.w64_vo_mask != 0x7u || cfg.w64_fold || !cfg.w64_mode5_l45) {
+            std::fprintf(stderr, "FAIL: decoupled env parser mismatch (qk16=0x%x vo=0x%x fold=%d mode5=%d)\n",
+                         unsigned(cfg.w64_qk16_mask), unsigned(cfg.w64_vo_mask),
+                         int(cfg.w64_fold), int(cfg.w64_mode5_l45));
+            return 1;
+        }
+    }
+
+    // 3. Mock GPU verification: decoupled stem selection, 0 extra pipelines, fail-closed checks, Quality -> Fidelity isolation.
+    struct S3BMockGpu : public onr::Gpu {
+        uint64_t next_addr = 0x600000000ull;
+        std::vector<std::string> loaded_stems;
+        std::vector<std::string> dispatched_stems;
+        onr::Buffer create(VkDeviceSize sz) override {
+            onr::Buffer b{};
+            b.addr = next_addr;
+            b.size = sz;
+            next_addr += ((sz + 4095ull) & ~4095ull);
+            return b;
+        }
+        onr::Buffer create_unzeroed(VkDeviceSize sz) override { return create(sz); }
+        void destroy(onr::Buffer& b) override { b = {}; }
+        onr::Buffer create_readback(VkDeviceSize, void**) override { return {}; }
+        void destroy_readback(onr::Buffer& b) override { b = {}; }
+        void upload(const onr::Buffer&, const void*, VkDeviceSize, VkDeviceSize) override {}
+        void download(const onr::Buffer&, void*, VkDeviceSize, VkDeviceSize) override {}
+        void fill(const onr::Buffer&, uint32_t) override {}
+        void fill(const onr::Buffer&, VkDeviceSize, VkDeviceSize, uint32_t) override {}
+        onr::Kernel load(const std::string& path, uint32_t) override {
+            const std::string stem = std::filesystem::path(path).stem().string();
+            loaded_stems.push_back(stem);
+            onr::Kernel k{};
+            k.name = stem;
+            k.pso = reinterpret_cast<void*>(0x1);
+            return k;
+        }
+        void destroy(onr::Kernel& k) override { k = {}; }
+        void dispatch(const onr::Kernel& k, const void*, uint32_t, uint32_t, uint32_t, uint32_t) override {
+            dispatched_stems.push_back(k.name);
+        }
+        void dispatch_indirect(const onr::Kernel& k, const void*, uint32_t, const onr::Buffer&, VkDeviceSize) override {
+            dispatched_stems.push_back(k.name);
+        }
+        void update(const onr::Buffer&, VkDeviceSize, VkDeviceSize, const void*) override {}
+        void copy_recorded(const onr::Buffer&, VkDeviceSize, const onr::Buffer&, VkDeviceSize, VkDeviceSize) override {}
+        void barrier() override {}
+        void barrier_wide() override {}
+        void stamp() override {}
+        uint32_t queries() const override { return 0; }
+        onr::Image alias_image(const onr::Buffer&, uint32_t, uint32_t, VkFormat, uint32_t) override { return {}; }
+        void destroy(onr::Image& i) override { i = {}; }
+        VkSampler sampler(bool, bool) override { return VK_NULL_HANDLE; }
+        void destroy(VkSampler) override {}
+        void set_texture(uint32_t, const onr::Image&, VkSampler) override {}
+    };
+
+    auto make_weights = [] {
+        constexpr int widths[] = {32, 64, 96, 128, 160, 160};
+        constexpr int attention[] = {64, 64, 128, 128, 256, 256};
+        onr::Weights w{};
+        auto fill_stage = [](onr::StageWeights& st, int c, int x, int co, int cp, bool has_dfn) {
+            st.b.C = c; st.b.X = x; st.Co = co; st.Cp = cp;
+            st.b.in_a.assign(size_t(c) * x, 0); st.b.in_b.assign(size_t(c) * x, 0);
+            st.b.out.assign(size_t(c) * x, 0); st.b.out_b.assign(size_t(c), 0);
+            st.b.fc1.assign(4 * size_t(c) * c, 0); st.b.fc1_b.assign(4 * size_t(c), 0);
+            st.b.fc2.assign(4 * size_t(c) * c, 0); st.b.fc2_b.assign(size_t(c), 0);
+            st.b.bias.assign(size_t(x / 32) * 4096, 0);
+            if (has_dfn) { st.dfn_w.assign(16 * size_t(c), 0); st.dfn_b.assign(16, 0); }
+            if (co) { st.mrg_w.assign(size_t(co) * 4 * c + (c == 64 ? 8192 : 0), 0); st.mrg_b.assign(size_t(co) + (c == 64 ? 64 : 0), 0); }
+            if (cp) { st.up_w.assign(4 * size_t(c) * cp, 0); st.up_b.assign(4 * size_t(c), 0); }
+        };
+        for (int s = 0; s < 6; ++s) {
+            fill_stage(w.enc[s], widths[s], attention[s], (s >= 1 && s <= 4) ? widths[s + 1] : 0, 0, true);
+            if (s == 0 || s == 5) { w.enc[s].mrg_w.assign(16, 0); w.enc[s].mrg_b.assign(16, 0); }
+        }
+        for (int l = 0; l < 5; ++l) {
+            fill_stage(w.dec0[l], widths[l], attention[l], 0, widths[l + 1], false);
+            fill_stage(w.dec1[l], widths[l], attention[l], 0, 0, l > 0);
+        }
+        w.embed_w.assign(6144, 0); w.embed_b.assign(96, 0); w.lut.assign(2048, 0);
+        for (int i = 0; i < 4; ++i) w.enc0_scalars[i] = 1.0f;
+        return w;
+    };
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "otterrr_spec3b_test_spv";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    struct DirGuard {
+        std::filesystem::path p;
+        ~DirGuard() { std::error_code e; std::filesystem::remove_all(p, e); }
+    } dir_guard{tmp_dir};
+
+    const char* stems[] = {
+        "w64_enc0_fl", "w64_enc0_d3d_fl", "w64_enc0_fl_far_qk16", "w64_enc0_d3d_fl_far_qk16",
+        "w64_enc1_fl", "w64_enc2_fl", "w64_enc3_fl", "w64_enc4_fl", "w64_enc5_fl",
+        "w64_dec4_0_fl", "w64_dec4_1_fl", "w64_dec3_0_fl", "w64_dec3_1_fl",
+        "w64_enc4_fl_hb", "w64_enc5_fl_hb",
+        "w64_dec4_0_fl_hb", "w64_dec4_1_fl_hb", "w64_dec3_0_fl_hb",
+        "w64_dec2_0_fl", "w64_dec2_1_fl", "w64_dec1_0_fl", "w64_dec1_1_fl",
+        "w64_dec0_0_2win", "w64_dec0_1_2win",
+        "w64_dec0_0_2win_far_qk16", "w64_dec0_1_2win_far_qk16",
+        "post_turns", "downsample_turns", "d3d_downsample_turns",
+        "downsample_tl_turns", "d3d_downsample_tl_turns",
+        "downsample_tl_turns_dlaa", "d3d_downsample_tl_turns_dlaa",
+    };
+    for (const char* st : stems) {
+        std::ofstream f(tmp_dir / (std::string(st) + ".spv"), std::ios::binary);
+        const uint32_t dummy = 0x07230203u;
+        f.write(reinterpret_cast<const char*>(&dummy), sizeof(dummy));
+    }
+
+    const onr::Weights w = make_weights();
+    onr::Kernels k_full;
+    for (const auto& n : onr::Engine::kernel_names(w, true)) onr::EngineTestAccess::insert_named(k_full, n);
+    onr::EngineTestAccess::insert_named(k_full, "d3d_ae");
+
+    // 3a. Locked Quality QC-1 (default-ON W64+FLOW+POST_TURNS + FAR=1 + QK16=0x7 + VO=0 + DEC0_2WIN=1 + MODE5=0):
+    //     loads ONLY 17 W64 trunk + 5 turns = 22 pipelines, dispatches exact QC-1 stems, preserves skip_w32_trunk,
+    //     and cleanly isolates mid-context Quality -> Fidelity toggle!
+    {
+        S3BMockGpu gpu;
+        onr::Engine eng;
+        if (!eng.init(gpu, k_full, w, /*pack_fp8=*/true, /*skip_w32_trunk=*/true)) {
+            std::fprintf(stderr, "FAIL: Spec3B eng.init failed\n");
+            return 1;
+        }
+        const onr::w64::W64Config cfg = onr::w64::make_w64_quality_defaults();
+        if (!eng.init_w64(gpu, tmp_dir.string(), /*is_gfx12=*/true, /*allow_d3d_enc0=*/true, &cfg)) {
+            std::fprintf(stderr, "FAIL: Spec3B Quality QC-1 init_w64 failed: %s\n", eng.last_init_error().c_str());
+            return 1;
+        }
+        size_t w64_stem_count = 0;
+        for (const auto& s : gpu.loaded_stems) {
+            if (s.rfind("w64_", 0) == 0) ++w64_stem_count;
+        }
+        if (w64_stem_count != 17u || gpu.loaded_stems.size() != 24u) {
+            std::fprintf(stderr, "FAIL: Spec3B Quality QC-1 loaded %zu W64 / %zu total pipelines, expected 17 / 24 (zero extra)\n",
+                         w64_stem_count, gpu.loaded_stems.size());
+            return 1;
+        }
+        eng.set_lite(&k_full);
+        eng.set_lite_on(true);
+        eng.set_fast(true);
+        eng.resize({64, 64}, {96, 96});
+        if (!eng.post_turns_active()) {
+            std::fprintf(stderr, "FAIL: Spec3B Quality QC-1 default post_turns not active\n");
+            return 1;
+        }
+
+        onr::EngineFrame ef{};
+        ef.render = {64, 64}; ef.output = {96, 96}; ef.reset = true;
+        onr::GuideTable gt{};
+        for (int s = 0; s < 8; ++s) { gt.g[s][0] = uint32_t(s); gt.g[s][2] = 8u << 16; }
+        onr::Guides g_dir{0, 0, 0, 0, 0, 0, 0, 0, &gt};
+
+        eng.record_net(ef, g_dir);
+        const auto& fd = eng.last_frame_diag();
+        if (!fd.w64_ran || !fd.w64_flow || !fd.dec0_2win || eng.w32_trunk_uploaded() ||
+            std::strcmp(fd.enc0_stem, "w64_enc0_d3d_fl_far_qk16") != 0 ||
+            std::strcmp(fd.dec0_1_stem, "w64_dec0_1_2win_far_qk16") != 0) {
+            std::fprintf(stderr, "FAIL: Spec3B Quality QC-1 diag mismatch (w64=%d flow=%d 2win=%d w32=%d enc0=%s dec0_1=%s)\n",
+                         int(fd.w64_ran), int(fd.w64_flow), int(fd.dec0_2win), int(eng.w32_trunk_uploaded()),
+                         fd.enc0_stem ? fd.enc0_stem : "", fd.dec0_1_stem ? fd.dec0_1_stem : "");
+            return 1;
+        }
+        bool saw_d00_2win_far_qk16 = false;
+        for (const auto& s : gpu.dispatched_stems) {
+            if (s == "w64_dec0_0_2win_far_qk16") saw_d00_2win_far_qk16 = true;
+        }
+        if (!saw_d00_2win_far_qk16) {
+            std::fprintf(stderr, "FAIL: Spec3B Quality QC-1 missing w64_dec0_0_2win_far_qk16 dispatch\n");
+            return 1;
+        }
+
+        // Mid-context Quality -> Fidelity isolation: disable lite_on, lazily upload stock Wave32 trunk, run Wave32!
+        eng.set_lite_on(false);
+        if (!eng.ensure_w32_trunk(/*pack_fp8=*/true) || !eng.w32_trunk_uploaded()) {
+            std::fprintf(stderr, "FAIL: Spec3B Quality -> Fidelity ensure_w32_trunk failed\n");
+            return 1;
+        }
+        onr::Guides g_buf{0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, nullptr};
+        eng.record_net(ef, g_buf);
+        if (eng.last_frame_diag().w64_ran) {
+            std::fprintf(stderr, "FAIL: Spec3B Quality -> Fidelity leaked into Wave64\n");
+            return 1;
+        }
+        eng.destroy();
+    }
+
+    // 3b. Fail-closed incompatible or unshipped env combos (zero silent fallback).
+    {
+        auto expect_fail = [&](const onr::w64::W64Config& bad_cfg, const char* label) -> bool {
+            S3BMockGpu gpu;
+            onr::Engine eng;
+            if (!eng.init(gpu, k_full, w, /*pack_fp8=*/true, /*skip_w32_trunk=*/true)) return false;
+            const bool ok = eng.init_w64(gpu, tmp_dir.string(), /*is_gfx12=*/true, /*allow_d3d_enc0=*/true, &bad_cfg);
+            const std::string err = eng.last_init_error();
+            eng.destroy();
+            if (ok || err.empty() || err.find("turns") != std::string::npos) {
+                std::fprintf(stderr, "FAIL: Spec3B expected fail-closed for %s (ok=%d err='%s')\n",
+                             label, int(ok), err.c_str());
+                return false;
+            }
+            return true;
+        };
+        onr::w64::W64Config c_vo_unshipped{};
+        c_vo_unshipped.w64 = true; c_vo_unshipped.w64_flow = true; c_vo_unshipped.w64_vo_mask = 0x7u;
+        if (!expect_fail(c_vo_unshipped, "unshipped VO=1 without FOLD")) return 1;
+
+        onr::w64::W64Config c_qk_nofar{};
+        c_qk_nofar.w64 = true; c_qk_nofar.w64_flow = true; c_qk_nofar.w64_qk16_mask = 0x7u;
+        if (!expect_fail(c_qk_nofar, "unshipped QK16=1 without FAR=1")) return 1;
+
+        onr::w64::W64Config c_vo_noflow{};
+        c_vo_noflow.w64 = true; c_vo_noflow.w64_flow = false; c_vo_noflow.w64_vo_mask = 0x7u;
+        if (!expect_fail(c_vo_noflow, "VO=1 with FLOW=0")) return 1;
+
+        onr::w64::W64Config c_qk_no2win{};
+        c_qk_no2win.w64 = true; c_qk_no2win.w64_flow = true; c_qk_no2win.w64_dec0_2win = false; c_qk_no2win.w64_far = 1u; c_qk_no2win.w64_qk16_mask = 0x7u;
+        if (!expect_fail(c_qk_no2win, "QC-1 with DEC0_2WIN=0")) return 1;
+
+        onr::w64::W64Config c_m5_x{};
+        c_m5_x.w64 = true; c_m5_x.w64_flow = true; c_m5_x.w64_deep = onr::w64::W64DeepMode::X; c_m5_x.w64_mode5_l45 = true;
+        if (!expect_fail(c_m5_x, "MODE5_L45=1 with DEEP=x")) return 1;
+
+        onr::w64::W64Config c_ff_partial{};
+        c_ff_partial.w64 = true; c_ff_partial.w64_flow = true; c_ff_partial.w64_qk16_mask = 0x6u; c_ff_partial.w64_vo_mask = 0x7u;
+        c_ff_partial.w64_foldfit_dir = "/nonexistent";
+        if (!expect_fail(c_ff_partial, "FOLDFIT_DIR with qk16_mask != 0x7")) return 1;
+    }
+
+    std::printf("[PASS] Spec 3B/3D: RDNA4 W64 Quality QC-1 lock-in, 0 extra pipelines, fail-closed unshipped guards, and Quality->Fidelity isolation\n");
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: test_spec3b_w64_quality_suite threw: %s\n", e.what());
+    return 1;
+}
 
 static int test_v024_compat_hardening() {
     // 1. ONR_RR_OUT_OF_MEMORY classification + non-sticky block_session guard
@@ -15371,8 +17893,16 @@ int main() {
     if (test_six_lossless_optimizations() != 0) return 1;
     if (test_wine_radv_spoof_classifier() != 0) return 1;
     if (test_radv_aco_set_wave() != 0) return 1;
+    if (test_wave1d_single_set_and_fail_closed() != 0) return 1;
+    if (test_w64_fidelity_isolation_and_spin_diag_warning() != 0) return 1;
+    if (test_spec3b_w64_quality_suite() != 0) return 1;
+    if (test_spec2d_tl_turns_and_reset_ph2_skip() != 0) return 1;
+    if (test_p1_k2_tl_known_zero_ghosting() != 0) return 1;
+    if (test_p0_tl_opt_bda_switch_vram_and_continuity() != 0) return 1;
     if (test_diagnostic_logging_fields() != 0) return 1;
     if (test_eval_render_size_subrect() != 0) return 1;
+    if (test_dlssd_optimal_settings() != 0) return 1;
+    if (onr::VkTestAccess::run_views_sealed_unit_test() != 0) return 1;
     if (test_direct_cmd_sig_tls_cache() != 0) return 1;
     if (test_ngx_handle_and_hardening_guards() != 0) return 1;
     if (test_v024_compat_hardening() != 0) return 1;

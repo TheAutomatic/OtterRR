@@ -116,6 +116,9 @@ msgstr "성능 프리셋은 표준 모드에서만 사용할 수 있습니다."
 msgid "Full"
 msgstr "전체 (Full)"
 
+msgid "Full (Default)"
+msgstr "전체 (기본값)"
+
 msgid "Quality"
 msgstr "품질 (Quality)"
 
@@ -262,8 +265,20 @@ msgstr "v2.1 (실험용·비권장) 프리셋을 사용할 수 없습니다: %s"
 msgid "Fidelity (Best Quality)"
 msgstr "고충실도 (최고 화질)"
 
-msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM. v2.1 (Not Recommended): experimental speed-focused model with noticeably lower visual quality than Ultra Performance. Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
-msgstr "고충실도 (최고 화질): 미가지치기 참조 커널, 최고 화질·최저 속도. 전체: 고속 파이프라인 기준(+0 MB VRAM). 균형 (기본값): 권장 화질 및 속도 균형(+0 MB VRAM). 초고성능: 고속·저 VRAM 프리셋. v2.1 (실험용·비권장): 속도 중심 실험 모델(화질이 초고성능보다 눈에 띄게 낮아 일반 사용 비권장). 아래 '추가 프리셋'을 켜면 고충실도 (최고 화질), 품질, 성능 프리셋을 표시합니다."
+msgid "Fidelity (Not Recommended)"
+msgstr "Fidelity (비권장)"
 
-msgid "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
-msgstr "위 드롭다운에 추가 프리셋(고충실도 (최고 화질), 품질, 성능)을 표시합니다."
+msgid "Full (Default): Wave64 stock-weight baseline (highest recommended quality). Quality: faster Wave64 preset with minimal quality impact. Enable More Presets below for Fidelity (Not Recommended)."
+msgstr "전체 (기본값): Wave64 순정 가중치 기준(권장 최고 화질). 품질: 화질 저하를 최소화한 고속 Wave64 프리셋. 아래 '추가 프리셋'을 켜면 Fidelity (비권장) 프리셋을 표시합니다."
+
+msgid "Quality (Default)"
+msgstr "품질 (기본값)"
+
+msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Quality (Default): recommended fast RDNA3 preset (+0 MB VRAM). Ultra Performance: maximum speed & lower VRAM. Enable More Presets below for Balanced, Performance, and v2.1 (Not Recommended)."
+msgstr "고충실도 (최고 화질): 미가지치기 참조 커널, 최고 화질·최저 속도. 전체: 고속 파이프라인 기준(+0 MB VRAM). 품질 (기본값): 권장 RDNA3 고속 프리셋(+0 MB VRAM). 초고성능: 최고 속도 및 VRAM 절감. 아래 '추가 프리셋'을 켜면 균형, 성능, v2.1 (실험용·비권장) 프리셋을 표시합니다."
+
+msgid "Show additional presets (Balanced, Performance, v2.1 (Not Recommended)) in the dropdown above."
+msgstr "위 드롭다운에 추가 프리셋(균형, 성능, v2.1 (실험용·비권장))을 표시합니다."
+
+msgid "Show additional preset (Fidelity (Not Recommended)) in the dropdown above."
+msgstr "위 드롭다운에 추가 프리셋(Fidelity (비권장))을 표시합니다."

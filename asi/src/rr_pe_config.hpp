@@ -7,14 +7,16 @@
 
 namespace openrr::pe {
 
+inline constexpr int kPresetAuto = -1;
+
 struct Config {
     bool enabled = true;
     std::string language;                          // empty (English), or stem of OtterRR\lang\<name>.txt
     std::string backend = "auto";                  // auto, d3d12, vulkan
     std::string coexist_split = "auto";            // auto, off
-    int mode = 1;                                  // 0 fidelity (alias: legacy), 1 standard (old fast/2 migrates to standard + performance)
-    int preset = 2;                                // OnrRrPreset: 0 full, 1 quality, 2 balanced (default), 3 performance, 4 ultra_performance, 5 v2_experimental
-    bool more_presets = false;                     // Show additional presets (Fidelity, Quality, Performance) in UI dropdown
+    int mode = 1;                                  // 0 fidelity (alias: legacy), 1 standard (old fast/2 migrates to standard + performance -> Full on RDNA4)
+    int preset = kPresetAuto;                      // -1 auto (RDNA4 -> 0 full, RDNA3/gfx11 -> 1 quality), or explicit OnrRrPreset: 0 full, 1 quality (RDNA3-only 2..5 clamp to 0 full on RDNA4)
+    bool more_presets = false;                     // Show additional presets in UI dropdown (RDNA4: Fidelity; RDNA3: Balanced, Performance, v2.1)
     std::string vk_input_layout = "shader_read";   // shader_read, general
     std::optional<bool> hardware_depth = std::nullopt; // nullopt = auto, true = HW, false = linear
 
@@ -43,6 +45,7 @@ int effective_capture_ref(const Config& c);
 
 int network_mode_level(const std::string& value);
 int performance_preset_level(const std::string& value);
+int resolve_performance_preset(int level, bool gfx11);
 const char* performance_preset_key(int level);
 // Strip trailing display version suffix " (<ver>)" from OnrRrDirectStatus::weights_source when it follows a .dll/.onrw path.
 std::string strip_weights_source_version(const std::string& raw);

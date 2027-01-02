@@ -43,6 +43,7 @@
 #include "opennr_rr/engine.hpp"
 #include "opennr_rr/gpu_arch.hpp"
 #include "rr_pal_binary.hpp"
+#include "w64_abi.hpp"
 #include "selftest_mark.hpp"
 #include "opennr_rr_api.h"
 #include "vk_host.hpp"
@@ -507,6 +508,8 @@ struct Ctx {
     std::atomic<bool> f8_host_req{false};
     bool lite_has_fp8 = false;
     bool gfx11_shaders = false;
+    bool requested_preset_auto = false;
+    uint32_t requested_preset_raw = ONR_RR_PRESET_FULL;
     uint32_t requested_preset = ONR_RR_PRESET_FULL;
     uint32_t active_preset = ONR_RR_PRESET_FULL;
     bool hfa4_ok = false;
@@ -634,7 +637,7 @@ struct Ctx {
     Buffer vinput, voutput;            // the guides' copies, the output's rows
     VkImageLayout logged_layout[G_COUNT + 1] = {};
     int logged_flow = -1;
-    int logged_paths = -1;
+    std::string logged_paths;
     uint32_t resets_interval = 0;
 #ifdef OPENRR_TEST_HOOKS
     bool last_ran_ingest = false;
@@ -845,6 +848,62 @@ bool slim_profile_supported(const OnrSlimWeights& sw) {
            sw.header.shift_dec_even == 0 && sw.header.shift_dec_odd == 0;
 }
 
+bool is_rdna4_w64_gpu_info(bool gfx11_shaders, const DeviceInfo& info) {
+    return !gfx11_shaders && info.fp8_coopmat &&
+           (info.arch == onr::arch::GpuArch::Rdna4 ||
+            onr::arch::aco_target_for_mach(info.elf_mach) != nullptr);
+}
+
+bool is_rdna4_w64_gpu(const Ctx* c) {
+    return c && is_rdna4_w64_gpu_info(c->gfx11_shaders, c->dev.info());
+}
+
+bool use_w64_quality_preset_eval(bool rdna4_w64_gpu, uint32_t requested_preset, bool lite_want,
+                                 const w64::W64Config& base_w64_cfg, bool capture_enabled,
+                                 bool has_diff_override) {
+    return rdna4_w64_gpu &&
+           requested_preset == ONR_RR_PRESET_QUALITY &&
+           lite_want &&
+           base_w64_cfg.w64 &&
+           !capture_enabled &&
+           !has_diff_override;
+}
+
+bool capture_env_requested() {
+    const char* v = std::getenv("ONR_RR_CAPTURE_DIR");
+    return v != nullptr && *v != '\0';
+}
+
+bool capture_requested() {
+    return get_capture_config().enabled || capture_env_requested();
+}
+
+bool use_w64_quality_preset(const Ctx* c, const w64::W64Config& base_w64_cfg) {
+    return c && use_w64_quality_preset_eval(
+                    is_rdna4_w64_gpu(c), c->requested_preset, c->lite_want.load(),
+                    base_w64_cfg, capture_requested(),
+                    !get_diff_override_env_path().empty());
+}
+
+bool use_w64_fidelity_mode_eval(bool rdna4_w64_gpu, bool lite_want,
+                                const w64::W64Config& base_w64_cfg, bool w64_fidelity_env,
+                                bool capture_enabled, bool has_diff_override) {
+    return rdna4_w64_gpu &&
+           !lite_want &&
+           base_w64_cfg.w64 &&
+           w64_fidelity_env &&
+           !capture_enabled &&
+           !has_diff_override;
+}
+
+bool use_w64_fidelity_mode(const Ctx* c, const w64::W64Config& base_w64_cfg) {
+    return c && use_w64_fidelity_mode_eval(
+                    is_rdna4_w64_gpu(c), c->lite_want.load(),
+                    base_w64_cfg, w64::w64_fidelity_env_enabled(),
+                    capture_requested(),
+                    !get_diff_override_env_path().empty());
+}
+
 bool should_rollback_quality_patch(bool patch_applied, bool custom_diff_applied, bool headfa_want, bool slim_want,
                                    bool v2_want, bool lite_want, bool lite_built, bool lite_failed) {
     return patch_applied && !custom_diff_applied && !headfa_want && !slim_want && !v2_want &&
@@ -900,6 +959,20 @@ void build_network(Ctx* c) {
                       resolved_note.c_str());
             } else if (dev_onrw_override || req_p == ONR_RR_PRESET_FULL) {
                 load_stock();
+            } else if (use_w64_quality_preset(c, w64::load_w64_config())) {
+                load_stock();
+                resolved_preset = ONR_RR_PRESET_QUALITY;
+                resolved_patch = false;
+                resolved_hfa = false;
+                resolved_note = "w64_quality_stock";
+            } else if (!c->gfx11_shaders) {
+                // RDNA4 (gfx12) supports Full & Quality on stock DLL weights only; bypass RDNA3 patch/slim/v2 assets.
+                load_stock();
+                resolved_preset = (req_p == ONR_RR_PRESET_QUALITY) ? uint32_t(ONR_RR_PRESET_QUALITY)
+                                                                   : uint32_t(ONR_RR_PRESET_FULL);
+                resolved_patch = false;
+                resolved_hfa = false;
+                resolved_note = (resolved_preset == ONR_RR_PRESET_QUALITY) ? "rdna4_stock" : "";
             } else {
                 const wchar_t* patch_file = nullptr;
                 bool needs_hfa4 = false;
@@ -1364,33 +1437,35 @@ void build_lite(Ctx* c) {
         bool lx_ok = false;
         size_t lx_loaded_count = 0;
         std::string lx_err;
-        try {
-            const std::unordered_set<std::string> lt_set(lt_req.begin(), lt_req.end());
-            std::vector<std::string> lx_req;
-            for (const auto& s : declared_lx_stems()) {
-                if (lt_set.count(s)) lx_req.push_back(s);
+        if (c->gfx11_shaders) {
+            try {
+                const std::unordered_set<std::string> lt_set(lt_req.begin(), lt_req.end());
+                std::vector<std::string> lx_req;
+                for (const auto& s : declared_lx_stems()) {
+                    if (lt_set.count(s)) lx_req.push_back(s);
+                }
+                load_named(c, c->net_lx, d, be, "fast_lx", lx_req, "_lx");
+                if (c->net_lx.names().size() != lx_req.size())
+                    throw std::runtime_error(format_pipeline_error(c, be, "fast_lx", "<set>",
+                        "loaded fast_lx kernel count mismatch (" + std::to_string(c->net_lx.names().size()) + "/" + std::to_string(lx_req.size()) + ")"));
+                lx_loaded_count = lx_req.size();
+                std::vector<std::string> backfill;
+                for (const auto& s : lt_req) {
+                    if (!c->net_lx.has(s)) backfill.push_back(s);
+                }
+                load_named(c, c->net_lx, d, be, "fast_lx", backfill, "_lt");
+                if (c->net_lx.names().size() != lt_req.size())
+                    throw std::runtime_error(format_pipeline_error(c, be, "fast_lx", "<set>",
+                        "fast_lx combined kernel count mismatch (" + std::to_string(c->net_lx.names().size()) + "/" + std::to_string(lt_req.size()) + ")"));
+                lx_ok = true;
+            } catch (const std::exception& e) {
+                c->net_lx.unload(d);
+                lx_err = e.what();
             }
-            load_named(c, c->net_lx, d, be, "fast_lx", lx_req, "_lx");
-            if (c->net_lx.names().size() != lx_req.size())
-                throw std::runtime_error(format_pipeline_error(c, be, "fast_lx", "<set>",
-                    "loaded fast_lx kernel count mismatch (" + std::to_string(c->net_lx.names().size()) + "/" + std::to_string(lx_req.size()) + ")"));
-            lx_loaded_count = lx_req.size();
-            std::vector<std::string> backfill;
-            for (const auto& s : lt_req) {
-                if (!c->net_lx.has(s)) backfill.push_back(s);
-            }
-            load_named(c, c->net_lx, d, be, "fast_lx", backfill, "_lt");
-            if (c->net_lx.names().size() != lt_req.size())
-                throw std::runtime_error(format_pipeline_error(c, be, "fast_lx", "<set>",
-                    "fast_lx combined kernel count mismatch (" + std::to_string(c->net_lx.names().size()) + "/" + std::to_string(lt_req.size()) + ")"));
-            lx_ok = true;
-        } catch (const std::exception& e) {
-            c->net_lx.unload(d);
-            lx_err = e.what();
         }
-        // Optional RDNA4 4-Dec HeadFA kernels (*_f_hfa_lt) inside net_lite; never fatal on gfx11.
+        // RDNA3 (shaders-gfx11) 4-Dec HeadFA, L1 Slim, and v2 kernels; skipped completely on RDNA4.
         bool hfa4_loaded = false;
-        if (hfa4_spvs_present(c->shader_dir)) {
+        if (c->gfx11_shaders && hfa4_spvs_present(c->shader_dir)) {
             try {
                 load_named(c, c->net_lite, d, be, "fast_hfa4", declared_hfa4_lt_stems(), "_lt");
                 hfa4_loaded = true;
@@ -1408,7 +1483,7 @@ void build_lite(Ctx* c) {
             c->hfa4_ok = hfa4_loaded;
         }
         bool slim_loaded = false;
-        if (slim_on) {
+        if (c->gfx11_shaders && slim_on) {
             const auto slim_stems = Engine::slim_required_stems();
             if (env_slim) {
                 load_named(c, c->net_lite, d, be, "fast_slim", slim_stems, "_lt");
@@ -1433,7 +1508,7 @@ void build_lite(Ctx* c) {
             c->slim_ok = slim_loaded;
         }
         bool v2_loaded = false;
-        {
+        if (c->gfx11_shaders) {
             const bool want_direct = c->use_d3d || (c->vk_host && c->direct_ok) || c->net.has("d3d_enc0_attr_f");
             const auto v2_stems = Engine::v2_required_stems(want_direct, bundled_v2_path, bundled_v2, c->gfx11_shaders);
             if (!v2_stems.empty()) {
@@ -1463,7 +1538,7 @@ void build_lite(Ctx* c) {
         std::string fail_msg;
         {
             std::lock_guard l(c->m);
-            if ((slim_on || v2_on) && c->lx_want) {
+            if (c->gfx11_shaders && (slim_on || v2_on) && c->lx_want) {
                 c->engine.set_lite(nullptr);
                 c->engine.set_lite_on(false);
                 c->engine.set_deep_on(false);
@@ -1477,6 +1552,10 @@ void build_lite(Ctx* c) {
                 c->state = ONR_RR_STATE_FAILED;
                 fail_msg = kSlimLxError;
                 c->set_message(fail_msg);
+            } else if (!c->gfx11_shaders) {
+                c->lx_built = false;
+                c->lx_failed = false;
+                c->lx_error.clear();
             } else if (lx_ok) {
                 c->lx_built = true;
                 c->lx_failed = false;
@@ -1502,9 +1581,11 @@ void build_lite(Ctx* c) {
             g_log("experimental fast mode not available: %s", fail_msg.c_str());
             return;
         }
-        g_log("experimental level: %zu kernels of its own%s",
-              lx_ok ? lx_loaded_count : size_t(0),
-              lx_ok ? "" : (std::string(" (unavailable: ") + lx_err + ")").c_str());
+        if (c->gfx11_shaders) {
+            g_log("experimental level: %zu kernels of its own%s",
+                  lx_ok ? lx_loaded_count : size_t(0),
+                  lx_ok ? "" : (std::string(" (unavailable: ") + lx_err + ")").c_str());
+        }
         g_log("fast mode kernels ready (%zu pipelines: %u from cache, %u built, compiler=%s) in %.2f s",
               c->net_lite.names().size(),
               (c->use_d3d ? c->dx->cache_hits() : c->dev.aco_cache_hits()) - h0,
@@ -1899,20 +1980,32 @@ void record_frame(Ctx* c, Rec& r, Job& j, bool network, bool split = false) {
             // fully direct core guides
         } else if (!direct && c->vk_host && c->last_fallback_in.empty()) {
             if (no_direct_guides()) c->last_fallback_in = "ONR_RR_DIRECT_GUIDES=0";
-            else if (!direct_ok_for_frame) c->last_fallback_in = wide ? "d3d_enc0_attr_f_w unavailable" : "d3d_enc0_attr_f/d3d_ae unavailable";
+            else if (!direct_ok_for_frame) c->last_fallback_in = c->engine.w64_mode_enabled()
+                ? "w64 d3d_enc0/d3d_ae unavailable"
+                : (wide ? "d3d_enc0_attr_f_w unavailable" : "d3d_enc0_attr_f/d3d_ae unavailable");
             else c->last_fallback_in = "ingest kernel is copy path";
         }
-        const bool actual_sampler = EngineRuntimeTraceAccess::sampled(c->engine);
-        const bool actual_flow = EngineRuntimeTraceAccess::flow(c->engine);
-        const bool actual_hist_opt = EngineRuntimeTraceAccess::hist_opt(c->engine);
-        const int paths = int(direct) | (int(img) << 1) | (int(actual_sampler) << 2) | (int(actual_flow) << 3) |
-                          (int(tl_view) << 4) | (int(actual_hist_opt) << 5);
-        if ((c->use_d3d || c->vk_host) && paths != c->logged_paths) {
-            g_log("runtime paths (%s): direct_guides=%u direct_output=%u sampler=%u flow=%u tl_view=%u hist_opt=%u",
-                  c->vk_host ? "vulkan-host" : "d3d12",
-                  unsigned(direct), unsigned(img), unsigned(actual_sampler), unsigned(actual_flow),
-                  unsigned(tl_view), unsigned(actual_hist_opt));
-            c->logged_paths = paths;
+        if (c->use_d3d || c->vk_host) {
+            const auto& fd = c->engine.last_frame_diag();
+            const char* edit_str = fd.edit == DfnEdit::loop ? "loop" : (fd.edit == DfnEdit::display ? "display" : "off");
+            const char* enc0_str = (fd.enc0_stem && fd.enc0_stem[0]) ? fd.enc0_stem : "none";
+            const char* dec0_1_str = (fd.dec0_1_stem && fd.dec0_1_stem[0]) ? fd.dec0_1_stem : "none";
+            const std::string reason_sfx = (fd.degrade_reason && fd.degrade_reason[0])
+                ? (" reason=" + std::string(fd.degrade_reason)) : std::string();
+            char path_buf[512];
+            snprintf(path_buf, sizeof path_buf,
+                     "runtime paths (%s): direct_guides=%u direct_output=%u w64=%u w64_fidelity=%u flow=%u(0x%04x) dec0_2win=%u post_turns=%u sampler=%u hist_opt=%u hist_rw=%u tl=%u(view=%u,opt=%u) edit=%s enc0=%s dec0_1=%s%s",
+                     c->vk_host ? "vulkan-host" : "d3d12",
+                     unsigned(direct), unsigned(img), unsigned(fd.w64_ran), unsigned(fd.w64_fidelity),
+                     unsigned(fd.w64_flow), unsigned(fd.chain_mask),
+                     unsigned(fd.dec0_2win), unsigned(fd.post_turns),
+                     unsigned(fd.sampler), unsigned(fd.hist_opt), unsigned(fd.hist_rw_opt),
+                     unsigned(fd.tl_active), unsigned(fd.tl_view), unsigned(fd.tl_hist_opt),
+                     edit_str, enc0_str, dec0_1_str, reason_sfx.c_str());
+            if (c->logged_paths != path_buf) {
+                g_log("%s", path_buf);
+                c->logged_paths = path_buf;
+            }
         }
         c->engine.set_output_image(false);
         d.stamp();
@@ -2064,7 +2157,12 @@ void retire_slot(Ctx* c, int s) {
 void submit(Ctx* c, int k, ID3D12CommandQueue* q) {
     const uint64_t v = ++c->value;
     HRESULT hr = q->Signal(c->toVk.fence, v);
-    if (FAILED(hr)) throw std::runtime_error("game queue Signal failed");
+    if (FAILED(hr)) {
+        vkResetCommandBuffer(c->cmd[k], 0);
+        c->dev.note_external_retired(c->slot_serial[k]);
+        c->slot_serial[k] = 0;
+        throw std::runtime_error("game queue Signal failed");
+    }
     VkTimelineSemaphoreSubmitInfo tl{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     tl.waitSemaphoreValueCount = 1;
     tl.pWaitSemaphoreValues = &v;
@@ -2080,7 +2178,12 @@ void submit(Ctx* c, int k, ID3D12CommandQueue* q) {
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &c->fromVk.sem;
     VkResult r = vkQueueSubmit(c->dev.queue(), 1, &si, c->done[k]);
-    if (r != VK_SUCCESS) throw std::runtime_error("vkQueueSubmit failed (" + std::to_string(int(r)) + ")");
+    if (r != VK_SUCCESS) {
+        vkResetCommandBuffer(c->cmd[k], 0);
+        c->dev.note_external_retired(c->slot_serial[k]);
+        c->slot_serial[k] = 0;
+        throw std::runtime_error("vkQueueSubmit failed (" + std::to_string(int(r)) + ")");
+    }
     c->dev.note_external_submit(c->slot_serial[k], c->done[k]);
     c->inflight[k] = true;
     hr = q->Wait(c->fromVk.fence, v);
@@ -2100,9 +2203,11 @@ void record_submit(Ctx* c, int k, bool timed, F&& record) {
     try {
         record();
     } catch (...) {
+        const uint64_t aborted_serial = c->dev.recording_serial();
         c->slot_serial[k] = 0;
         c->dev.unbind();
-        vkEndCommandBuffer(cb);
+        vkResetCommandBuffer(cb, 0);
+        c->dev.note_external_retired(aborted_serial);
         throw;
     }
     c->dev.stamp();
@@ -2111,7 +2216,14 @@ void record_submit(Ctx* c, int k, bool timed, F&& record) {
     c->dev.barrier();
     c->slot_serial[k] = c->dev.recording_serial();
     c->dev.unbind();
-    vkEndCommandBuffer(cb);
+    const VkResult er = vkEndCommandBuffer(cb);
+    if (er != VK_SUCCESS) {
+        const uint64_t failed_serial = c->slot_serial[k];
+        c->slot_serial[k] = 0;
+        vkResetCommandBuffer(cb, 0);
+        c->dev.note_external_retired(failed_serial);
+        throw std::runtime_error("vkEndCommandBuffer failed (" + std::to_string(int(er)) + ")");
+    }
 }
 
 void log_vram(Ctx* c);
@@ -2145,7 +2257,23 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
             c->engine.set_v2_bundled_a_pp(!bundled_v2.empty());
         }
         c->engine.set_headfa_4dec(c->headfa_want && c->hfa4_ok);
-        if (!c->engine.init(d, c->net, c->w, c->dev.info().fp8_coopmat)) {
+        const auto& info = c->dev.info();
+        const bool is_gfx12 = is_rdna4_w64_gpu(c);
+        const w64::W64Config base_w64_cfg = w64::load_w64_config();
+        const bool w64_fidelity_want =
+            use_w64_fidelity_mode(c, base_w64_cfg) && !c->patch_applied && !c->slim_want && !c->v2_want;
+        const w64::W64Config w64_defaults =
+            w64_fidelity_want
+                ? w64::make_w64_fidelity_defaults()
+                : ((is_gfx12 && c->active_preset == ONR_RR_PRESET_QUALITY && !c->patch_applied)
+                       ? w64::make_w64_quality_defaults()
+                       : w64::W64Config{});
+        const w64::W64Config w64_cfg = w64::load_w64_config(w64_defaults);
+        const bool cap_on = capture_requested();
+        const bool w64_eligible = is_gfx12 && !c->gfx11_shaders && (c->lite_want || w64_fidelity_want) &&
+                                  !c->patch_applied && !c->slim_want && !c->v2_want && !cap_on;
+        const bool skip_w32_trunk = w64_eligible && w64_cfg.w64;
+        if (!c->engine.init(d, c->net, c->w, info.fp8_coopmat, skip_w32_trunk)) {
             const std::string err = c->engine.last_init_error().empty()
                                         ? "engine initialization failed"
                                         : c->engine.last_init_error();
@@ -2154,7 +2282,20 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
             g_log("%s", err.c_str());
             return false;
         }
-        c->engine.set_fp8_ok(c->dev.info().fp8_coopmat);
+        c->engine.set_fp8_ok(info.fp8_coopmat);
+        if (w64_eligible && !c->engine.capture_enabled()) {
+            const bool allow_d3d_enc0 = c->use_d3d || (c->vk_host && c->vk_direct_in_ok) || c->net.has("d3d_enc0_attr_f");
+            const bool w64_ok = c->engine.init_w64(d, utf8(c->shader_dir), is_gfx12, allow_d3d_enc0, &w64_cfg);
+            if (!w64_ok && (!c->engine.last_init_error().empty() || skip_w32_trunk)) {
+                const std::string err = c->engine.last_init_error().empty()
+                                            ? "[openrr w64] Wave64 initialization failed (fail-closed)"
+                                            : c->engine.last_init_error();
+                c->state = ONR_RR_STATE_FAILED;
+                c->set_message(err);
+                g_log("%s", err.c_str());
+                return false;
+            }
+        }
         c->engine.set_capture_runtime_meta(c->active_preset, c->patch_applied, false,
                                            c->custom_weights || c->engine.slim_active() || c->engine.v2_active());
         if (getenv("ONR_RR_NO_SAMPLER")) c->engine.set_history_sampler(false);   // measurements
@@ -2204,6 +2345,14 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
         if (!env_deep_override) {
             if (lx) {
                 c->engine.set_deep_on(true);
+            } else if (use_lite && c->engine.w64_initialized()) {
+                if (c->engine.w64_mode5_l45_active()) {
+                    c->engine.set_deep(5, 4, 2, 4);
+                    c->engine.set_deep_on(true);
+                } else {
+                    c->engine.set_deep(0, 4, 2, 4);
+                    c->engine.set_deep_on(false);
+                }
             } else if (use_lite && (c->active_preset == ONR_RR_PRESET_QUALITY || c->active_preset == ONR_RR_PRESET_BALANCED || c->active_preset == ONR_RR_PRESET_V2_EXPERIMENTAL)) {
                 c->engine.set_deep(5, 4, 2, 4);
                 c->engine.set_deep_on(true);
@@ -2271,8 +2420,26 @@ bool prepare_network(Ctx* c, Gpu& d, I2 render, F&& idle, bool has_opt_attr = fa
         const bool log_drs_vram = drs_vram_env && drs_vram_env[0] && drs_vram_env[0] != '0';
         if (c->engine.last_resize_allocated() || out16_alloc || log_drs_vram) {
             g_log("network sized: render %dx%d (grid %dx%d), output %dx%d, internal %dx%d", render.x, render.y, (render.x + 31) & ~31,
-                  (render.y + 31) & ~31, c->out_size.x, c->out_size.y, c->out_size.x * 3 / 2, c->out_size.y * 3 / 2);
+                  (render.y + 31) & ~31, c->out_size.x, c->out_size.y, internal_dim(c->out_size.x), internal_dim(c->out_size.y));
             if (c->vk_host || c->use_d3d) log_vram(c);
+        }
+    }
+    // Check AFTER resize() (once w64_active() becomes true for W64 frames) so frame 0 on RDNA4 W64
+    // (Standard Full/Quality and Wave64 W8A16 Fidelity) does not re-upload the 14.83 MiB Wave32 trunk weights.
+    const bool w64_serves_mode = c->engine.w64_active() &&
+        (c->engine.w64_fidelity_enabled() ? (!c->lite_want && !c->engine.lite_on())
+                                          : (c->lite_want && c->engine.lite_on()));
+    if (network && !c->engine.w32_trunk_uploaded() &&
+        (!c->engine.fast() || !w64_serves_mode || get_capture_config().enabled)) {
+        idle();
+        if (!c->engine.ensure_w32_trunk(c->dev.info().fp8_coopmat)) {
+            const std::string err = c->engine.last_init_error().empty()
+                                        ? "Wave32 trunk weight upload failed"
+                                        : c->engine.last_init_error();
+            c->state = ONR_RR_STATE_FAILED;
+            c->set_message(err);
+            g_log("%s", err.c_str());
+            return false;
         }
     }
     ensure_guides(c, d, render);
@@ -2626,14 +2793,36 @@ std::string gpu_reason(const Device& d, const std::wstring& shaders) {
     return {};
 }
 
+uint32_t resolve_preset_for_arch(uint32_t preset_in, bool gfx11_shaders) {
+    if (preset_in == uint32_t(ONR_RR_PRESET_AUTO)) {
+        return gfx11_shaders ? uint32_t(ONR_RR_PRESET_QUALITY) : uint32_t(ONR_RR_PRESET_FULL);
+    }
+    if (!gfx11_shaders) {
+        return (preset_in == uint32_t(ONR_RR_PRESET_FULL) || preset_in == uint32_t(ONR_RR_PRESET_QUALITY))
+                   ? preset_in
+                   : uint32_t(ONR_RR_PRESET_FULL);
+    }
+    return preset_in <= ONR_RR_PRESET_V2_EXPERIMENTAL ? preset_in : uint32_t(ONR_RR_PRESET_FULL);
+}
+
 void pick_kernels(Ctx* c) {
-    if (!rdna3(c->dev, c->shader_dir)) return;
-    c->shader_dir += L"-gfx11";
-    c->gfx11_shaders = true;
-    g_log("RDNA3 GPU (experimental): kernels from %s", utf8(c->shader_dir).c_str());
-    if (c->dev.info().is_radv && !c->dev.info().fp8_coopmat &&
-        c->dev.info().driver_info.find("Vulkan spoofing active") != std::string::npos) {
-        g_log("note: Vulkan spoofing is active under Wine/Proton without FP8 cooperative matrix; on an RDNA4 GPU, disable [Spoofing] VulkanExtensionSpoofing in OptiScaler.ini");
+    if (rdna3(c->dev, c->shader_dir)) {
+        c->shader_dir += L"-gfx11";
+        c->gfx11_shaders = true;
+        g_log("RDNA3 GPU (experimental): kernels from %s", utf8(c->shader_dir).c_str());
+        if (c->dev.info().is_radv && !c->dev.info().fp8_coopmat &&
+            c->dev.info().driver_info.find("Vulkan spoofing active") != std::string::npos) {
+            g_log("note: Vulkan spoofing is active under Wine/Proton without FP8 cooperative matrix; on an RDNA4 GPU, disable [Spoofing] VulkanExtensionSpoofing in OptiScaler.ini");
+        }
+    }
+    const uint32_t raw_preset = c->requested_preset_auto ? uint32_t(ONR_RR_PRESET_AUTO) : c->requested_preset_raw;
+    c->requested_preset = resolve_preset_for_arch(raw_preset, c->gfx11_shaders);
+    c->active_preset = c->requested_preset;
+    if (c->requested_preset != ONR_RR_PRESET_FULL) c->lite_want = true;
+    if (c->requested_preset_auto) {
+        g_log("preset auto resolved: %s (gfx11=%d)", preset_name(c->requested_preset), int(c->gfx11_shaders));
+    } else if (!c->gfx11_shaders && raw_preset >= ONR_RR_PRESET_BALANCED && raw_preset <= ONR_RR_PRESET_V2_EXPERIMENTAL) {
+        g_log("preset %s is RDNA3-only; remapped to Full on RDNA4", preset_name(raw_preset));
     }
 }
 
@@ -2896,9 +3085,10 @@ int32_t Create(const OnrRrCreateInfo* in, void** out) {
         if (compiler != 0) throw std::runtime_error("Create: release compiler override is disabled (pass compiler=0)");
         c->compiler_choice = 0;
         const uint32_t preset_in = in->size >= offsetof(OnrRrCreateInfo, preset) + sizeof(in->preset) ? in->preset : uint32_t(ONR_RR_PRESET_FULL);
-        c->requested_preset = preset_in <= ONR_RR_PRESET_V2_EXPERIMENTAL ? preset_in : uint32_t(ONR_RR_PRESET_FULL);
+        c->requested_preset_auto = (preset_in == uint32_t(ONR_RR_PRESET_AUTO));
+        c->requested_preset_raw = preset_in;
+        c->requested_preset = uint32_t(ONR_RR_PRESET_FULL);
         c->active_preset = c->requested_preset;
-        if (c->requested_preset != ONR_RR_PRESET_FULL) c->lite_want = true;
         uint32_t choice = in->size >= offsetof(OnrRrCreateInfo, backend) + sizeof(in->backend) ? in->backend : uint32_t(ONR_RR_BACKEND_CHOICE_VULKAN);
         if (choice > ONR_RR_BACKEND_CHOICE_VULKAN && !vkd) throw std::runtime_error("Create: unsupported backend choice");
         if (choice == ONR_RR_BACKEND_CHOICE_AUTO) {
@@ -4292,7 +4482,8 @@ DXGI_FORMAT direct_view(DXGI_FORMAT f) {
 // The guides d3d_ingest reads from the game's textures (a view each in the bound recording's table, at the guide's
 // slot), moved into a readable state; back: the moves to undo after the frame. A texture any guide must copy is
 // copied for all of them.
-void d3d_plan_direct(Ctx* c, Job& j, std::vector<D3D12_RESOURCE_BARRIER>& back) {
+void d3d_plan_direct(Ctx* c, Job& j, std::vector<D3D12_RESOURCE_BARRIER>& back,
+                     std::vector<D3D12_RESOURCE_BARRIER>* deferred_to = nullptr) {
     const OnrRrTexture* tex[G_COUNT];
     frame_textures(j.f, tex);
     DXGI_FORMAT view[G_COUNT] = {};
@@ -4326,8 +4517,13 @@ void d3d_plan_direct(Ctx* c, Job& j, std::vector<D3D12_RESOURCE_BARRIER>& back) 
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         back.push_back(b);
     }
-    if (!to.empty()) c->dx->list()->ResourceBarrier(UINT(to.size()), to.data());
-    else c->dx->barrier();
+    if (deferred_to) {
+        deferred_to->insert(deferred_to->end(), to.begin(), to.end());
+    } else if (!to.empty()) {
+        c->dx->list()->ResourceBarrier(UINT(to.size()), to.data());
+    } else {
+        c->dx->barrier();
+    }
 }
 
 // the job's guides that are not read directly, copied into dinput (one barrier each way), on the bound list
@@ -4371,7 +4567,9 @@ DXGI_FORMAT direct_uav_format(DXGI_FORMAT f) {
     }
 }
 
-bool d3d_direct_output(Ctx* c, const Job& j, Rec& r, std::vector<D3D12_RESOURCE_BARRIER>& back, bool check_input_alias = true) {
+bool d3d_direct_output(Ctx* c, const Job& j, Rec& r, std::vector<D3D12_RESOURCE_BARRIER>& back,
+                       bool check_input_alias = true,
+                       std::vector<D3D12_RESOURCE_BARRIER>* deferred_to = nullptr) {
     auto* out = static_cast<ID3D12Resource*>(j.f.output.resource);
     D3D12_RESOURCE_DESC od = out->GetDesc();
     const DXGI_FORMAT uav_fmt = direct_uav_format(od.Format);
@@ -4392,7 +4590,8 @@ bool d3d_direct_output(Ctx* c, const Job& j, Rec& r, std::vector<D3D12_RESOURCE_
     if (st != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
         D3D12_RESOURCE_BARRIER b{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
         b.Transition = {out, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-        c->dx->list()->ResourceBarrier(1, &b);
+        if (deferred_to) deferred_to->push_back(b);
+        else c->dx->list()->ResourceBarrier(1, &b);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         back.push_back(b);
     }
@@ -4487,13 +4686,49 @@ int32_t record_d3d12_frame(void* ctx, const OnrRrFrame* f, void* list, uint32_t 
         try {
             rr_marker(r.diagnostic_list, L"OpenRR: input texture preparation");
             d.stamp();
+            std::vector<D3D12_RESOURCE_BARRIER> entry_bars;
+            bool need_entry_uav = false;
             if (c->direct_ok) {
                 r.ingest = "d3d_ingest", r.pack = "d3d_pack";
-                d3d_plan_direct(c, *j, back);
+                d3d_plan_direct(c, *j, back, &entry_bars);
+                need_entry_uav = entry_bars.empty();
             }
-            d3d_copy_inputs(c, *j);
-            r.input = c->dinput.addr;
-            const bool direct_out = !hop && d3d_direct_output(c, *j, r, back);
+            bool need_copy_inputs = false;
+            for (int i = 0; i < G_COUNT; ++i) {
+                if (j->in[i].present && !j->in[i].direct) {
+                    need_copy_inputs = true;
+                    break;
+                }
+            }
+            bool direct_out = false;
+            if (need_copy_inputs) {
+                if (!entry_bars.empty()) {
+                    d.list()->ResourceBarrier(UINT(entry_bars.size()), entry_bars.data());
+                    entry_bars.clear();
+                } else if (need_entry_uav) {
+                    d.barrier();
+                    need_entry_uav = false;
+                }
+                d3d_copy_inputs(c, *j);
+                r.input = c->dinput.addr;
+                direct_out = !hop && d3d_direct_output(c, *j, r, back);
+            } else {
+                r.input = c->dinput.addr;
+                direct_out = !hop && d3d_direct_output(c, *j, r, back, /*check_input_alias=*/true, &entry_bars);
+                if (need_entry_uav) {
+                    if (entry_bars.empty()) {
+                        d.barrier();
+                    } else {
+                        D3D12_RESOURCE_BARRIER u{};
+                        u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        u.UAV.pResource = nullptr;
+                        entry_bars.push_back(u);
+                        d.list()->ResourceBarrier(UINT(entry_bars.size()), entry_bars.data());
+                    }
+                } else if (!entry_bars.empty()) {
+                    d.list()->ResourceBarrier(UINT(entry_bars.size()), entry_bars.data());
+                }
+            }
             if (!direct_out && !hop) {
                 d3d_ensure(c, c->doutput, out_bytes);
                 r.output = c->doutput.addr;
@@ -5273,6 +5508,11 @@ int32_t RecordVk(void* ctx, const OnrRrFrame* f, void* cmd) {
             c->last_fallback_in = fb_in;
             c->last_fallback_out = fb_out;
             vk_copy_inputs(c, *j, cb);
+            if (network && (c->vk_direct_in_ok || c->vk_direct_out_ok) && c->engine.hist_rw_opt_active()) {
+                const bool want_tl = direct_out && c->engine.wants_tl_hist_opt(
+                    render, direct_out, j->in[G_TL].present, j->in[G_TLMV].present, j->in[G_TLO].present);
+                c->engine.bind_vk_views_hist(d, want_tl);
+            }
             r.input = c->vinput.addr;
             if (!direct_out) {
                 vk_ensure(c, c->voutput, out_bytes);
@@ -5423,14 +5663,17 @@ extern "C" int32_t OnrRrSetFastMode(void* context, int32_t on) {
     if (!context) return ONR_RR_INVALID_ARGUMENT;
     auto* c = static_cast<Ctx*>(context);
     const bool lite = on != 0;
-    const bool lx = on == 2;
-    c->lite_want = lite;
-    c->lx_want = lx;   // 2: the experimental level on top of the mode
     bool slim_or_v2 = slim_env_requested() || v2_weights_env_requested();
-    if (!slim_or_v2) {
+    bool gfx11 = false;
+    {
         std::lock_guard l(c->m);
-        slim_or_v2 = c->slim_want || c->v2_want;
+        gfx11 = c->gfx11_shaders;
+        if (!slim_or_v2) slim_or_v2 = c->slim_want || c->v2_want;
     }
+    // RDNA 4 retired legacy _lx kernels; per the ABI contract, normalize unsupported level 2 to 1.
+    const bool lx = (on == 2) && gfx11;
+    c->lite_want = lite;
+    c->lx_want = lx;   // 2: the experimental level on top of the mode (RDNA 3 / gfx11 only)
     if (lx && slim_or_v2) {
         std::lock_guard l(c->m);
         c->lx_failed = true;
@@ -5957,6 +6200,81 @@ extern "C" int onr_test_quality_rollback_guard() {
     if (should_rollback_quality_patch(true, false, false, false, true, true, false, true)) return 6;
     // Stock weights (patch_applied=0) -> no rollback needed.
     if (should_rollback_quality_patch(false, false, false, false, false, true, false, true)) return 7;
+    return 0;
+}
+
+extern "C" int onr_test_w64_quality_routing() {
+    DeviceInfo rdna4{};
+    rdna4.fp8_coopmat = true;
+    rdna4.arch = onr::arch::GpuArch::Rdna4;
+    DeviceInfo rdna3{};
+    rdna3.fp8_coopmat = false;
+    rdna3.arch = onr::arch::GpuArch::Rdna3;
+    DeviceInfo rdna4_nofp8{};
+    rdna4_nofp8.fp8_coopmat = false;
+    rdna4_nofp8.arch = onr::arch::GpuArch::Rdna4;
+
+    if (!is_rdna4_w64_gpu_info(/*gfx11_shaders=*/false, rdna4)) return 1;
+    if (is_rdna4_w64_gpu_info(/*gfx11_shaders=*/true, rdna4)) return 2;
+    if (is_rdna4_w64_gpu_info(/*gfx11_shaders=*/false, rdna3)) return 3;
+    if (is_rdna4_w64_gpu_info(/*gfx11_shaders=*/false, rdna4_nofp8)) return 4;
+
+    w64::W64Config w64_default{};
+    if (!w64_default.w64 || !w64_default.w64_flow || !w64_default.post_turns ||
+        !w64_default.w64_dec0_2win || !w64_default.w64_flow_barrier || w64_default.w64_mode5_l45) return 16;
+
+    w64::W64Config w64_on{};
+    w64_on.w64 = true;
+    w64::W64Config w64_off{};
+    w64_off.w64 = false;
+
+    // Default W64Config{} on RDNA4: Quality routes to stock W64 Quality; Full stays ONR_RR_PRESET_FULL
+    // (runs stock W64 Full without patch); Fidelity (!lite_want) & gfx11 (!rdna4) remain 100% Wave32!
+    if (!use_w64_quality_preset_eval(true, ONR_RR_PRESET_QUALITY, true, w64_default, false, false)) return 17;
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_FULL, true, w64_default, false, false)) return 18;
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_QUALITY, false, w64_default, false, false)) return 19;
+    if (use_w64_quality_preset_eval(false, ONR_RR_PRESET_QUALITY, true, w64_default, false, false)) return 20;
+
+    // RDNA4 + Quality + lite_want + W64=1 + no capture + no diff override -> stock-weight W64 Quality!
+    if (!use_w64_quality_preset_eval(true, ONR_RR_PRESET_QUALITY, true, w64_on, false, false)) return 5;
+    // Full / Balanced / Performance / UltraPerf / V2 -> must NOT hijack!
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_FULL, true, w64_on, false, false)) return 6;
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_BALANCED, true, w64_on, false, false)) return 7;
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_PERFORMANCE, true, w64_on, false, false)) return 8;
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_ULTRA_PERFORMANCE, true, w64_on, false, false)) return 9;
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_V2_EXPERIMENTAL, true, w64_on, false, false)) return 10;
+    // Legacy W64=0, gfx11 (!rdna4), Fidelity (!lite_want), capture, diff override -> untouched!
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_QUALITY, true, w64_off, false, false)) return 11;
+    if (use_w64_quality_preset_eval(false, ONR_RR_PRESET_QUALITY, true, w64_on, false, false)) return 12;
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_QUALITY, false, w64_on, false, false)) return 13;
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_QUALITY, true, w64_on, true, false)) return 14;
+    if (use_w64_quality_preset_eval(true, ONR_RR_PRESET_QUALITY, true, w64_on, false, true)) return 15;
+    // Architecture-aware preset resolution:
+    //   RDNA4 (gfx11=false): AUTO -> Full, Full/Quality honored, legacy RDNA3 tiers 2..5 clamp to Full.
+    //   RDNA3 (gfx11=true):  AUTO -> Quality, all presets 0..5 stay 100% honored.
+    if (resolve_preset_for_arch(ONR_RR_PRESET_AUTO, false) != ONR_RR_PRESET_FULL) return 21;
+    if (resolve_preset_for_arch(ONR_RR_PRESET_AUTO, true) != ONR_RR_PRESET_QUALITY) return 22;
+    if (resolve_preset_for_arch(ONR_RR_PRESET_FULL, false) != ONR_RR_PRESET_FULL) return 23;
+    if (resolve_preset_for_arch(ONR_RR_PRESET_QUALITY, false) != ONR_RR_PRESET_QUALITY) return 23;
+    for (uint32_t p = ONR_RR_PRESET_BALANCED; p <= ONR_RR_PRESET_V2_EXPERIMENTAL; ++p) {
+        if (resolve_preset_for_arch(p, false) != ONR_RR_PRESET_FULL) return 23;
+    }
+    for (uint32_t p = ONR_RR_PRESET_FULL; p <= ONR_RR_PRESET_V2_EXPERIMENTAL; ++p) {
+        if (resolve_preset_for_arch(p, true) != p) return 24;
+    }
+    if (resolve_preset_for_arch(99u, false) != ONR_RR_PRESET_FULL) return 25;
+    if (resolve_preset_for_arch(99u, true) != ONR_RR_PRESET_FULL) return 26;
+
+    // Wave 5B: RDNA4 Fidelity Mode (Wave64 W8A16) routing & isolation:
+    //   RDNA4 + !lite_want + W64=1 + W64_FIDELITY=1 + !capture + !diff -> Wave64 W8A16 Fidelity!
+    //   RDNA3 (gfx11), Standard (lite_want=true), W64=0, W64_FIDELITY=0, capture, diff -> legacy Wave32 Fidelity!
+    if (!use_w64_fidelity_mode_eval(true, false, w64_default, true, false, false)) return 27;
+    if (use_w64_fidelity_mode_eval(true, false, w64_default, false, false, false)) return 28;
+    if (use_w64_fidelity_mode_eval(true, false, w64_off, true, false, false)) return 29;
+    if (use_w64_fidelity_mode_eval(false, false, w64_default, true, false, false)) return 30;
+    if (use_w64_fidelity_mode_eval(true, true, w64_default, true, false, false)) return 31;
+    if (use_w64_fidelity_mode_eval(true, false, w64_default, true, true, false)) return 32;
+    if (use_w64_fidelity_mode_eval(true, false, w64_default, true, false, true)) return 33;
     return 0;
 }
 

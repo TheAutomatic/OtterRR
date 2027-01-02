@@ -1,0 +1,8 @@
+#version 460
+// SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
+// Derived from d4r (dlss 4 radeon), engine/rr/rr2_x.comp (enc2, W8A16).
+#extension GL_GOOGLE_include_directive : require
+#define W64_A16 1
+#define W64_FLOW 1
+#include "stages/rr2_stage_enc2.h"
+#include "rr2_x.glsl"

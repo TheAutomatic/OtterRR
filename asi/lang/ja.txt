@@ -116,6 +116,9 @@ msgstr "パフォーマンスプリセットは標準モードでのみ利用可
 msgid "Full"
 msgstr "フル"
 
+msgid "Full (Default)"
+msgstr "フル（デフォルト）"
+
 msgid "Quality"
 msgstr "クオリティ"
 
@@ -262,8 +265,20 @@ msgstr "v2.1（実験用・非推奨）プリセットは利用できません: 
 msgid "Fidelity (Best Quality)"
 msgstr "高忠実度（最高画質）"
 
-msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM. v2.1 (Not Recommended): experimental speed-focused model with noticeably lower visual quality than Ultra Performance. Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
-msgstr "高忠実度（最高画質）：未剪定リファレンスカーネル、最高画質・最低速。フル：高速パイプライン基準（+0 MB VRAM）。バランス（既定）：推奨の画質と速度バランス（+0 MB VRAM）。ウルトラパフォーマンス：高速・省 VRAM。v2.1（実験用・非推奨）：速度重視の実験モデル（画質はウルトラパフォーマンスより大きく低下、通常利用は非推奨）。下の「詳細プリセット」で高忠実度（最高画質）・クオリティ・パフォーマンスを表示します。"
+msgid "Fidelity (Not Recommended)"
+msgstr "Fidelity（非推奨）"
 
-msgid "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
-msgstr "上のドロップダウンに追加プリセット（高忠実度（最高画質）、クオリティ、パフォーマンス）を表示します。"
+msgid "Full (Default): Wave64 stock-weight baseline (highest recommended quality). Quality: faster Wave64 preset with minimal quality impact. Enable More Presets below for Fidelity (Not Recommended)."
+msgstr "フル（デフォルト）：Wave64 純正ウェイト基準（推奨最高画質）。クオリティ：画質への影響を最小限に抑えた高速 Wave64 プリセット。下の「詳細プリセット」で Fidelity（非推奨）を表示します。"
+
+msgid "Quality (Default)"
+msgstr "クオリティ（デフォルト）"
+
+msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Quality (Default): recommended fast RDNA3 preset (+0 MB VRAM). Ultra Performance: maximum speed & lower VRAM. Enable More Presets below for Balanced, Performance, and v2.1 (Not Recommended)."
+msgstr "高忠実度（最高画質）：未剪定リファレンスカーネル、最高画質・最低速。フル：高速パイプライン基準（+0 MB VRAM）。クオリティ（デフォルト）：推奨 RDNA3 高速プリセット（+0 MB VRAM）。ウルトラパフォーマンス：最高速度と省 VRAM。下の「詳細プリセット」でバランス・パフォーマンス・v2.1（実験用・非推奨）を表示します。"
+
+msgid "Show additional presets (Balanced, Performance, v2.1 (Not Recommended)) in the dropdown above."
+msgstr "上のドロップダウンに追加プリセット（バランス、パフォーマンス、v2.1（実験用・非推奨））を表示します。"
+
+msgid "Show additional preset (Fidelity (Not Recommended)) in the dropdown above."
+msgstr "上のドロップダウンに追加プリセット（Fidelity（非推奨））を表示します。"

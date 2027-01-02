@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT
+// rr2_downsample_kernel_static_hdr (3:2, static, HDR, transparency layer, TLMV=0, TLO=0)
+// DLAA / high-scale (>80%) 20x20 TL LDS variant with row-strip turns synchronization
+// (sampled layout: b0 hist_tex[8], b1 hist_uav[8], BDA dst/tl/pmv).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT_DS_TL_TILE 20
+#include "downsample_tl_turns.glsl"

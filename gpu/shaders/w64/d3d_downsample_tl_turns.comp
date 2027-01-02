@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT
+// d3d_downsample_tl (3:2, static, HDR, transparency layer, TLMV=0, TLO=0, D3D12 views layout)
+// with row-strip turns synchronization (b0 tex[16], b1 outs[3], b2 hist_tex[6]).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifndef D3D_TEX
+#define D3D_TEX 1
+#endif
+#ifndef D3D_UAV
+#define D3D_UAV 1
+#endif
+#include "downsample_tl_turns.glsl"

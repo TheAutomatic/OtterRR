@@ -439,6 +439,19 @@ class BuildPolicyTests(unittest.TestCase):
             for suffix in ('f_lt', 'fl_lt'):
                 self.assertEqual(producer.dimensions((out_g12/f'dec_up_96_128_128_{suffix}.spv').read_bytes()), (64, 1, 1))
                 self.assertEqual(producer.dimensions((out_g11/f'dec_up_96_128_128_{suffix}.spv').read_bytes()), (128, 1, 1))
+            self.assertEqual(len(list(out_g12.glob('*.spv'))), 162, 'unexpected RDNA4 SPV count')
+            self.assertEqual(len(list(out_g11.glob('*.spv'))), 130, 'unexpected RDNA3 gfx11 SPV count')
+            for w8a16_stem in ('post_turns_fidelity', 'downsample_tl_turns_dlaa', 'd3d_downsample_tl_turns_dlaa',
+                               'w64_enc1_fl_w8a16', 'w64_enc2_fl_w8a16', 'w64_dec0_0_w8a16', 'w64_dec0_1_w8a16'):
+                self.assertTrue((out_g12/f'{w8a16_stem}.spv').is_file(), f'missing RDNA4 {w8a16_stem}.spv')
+                self.assertFalse((out_g11/f'{w8a16_stem}.spv').exists(), f'RDNA4-only {w8a16_stem}.spv leaked into gfx11')
+            for forbidden_g12 in (
+                'w64_enc0_fl_w8a16', 'w64_enc0_d3d_fl_w8a16',
+                'dec_up_32_64_64_f_hfa_lt', 'enc_slim_1p_4w_shqk_lt', 'dec_l2_1p_2w_lt',
+                'enc_stage_160_256_160_f_relu_lt', 'enc0_stage_32_64_f_relu_lt',
+                'dec_up_32_64_64_f_hfa_relu_lt', 'enc0_attr_f_k32sss_lt', 'd3d_enc0_attr_f_k32sss_lt',
+            ):
+                self.assertFalse((out_g12/f'{forbidden_g12}.spv').exists(), f'retired RDNA4 shader {forbidden_g12}.spv still built')
             for lx_stem in (
                 'enc0_attr_f', 'enc0_attr_f_w', 'd3d_enc0_attr_f', 'd3d_enc0_attr_f_w',
                 'post_f', 'post_dlt_f',
@@ -447,7 +460,7 @@ class BuildPolicyTests(unittest.TestCase):
                 'enc_stage_96_128_128_f', 'dec_up_96_128_128_f', 'dec_dfn_96_128_f',
                 'dec_up_128_128_160_f',
             ):
-                self.assertTrue((out_g12/f'{lx_stem}_lx.spv').is_file(), f'missing gfx12 {lx_stem}_lx.spv')
+                self.assertFalse((out_g12/f'{lx_stem}_lx.spv').exists(), f'retired gfx12 {lx_stem}_lx.spv still built')
                 g11_spv = out_g11/f'{lx_stem}_lx.spv'
                 self.assertTrue(g11_spv.is_file(), f'missing gfx11 {lx_stem}_lx.spv')
                 g11_bytes = g11_spv.read_bytes()
@@ -510,13 +523,17 @@ class BuildPolicyTests(unittest.TestCase):
         self.assertEqual(len(lx_stems), 18, f'expected 18 _lx stems, got {len(lx_stems)}')
         self.assertTrue(lx_stems.issubset(all_lt), f'_lx stems not in _lt: {sorted(lx_stems - all_lt)}')
         sh = root / 'build/asi/stage/OtterRR/shaders'
+        sh_g11 = root / 'build/asi/stage/OtterRR/shaders-gfx11'
         if not sh.is_dir():
             sh = root / 'build/v017-asi/stage/openrr-amd/shaders'
         if sh.is_dir():
             for s in all_lt:
                 self.assertTrue((sh / f'{s}_lt.spv').is_file(), f'missing {s}_lt.spv')
+        if sh_g11.is_dir():
+            for s in all_lt:
+                self.assertTrue((sh_g11 / f'{s}_lt.spv').is_file(), f'missing gfx11 {s}_lt.spv')
             for s in lx_stems:
-                self.assertTrue((sh / f'{s}_lx.spv').is_file(), f'missing {s}_lx.spv')
+                self.assertTrue((sh_g11 / f'{s}_lx.spv').is_file(), f'missing gfx11 {s}_lx.spv')
 
     def test_parallel_jobs_deterministic_and_bounded(self):
         for i, name in enumerate(('extra_a', 'extra_b')):

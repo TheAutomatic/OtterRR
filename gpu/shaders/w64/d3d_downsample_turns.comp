@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT
+// d3d_downsample (3:2, static, HDR, no transparency, D3D12 UAV output) with row-strip turns sync
+// and vectorized 128-thread (2xWave64) horizontal 4-output chunks (derived from d4r rr2_down64).
+// Produces 16x16 output pixels per workgroup (host grid unchanged) while cutting SCOPE_DEV
+// global loads per workgroup by 5.6x and L2 read traffic by 3.3x (bit-exact FP16 filter math).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#ifndef D3D_UAV
+#define D3D_UAV 1
+#endif
+layout(local_size_x = 16, local_size_y = 8) in;
+#include "onr_common.glsl"
+#include "onr_rows64.glsl"
+layout(set = 0, binding = 1) uniform writeonly image2D outs[2];
+
+layout(push_constant, scalar) uniform P {
+    F16Buf rg;            // 0: slice, 2 halves per pixel, row pitch = slice.x
+    F16Buf b;             // 8: slice, 1 half per pixel
+    F16Buf dst;           // 16: origin x | y << 16 in the D3D12 output texture
+    F32Buf exposure;      // 24: [0] = exposure
+    ivec2 in_size;        // 32: internal resolution
+    ivec2 out_size;       // 40
+    ivec2 out_origin;     // 48: first output pixel of this slice
+    ivec2 out_end;        // 56: exclusive
+    ivec2 slice;          // 64: row pitch, rows
+    ivec2 slice_x;        // 72: slice columns [x0, x1) in internal coordinates
+    // DownsampleTurnsPC extension (80..103, total 104 B <= 244 B)
+    uint64_t rows_addr;   // 80: BDA of post row counters
+    uint row_y0;          // 88: first downsample workgroup row in this band
+    uint wait_blocks;     // 92: post workgroups per row (div_up(in_size.x, 16))
+    uint post_rows_total; // 96: total post block rows (div_up(in_size.y, 32))
+    uint diag_epoch;      // 100: 0 = diag off, non-zero = spin-timeout diag epoch
+} pc;
+
+// Coherent BDA views for unbarriered post_turns -> downsample_turns handoff (out_rg / out_b).
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CohRg10Buf {
+    uvec4 w0;
+    uvec4 w1;
+    uvec2 w2;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CohB6Buf {
+    uvec4 h0;
+    uvec2 h1;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CohU32Buf { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer CohU16Buf { uint16_t v[]; };
+
+#ifdef LT_DS_NOCLAMP
+#define DS_CLAMP(val_, lo_, hi_) (val_)
+#else
+#define DS_CLAMP(val_, lo_, hi_) clamp((val_), (lo_), (hi_))
+#endif
+
+f16vec3 taps_even(f16vec3 a, f16vec3 b, f16vec3 c, f16vec3 d, f16vec3 e) {
+    precise f16vec3 acc = fma(f16vec3(hbits(0xa94bu)), a, f16vec3(0.0hf));
+    acc = fma(f16vec3(hbits(0x2d96u)), b, acc);
+    acc = fma(f16vec3(hbits(0x38f6u)), c, acc);
+    acc = fma(f16vec3(hbits(0x35f4u)), d, acc);
+    acc = fma(f16vec3(hbits(0xa8e7u)), e, acc);
+    return acc;
+}
+
+f16vec3 taps_odd(f16vec3 a, f16vec3 b, f16vec3 c, f16vec3 d, f16vec3 e) {
+    precise f16vec3 acc = fma(f16vec3(hbits(0xa8e7u)), a, f16vec3(0.0hf));
+    acc = fma(f16vec3(hbits(0x35f4u)), b, acc);
+    acc = fma(f16vec3(hbits(0x38f6u)), c, acc);
+    acc = fma(f16vec3(hbits(0x2d96u)), d, acc);
+    acc = fma(f16vec3(hbits(0xa94bu)), e, acc);
+    return acc;
+}
+
+// 28 source rows x 16 filtered output columns (planar rg + b, 2688 B LDS; coalesced b128+b64 writes).
+shared uint h_rg[28 * 16];
+shared uint16_t h_b[28 * 16];
+
+f16vec3 load_hrow(uint idx) {
+    return f16vec3(unpackFloat2x16(h_rg[idx]), uint16BitsToFloat16(h_b[idx]));
+}
+
+void main() {
+    uint wg_y = pc.row_y0 + gl_WorkGroupID.y;
+    ivec2 dst0 = pc.out_origin;
+    ivec2 dst1 = min(pc.out_end, pc.out_size);
+    ivec2 block = dst0 + ivec2(int(gl_WorkGroupID.x) * 16, int(wg_y) * 16);
+    ivec2 base = (3 * block) / 2 - 2;
+    int r0 = clamp(base.y, 0, pc.in_size.y - 1);
+    int r1 = clamp(base.y + 27, 0, pc.in_size.y - 1);
+    if (pc.rows_addr != 0ul && pc.wait_blocks > 0u && pc.post_rows_total > 0u) {
+        int max_post_row = int(pc.post_rows_total) - 1;
+        int first_row = clamp(r0 >> 5, 0, max_post_row);
+        int last_row = clamp(r1 >> 5, 0, max_post_row);
+#if defined(W64_SPIN_DIAG) && W64_SPIN_DIAG
+        uint diag_word_off = (pc.diag_epoch != 0u) ? ((pc.post_rows_total + 63u) & ~63u) : 0u;
+        row_wait_range_diag(pc.rows_addr, 0u, first_row, last_row, pc.wait_blocks,
+                            diag_word_off, 2u, pc.diag_epoch, uvec2(gl_WorkGroupID.x, wg_y));
+#else
+        row_wait_range(pc.rows_addr, 0u, first_row, last_row, pc.wait_blocks);
+#endif
+    }
+
+    int lo = pc.slice_x.x;
+    int hi = min(min(pc.slice_x.y, lo + pc.slice.x), pc.in_size.x);
+    uint item = gl_LocalInvocationIndex;
+    [[branch]] if (item < 112u) {
+        int x0 = base.x + 6 * int(item & 3u);
+        int ry = clamp(base.y + int(item >> 2u), 0, pc.in_size.y - 1);
+        int row_off = ry * pc.slice.x - lo;
+        f16vec3 t[10];
+        // Vectorized interior path: 10 contiguous texels via 3 rg + 2 b coherent vector loads.
+        // Guard base.x + 29 < hi so aligned 24 B blue load stays strictly inside [lo, hi) even unpadded.
+        [[branch]] if (base.x >= lo && base.x + 29 < hi && (uint(uint64_t(pc.b)) & 2u) == 0u) {
+            uint a = uint(row_off + x0);
+            CohRg10Buf rgp = AT32(CohRg10Buf, pc.rg, a, 4u);
+            uvec4 w0 = rgp.w0;
+            uvec4 w1 = rgp.w1;
+            uvec2 w2 = rgp.w2;
+            uint w[10] = uint[10](w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y);
+
+            CohB6Buf bp = AT32(CohB6Buf, pc.b, a >> 1u, 4u);
+            uvec4 h0 = bp.h0;
+            uvec2 h1 = bp.h1;
+            uint h[6] = uint[6](h0.x, h0.y, h0.z, h0.w, h1.x, h1.y);
+            bool b_odd = (a & 1u) != 0u;
+            [[unroll]] for (uint k = 0u; k < 10u; ++k) {
+                uint b16 = ((k & 1u) == 0u) ? (b_odd ? (h[k >> 1u] >> 16u) : h[k >> 1u])
+                                            : (b_odd ? h[(k + 1u) >> 1u] : (h[k >> 1u] >> 16u));
+                t[k] = f16vec3(unpackFloat2x16(w[k]), uint16BitsToFloat16(uint16_t(b16 & 0xffffu)));
+            }
+        } else {
+            [[unroll]] for (int k = 0; k < 10; ++k) {
+                int cx = clamp(x0 + k, 0, pc.in_size.x - 1);
+#ifndef LT_DS_FAST
+                if (cx < lo || cx >= hi) {
+                    t[k] = f16vec3(0.0hf);
+                    continue;
+                }
+#endif
+                uint a = uint(row_off + cx);
+                uint rgu = AT32(CohU32Buf, pc.rg, a, 4u).v[0];
+                uint16_t bu = AT32(CohU16Buf, pc.b, a, 2u).v[0];
+                t[k] = f16vec3(unpackFloat2x16(rgu), uint16BitsToFloat16(bu));
+            }
+        }
+
+        // Four horizontal outputs per thread sharing min/max clamps across overlapping taps.
+        f16vec3 v[4];
+        f16vec3 a1 = min(t[5], t[6]), b1 = max(t[5], t[6]);
+        [[branch]] if ((block.x & 1) == 0) {
+            f16vec3 a0 = min(t[3], t[4]), a2 = min(a0, a1);
+            f16vec3 b0 = max(t[3], t[4]), b2 = max(b0, b1);
+            v[0] = DS_CLAMP(taps_even(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), min(t[2], a0)), max(max(t[0], t[1]), max(t[2], b0)));
+            v[1] = DS_CLAMP(taps_odd (t[2], t[3], t[4], t[5], t[6]), min(t[2], a2), max(t[2], b2));
+            v[2] = DS_CLAMP(taps_even(t[3], t[4], t[5], t[6], t[7]), min(t[7], a2), max(t[7], b2));
+            v[3] = DS_CLAMP(taps_odd (t[5], t[6], t[7], t[8], t[9]), min(min(t[7], t[8]), min(t[9], a1)), max(max(t[7], t[8]), max(t[9], b1)));
+        } else {
+            f16vec3 a0 = min(min(t[2], t[3]), t[4]), a2 = min(min(t[7], t[8]), a1);
+            f16vec3 b0 = max(max(t[2], t[3]), t[4]), b2 = max(max(t[7], t[8]), b1);
+            v[0] = DS_CLAMP(taps_odd (t[1], t[2], t[3], t[4], t[5]), min(min(t[1], t[5]), a0), max(max(t[1], t[5]), b0));
+            v[1] = DS_CLAMP(taps_even(t[2], t[3], t[4], t[5], t[6]), min(a0, a1), max(b0, b1));
+            v[2] = DS_CLAMP(taps_odd (t[4], t[5], t[6], t[7], t[8]), min(t[4], a2), max(t[4], b2));
+            v[3] = DS_CLAMP(taps_even(t[5], t[6], t[7], t[8], t[9]), min(t[9], a2), max(t[9], b2));
+        }
+
+        uint at = item * 4u;
+        h_rg[at + 0u] = packFloat2x16(v[0].xy);
+        h_rg[at + 1u] = packFloat2x16(v[1].xy);
+        h_rg[at + 2u] = packFloat2x16(v[2].xy);
+        h_rg[at + 3u] = packFloat2x16(v[3].xy);
+        h_b[at + 0u] = float16BitsToUint16(v[0].z);
+        h_b[at + 1u] = float16BitsToUint16(v[1].z);
+        h_b[at + 2u] = float16BitsToUint16(v[2].z);
+        h_b[at + 3u] = float16BitsToUint16(v[3].z);
+    }
+    barrier();
+
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    ivec2 pix = block + ivec2(lid.x, 2 * lid.y);
+    if (pix.x >= dst1.x || pix.y >= dst1.y) return;
+
+    f16vec3 t[7];
+    uint o = uint(3 * lid.y * 16 + lid.x);
+    [[unroll]] for (uint k = 0u; k < 7u; ++k) t[k] = load_hrow(o + k * 16u);
+
+    f16vec3 v[2];
+    [[branch]] if ((block.y & 1) == 0) {
+        f16vec3 lo_m = min(min(t[2], t[3]), t[4]), hi_m = max(max(t[2], t[3]), t[4]);
+        v[0] = DS_CLAMP(taps_even(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), lo_m), max(max(t[0], t[1]), hi_m));
+        v[1] = DS_CLAMP(taps_odd (t[2], t[3], t[4], t[5], t[6]), min(min(t[5], t[6]), lo_m), max(max(t[5], t[6]), hi_m));
+    } else {
+        f16vec3 lo_m = min(min(t[2], t[3]), min(t[4], t[5])), hi_m = max(max(t[2], t[3]), max(t[4], t[5]));
+        v[0] = DS_CLAMP(taps_odd (t[1], t[2], t[3], t[4], t[5]), min(t[1], lo_m), max(t[1], hi_m));
+        v[1] = DS_CLAMP(taps_even(t[2], t[3], t[4], t[5], t[6]), min(t[6], lo_m), max(t[6], hi_m));
+    }
+
+    float inv_e = rcp_rn(pc.exposure.v[0]);
+    uint org = uint(uint64_t(pc.dst));
+    ivec2 dst_off = ivec2(org & 65535u, org >> 16);
+    [[unroll]] for (int r = 0; r < 2; ++r) {
+        if (pix.y + r >= dst1.y) continue;
+        vec3 vf = vec3(v[r]);
+        f16vec4 q = f16vec4(1.0hf);
+        [[unroll]] for (int c = 0; c < 3; ++c) {
+            float x = vf[c] > fbits(0x38d1b717u) ? min(vf[c], 3.0) : fbits(0x38d1b717u);
+            precise float tt = (x * fbits(0x4031c71cu)) * fbits(0x40549a78u);
+            precise float ee = exp2(tt);
+            precise float yy = ((ee - 1.0) * fbits(0x3c23d70au)) * inv_e;
+            q[c] = half_rz(yy);
+        }
+        imageStore(outs[0], pix + ivec2(0, r) + dst_off, vec4(q));
+    }
+}

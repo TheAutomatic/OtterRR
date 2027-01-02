@@ -1,0 +1,7 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
+// RDNA 4 Wave64 4-wave cooperating kernel for dec3_0 (C=128, CL=160, 2D flow64).
+#include "stages/rr2_stage_dec3_0.h"
+#define W64_FLOW 1
+#include "rr2_d.glsl"

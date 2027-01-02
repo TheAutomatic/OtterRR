@@ -8,16 +8,26 @@
 // of its own (same weight and motion, clamped to its 3x3, not re-exposed) and replaces 1 - a per channel.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#if !defined(ONR_GFX11) || !ONR_GFX11
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
 #include "onr_common.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
 #ifdef D3D_TEX
+#if defined(ONR_GFX11) && ONR_GFX11
 #extension GL_EXT_samplerless_texture_functions : require
+#endif
 layout(set = 0, binding = 0) uniform texture2D tex[16];
+#if !defined(ONR_GFX11) || !ONR_GFX11
+layout(set = 0, binding = 2) uniform texture2D hist_tex[6];
+#endif
+#elif !defined(ONR_GFX11) || !ONR_GFX11
+layout(set = 0, binding = 0) uniform texture2D hist_tex[8];
 #endif
 #ifdef D3D_UAV
 // d3d_downsample (D3D12 path): the rgba16f output texture itself (descriptor 16 of set 0), dst = origin x | y << 16;
 // the store keeps the bits
-layout(set = 0, binding = 1) uniform writeonly image2D outs[2];
+layout(set = 0, binding = 1) uniform writeonly image2D outs[3];
 #endif
 
 layout(push_constant, scalar) uniform P {
@@ -152,6 +162,16 @@ vec2 hist_mv(ivec2 n, vec2 al) {
         ivec2 t = clamp(ivec2(round_away(al.x), round_away(al.y)), ivec2(0), pc.tlmv_size - 1);
         return vec2(EL(F16x2Buf, pc.tlmv, uint(t.y * pc.tlmv_size.x + t.x), 4u)) * pc.tlmv_scale;
     }
+#if !defined(ONR_GFX11) || !ONR_GFX11
+    if ((pc.reset & 2u) != 0u) {
+        ivec2 p = clamp(n, ivec2(0), pc.lr_size - 1);
+#ifdef D3D_TEX
+        return texelFetch(hist_tex[4], p, 0).xy * pc.mv_scale;
+#else
+        return texelFetch(hist_tex[2u + ((pc.reset >> 2u) & 1u)], p, 0).xy * pc.mv_scale;
+#endif
+    }
+#endif
     return fetch(pc.pmv, pc.lr_size, n).xy * pc.mv_scale;
 }
 
@@ -294,10 +314,10 @@ void main() {
 #ifdef LT_DS_TLLDS
     bool tl_zero = tl_lds;
     for (uint i = 0u; i < gl_NumSubgroups; ++i) tl_zero = tl_zero && tl_wany[i] == 0u;
-    if (tl_zero && pc.reset == 0u && uint64_t(pc.op) == 0ul) nz = 0u;
+    if (tl_zero && (pc.reset & 1u) == 0u && uint64_t(pc.op) == 0ul) nz = 0u;
     else
 #endif
-    if (pc.reset == 0u) {
+    if ((pc.reset & 1u) == 0u) {
         nz = 0u;
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx) {
@@ -321,7 +341,7 @@ void main() {
         vec3 ocur = bilinear(pc.op, pc.lr_size, uv).rgb;
         vec4 h = cur;
         vec3 oh = ocur;
-        if (pc.reset == 0u) {
+        if ((pc.reset & 1u) == 0u) {
             h = bilinear(pc.hist_in, pc.out_size, huv);
             h.rgb *= E / max(pc.exposure.v[1], fbits(0x3ba3d70au));
             for (int c = 0; c < 4; ++c) h[c] = h[c] <= lo4[c] ? lo4[c] : (h[c] >= hi4[c] ? hi4[c] : h[c]);
@@ -346,7 +366,7 @@ void main() {
         vec4 cur = bilinear_tl((fo + pc.offset_out) / vec2(pc.out_size));
         cur.rgb *= E;
         vec4 h = cur;
-        if (pc.reset == 0u) {
+        if ((pc.reset & 1u) == 0u) {
             vec2 mv = hist_mv(n, al);
             h = bilinear(pc.hist_in, pc.out_size, (vec2(o) + mv + 0.5) / vec2(pc.out_size));
             h.rgb *= E / max(pc.exposure.v[1], fbits(0x3ba3d70au));

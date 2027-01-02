@@ -900,9 +900,18 @@ struct NgxHost {
     }
 };
 
+struct VramSample {
+    bool ok = false;
+    uint64_t local_usage = 0;
+    uint64_t local_budget = 0;
+    uint64_t nonlocal_usage = 0;
+    uint64_t nonlocal_budget = 0;
+};
+
 struct DxCtx {
     ComPtr<IDXGIFactory6> fac;
     ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<IDXGIAdapter3> adapter3;
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12CommandQueue> q;
     ComPtr<ID3D12CommandAllocator> ca;
@@ -942,6 +951,7 @@ struct DxCtx {
         }
         require(pick != nullptr, "No matching D3D12 hardware adapter found");
         adapter = pick;
+        adapter.As(&adapter3);
         check_hr(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)), "D3D12CreateDevice");
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -972,6 +982,31 @@ struct DxCtx {
             check_hr(fence->SetEventOnCompletion(val, ev), "SetEventOnCompletion");
             require(WaitForSingleObject(ev, 60000) == WAIT_OBJECT_0, "GPU fence wait timed out");
         }
+    }
+
+    void sync_idle() {
+        check_hr(ca->Reset(), "Idle ca->Reset");
+        check_hr(cl->Reset(ca.Get(), nullptr), "Idle cl->Reset");
+        sync();
+    }
+
+    VramSample query_vram() const {
+        VramSample s{};
+        if (!adapter3) return s;
+        DXGI_QUERY_VIDEO_MEMORY_INFO loc{}, nloc{};
+        const HRESULT hr_l = adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &loc);
+        const HRESULT hr_n = adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nloc);
+        if (SUCCEEDED(hr_l)) {
+            s.ok = true;
+            s.local_usage = loc.CurrentUsage;
+            s.local_budget = loc.Budget;
+        }
+        if (SUCCEEDED(hr_n)) {
+            s.ok = true;
+            s.nonlocal_usage = nloc.CurrentUsage;
+            s.nonlocal_budget = nloc.Budget;
+        }
+        return s;
     }
 };
 
@@ -1156,6 +1191,7 @@ int main(int argc, char** argv) {
 
         DxCtx dx;
         dx.init(args.adapter);
+        const VramSample vram_before_ngx = dx.query_vram();
         NgxHost ngx;
         ngx.load(openrr::u8::path(args.loader));
 
@@ -1178,6 +1214,7 @@ int main(int argc, char** argv) {
         const std::wstring app_data_w = out_dir.wstring();
         const NVSDK_NGX_Result ir = ngx.init(dx.dev.Get(), app_data_w.c_str(), &info);
         require(NVSDK_NGX_SUCCEED(ir), "NGX Init failed: " + std::to_string(uint32_t(ir)));
+        const VramSample vram_after_ngx_init = dx.query_vram();
 
         g_phase = "ngx_params";
         NVSDK_NGX_Parameter* create_params = nullptr;
@@ -1215,6 +1252,7 @@ int main(int argc, char** argv) {
         require(NVSDK_NGX_SUCCEED(cr) && handle != nullptr, "NGX CreateFeature(RR) failed: " + std::to_string(uint32_t(cr)));
         dx.sync();
         if (args.post_create_wait_ms > 0) Sleep(args.post_create_wait_ms);
+        const VramSample vram_after_create = dx.query_vram();
 
         const auto loaded_mods = ngx.enumerate_ngx_modules();
         const std::string loaded_providers = ngx.detect_loaded_providers();
@@ -1422,6 +1460,12 @@ int main(int argc, char** argv) {
             }
             std::printf("[replay] GPU preload done (%zu textures resident)\n", tex_cache.size());
         }
+        const VramSample vram_after_preload = args.preload_gpu ? dx.query_vram() : vram_after_create;
+        VramSample vram_after_first_eval{};
+        VramSample vram_after_warmup{};
+        VramSample vram_after_eval{};
+        bool have_first_eval_vram = false;
+        bool have_warmup_vram = false;
 
         g_phase = "eval_loop";
         const int total_passes = args.warmup_runs + args.timed_runs;
@@ -1525,6 +1569,14 @@ int main(int argc, char** argv) {
             }
 
             dx.sync();
+            if (!have_first_eval_vram && pass == 0 && fi == f0) {
+                vram_after_first_eval = dx.query_vram();
+                have_first_eval_vram = true;
+            }
+            if (!have_warmup_vram && args.warmup_runs > 0 && pass == args.warmup_runs - 1 && fi == f1 - 1) {
+                vram_after_warmup = dx.query_vram();
+                have_warmup_vram = true;
+            }
 
             if (is_timed_pass) {
                 uint64_t* ts = nullptr;
@@ -1561,6 +1613,8 @@ int main(int argc, char** argv) {
             }
             }
         }
+        vram_after_eval = dx.query_vram();
+        if (!have_warmup_vram) vram_after_warmup = vram_after_first_eval;
 
         // Post-loop: write outputs and run verification outside the temporal GPU loop.
         g_phase = "post_write";
@@ -1641,6 +1695,42 @@ int main(int argc, char** argv) {
                          max_eval_gap_ms);
         }
 
+        auto trace = [&](const char* step) {
+            g_phase = step;
+            if (args.trace_teardown) std::fprintf(stderr, "[teardown] %s\n", step);
+        };
+        trace("ngx_release");
+        ngx.release(handle);
+        if (ngx.destroy_p) {
+            if (eval_params && eval_params != create_params) {
+                trace("ngx_destroy_eval_params");
+                ngx.destroy_p(eval_params);
+            }
+            if (create_params) {
+                trace("ngx_destroy_create_params");
+                ngx.destroy_p(create_params);
+            }
+        }
+        dx.sync_idle();
+        Sleep(20);
+        const VramSample vram_after_release = dx.query_vram();
+
+        static constexpr double kMiB = 1048576.0;
+        auto to_mib = [](uint64_t b) -> double { return double(b) / kMiB; };
+        auto delta_mib = [](uint64_t hi, uint64_t lo) -> double { return (hi > lo) ? double(hi - lo) / kMiB : 0.0; };
+        const uint64_t peak_eval_local = std::max({vram_after_first_eval.local_usage, vram_after_warmup.local_usage, vram_after_eval.local_usage});
+        const uint64_t peak_eval_nonlocal = std::max({vram_after_first_eval.nonlocal_usage, vram_after_warmup.nonlocal_usage, vram_after_eval.nonlocal_usage});
+        const uint64_t out_rb_bytes = out_rb_sz;
+        const bool vram_ok = vram_before_ngx.ok && vram_after_create.ok && vram_after_preload.ok && vram_after_eval.ok;
+        const double vram_rr_create_delta_mb = vram_ok ? delta_mib(vram_after_create.local_usage, vram_before_ngx.local_usage) : 0.0;
+        const double vram_rr_eval_delta_mb = vram_ok ? delta_mib(peak_eval_local, vram_after_preload.local_usage) : 0.0;
+        const double vram_rr_total_delta_mb = vram_rr_create_delta_mb + vram_rr_eval_delta_mb;
+        const double vram_rr_release_freed_mb = (vram_ok && vram_after_release.ok) ? delta_mib(peak_eval_local, vram_after_release.local_usage) : 0.0;
+        const double vram_preload_delta_mb = vram_ok ? delta_mib(vram_after_preload.local_usage, vram_after_create.local_usage) : 0.0;
+        const double vram_peak_local_mb = vram_ok ? to_mib(peak_eval_local) : 0.0;
+        const double vram_peak_nonlocal_mb = vram_ok ? to_mib(peak_eval_nonlocal) : 0.0;
+        const double vram_budget_local_mb = vram_ok ? to_mib(vram_after_eval.local_budget) : 0.0;
+
         std::ostringstream sum;
         sum << "{\n"
             << "  \"format\": \"raw_ngx_replay_v2\",\n"
@@ -1674,6 +1764,26 @@ int main(int argc, char** argv) {
             << "  \"min_gpu_ms\": " << min_ms << ",\n"
             << "  \"max_gpu_ms\": " << max_ms << ",\n"
             << "  \"cv_pct\": " << cv_pct << ",\n"
+            << "  \"vram_rr_total_delta_mb\": " << vram_rr_total_delta_mb << ",\n"
+            << "  \"vram_rr_create_delta_mb\": " << vram_rr_create_delta_mb << ",\n"
+            << "  \"vram_rr_eval_delta_mb\": " << vram_rr_eval_delta_mb << ",\n"
+            << "  \"vram_rr_release_freed_mb\": " << vram_rr_release_freed_mb << ",\n"
+            << "  \"vram_preload_delta_mb\": " << vram_preload_delta_mb << ",\n"
+            << "  \"vram_peak_local_mb\": " << vram_peak_local_mb << ",\n"
+            << "  \"vram_peak_nonlocal_mb\": " << vram_peak_nonlocal_mb << ",\n"
+            << "  \"vram_budget_local_mb\": " << vram_budget_local_mb << ",\n"
+            << "  \"vram\": {\n"
+            << "    \"available\": " << (vram_ok ? "true" : "false") << ",\n"
+            << "    \"before_ngx_local_mb\": " << to_mib(vram_before_ngx.local_usage) << ",\n"
+            << "    \"after_ngx_init_local_mb\": " << to_mib(vram_after_ngx_init.local_usage) << ",\n"
+            << "    \"after_create_local_mb\": " << to_mib(vram_after_create.local_usage) << ",\n"
+            << "    \"after_preload_local_mb\": " << to_mib(vram_after_preload.local_usage) << ",\n"
+            << "    \"after_first_eval_local_mb\": " << to_mib(vram_after_first_eval.local_usage) << ",\n"
+            << "    \"after_warmup_local_mb\": " << to_mib(vram_after_warmup.local_usage) << ",\n"
+            << "    \"after_eval_local_mb\": " << to_mib(vram_after_eval.local_usage) << ",\n"
+            << "    \"after_release_local_mb\": " << to_mib(vram_after_release.local_usage) << ",\n"
+            << "    \"out_readback_buf_mb\": " << to_mib(out_rb_bytes) << "\n"
+            << "  },\n"
             << "  \"gpu_ms_per_frame\": [";
         for (size_t i = 0; i < gpu_ms_list.size(); ++i) {
             if (i) sum << ", ";
@@ -1700,22 +1810,6 @@ int main(int argc, char** argv) {
         sum << "],\n  \"live_ref_checks\": " << verify_json << "\n}\n";
         write_file_bytes(out_dir / "replay_summary.json", sum.str().data(), sum.str().size());
 
-        auto trace = [&](const char* step) {
-            g_phase = step;
-            if (args.trace_teardown) std::fprintf(stderr, "[teardown] %s\n", step);
-        };
-        trace("ngx_release");
-        ngx.release(handle);
-        if (ngx.destroy_p) {
-            if (eval_params && eval_params != create_params) {
-                trace("ngx_destroy_eval_params");
-                ngx.destroy_p(eval_params);
-            }
-            if (create_params) {
-                trace("ngx_destroy_create_params");
-                ngx.destroy_p(create_params);
-            }
-        }
         trace("release_d3d_resources");
         out_rb.Reset();
         preloaded.clear();
@@ -1726,6 +1820,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         const int exit_rc = (saw_nonzero_output && total_nonfinite_rgb == 0) ? 0 : 2;
+        std::printf("[replay] vram(MiB): rr_total=+%.1f (create=+%.1f eval=+%.1f) release_freed=%.1f preload=+%.1f peak_local=%.1f peak_nonlocal=%.1f budget=%.1f (out_rb=%.1f)\n",
+                    vram_rr_total_delta_mb, vram_rr_create_delta_mb, vram_rr_eval_delta_mb,
+                    vram_rr_release_freed_mb, vram_preload_delta_mb, vram_peak_local_mb,
+                    vram_peak_nonlocal_mb, vram_budget_local_mb, to_mib(out_rb_bytes));
         std::printf("[replay] done: median_gpu_ms=%.3f mean=%.3f p95=%.3f min=%.3f max=%.3f cv=%.2f%% max_gap=%.2fms nonzero=%d nonfinite=%llu verified=%d\n",
                     med_ms, mean_ms, p95_ms, min_ms, max_ms, cv_pct, max_eval_gap_ms, int(saw_nonzero_output),
                     static_cast<unsigned long long>(total_nonfinite_rgb), verified_count);

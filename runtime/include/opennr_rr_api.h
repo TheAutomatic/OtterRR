@@ -90,14 +90,17 @@ enum OnrRrMode {
 };
 
 // Standard-mode performance presets (OnrRrCreateInfo.preset).
-// Legacy mode ignores preset and always runs unmodified stock DLL weights with _f kernels.
+// Fidelity mode ignores preset and always runs unmodified stock DLL weights with _f kernels.
+// On RDNA4 (gfx12), only FULL and QUALITY are supported; legacy values 2..5 clamp cleanly to FULL.
+// On RDNA3/3.5 (gfx11), all presets 0..5 remain supported.
 enum OnrRrPreset {
-    ONR_RR_PRESET_FULL = 0,              // Full: stock DLL weights, Mode 5 off, non-HeadFA
-    ONR_RR_PRESET_QUALITY = 1,           // Quality: quality.onrwdiff + Mode 5 L4+L5 (falls back to 0-step L4+L5 if patch absent)
-    ONR_RR_PRESET_BALANCED = 2,          // Balanced (Default): balanced.onrwdiff + 4-Dec HeadFA + Mode 5 L4+L5 (fail-closed to Full)
-    ONR_RR_PRESET_PERFORMANCE = 3,       // Performance: performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (fail-closed to Full)
-    ONR_RR_PRESET_ULTRA_PERFORMANCE = 4, // Ultra Performance: ultra_perf.onrslim1 + performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (compat fallback: ultra_perf_compat.onrwdiff if L1 Slim unavailable)
-    ONR_RR_PRESET_V2_EXPERIMENTAL = 5,   // v2.1 (Not Recommended): bundled v2.onrv2c1 + v2.onrwdiff + Mode 5 L4+L5 on RDNA4 & RDNA3 shaders-gfx11 (fallback to Balanced/Full if unavailable)
+    ONR_RR_PRESET_FULL = 0,              // Full: stock DLL weights (Wave64 Full on RDNA4, default on RDNA4)
+    ONR_RR_PRESET_QUALITY = 1,           // Quality: stock Wave64 Quality on RDNA4, or quality.onrwdiff + Mode 5 L4+L5 on RDNA3 (default on RDNA3/3.5)
+    ONR_RR_PRESET_BALANCED = 2,          // RDNA3-only (clamps to Full on RDNA4): balanced.onrwdiff + 4-Dec HeadFA + Mode 5 L4+L5 (fail-closed to Full)
+    ONR_RR_PRESET_PERFORMANCE = 3,       // RDNA3-only (clamps to Full on RDNA4): performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (fail-closed to Full)
+    ONR_RR_PRESET_ULTRA_PERFORMANCE = 4, // RDNA3-only (clamps to Full on RDNA4): ultra_perf.onrslim1 + performance.onrwdiff + 4-Dec HeadFA + Mode 5 L345 (compat fallback: ultra_perf_compat.onrwdiff)
+    ONR_RR_PRESET_V2_EXPERIMENTAL = 5,   // RDNA3-only (clamps to Full on RDNA4): bundled v2.onrv2c1 + v2.onrwdiff + Mode 5 L4+L5 on shaders-gfx11 (fallback to Balanced/Full if unavailable)
+    ONR_RR_PRESET_AUTO = 0xFFFFFFFFu,    // Architecture-aware default: Full on RDNA4 (gfx12), Quality on RDNA3/3.5 (gfx11)
 };
 
 enum OnrRrState {

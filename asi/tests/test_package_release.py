@@ -87,46 +87,36 @@ def _build_valid_stage(root: Path, shader_count: int = 94) -> Path:
             )
 
     records_by_hash = {}
-    for idx in range(shader_count):
-        stem = f"kernel_{idx:03d}"
-        spv = struct.pack("<5I", 0x07230203, 0x00010300, 0, 10 + idx, 0) + struct.pack("<I", idx)
-        (stage / "OtterRR" / "shaders" / f"{stem}.spv").write_bytes(spv)
-        (stage / "OtterRR" / "shaders-gfx11" / f"{stem}.spv").write_bytes(spv)
+    rec_idx = 0
 
+    def _add_spv(name: str, *, include_gfx11: bool) -> None:
+        nonlocal rec_idx
+        spv = struct.pack("<5I", 0x07230203, 0x00010300, 0, 10 + rec_idx, 0) + struct.pack("<I", rec_idx)
+        (stage / "OtterRR" / "shaders" / name).write_bytes(spv)
+        if include_gfx11:
+            (stage / "OtterRR" / "shaders-gfx11" / name).write_bytes(spv)
         key = f"{fnv(spv):016x}"
         nrp_body = bytearray(104)
-        struct.pack_into("<8sQQ", nrp_body, 0, b"NRPAL002", int(key, 16), 0x1234 + idx)
+        struct.pack_into("<8sQQ", nrp_body, 0, b"NRPAL002", int(key, 16), 0x1234 + rec_idx)
         nrp_sha = hashlib.sha256(nrp_body).hexdigest()
         records_by_hash[key] = (
             bytes(nrp_body),
             {
-                "spv": f"{stem}.spv",
+                "spv": name,
                 "spv_hash": key,
-                "code_hash": f"{0x1234 + idx:016x}",
+                "code_hash": f"{0x1234 + rec_idx:016x}",
                 "workgroup": [8, 8, 1],
                 "layout": "sampled",
                 "record": f"{key}.nrp",
                 "record_sha256": nrp_sha,
             },
         )
-    for kidx, k32_name in enumerate(("enc0_attr_f_k32sss_lt.spv", "d3d_enc0_attr_f_k32sss_lt.spv"), start=shader_count):
-        spv = struct.pack("<5I", 0x07230203, 0x00010300, 0, 10 + kidx, 0) + struct.pack("<I", kidx)
-        (stage / "OtterRR" / "shaders" / k32_name).write_bytes(spv)
-        key = f"{fnv(spv):016x}"
-        nrp_body = bytearray(104)
-        struct.pack_into("<8sQQ", nrp_body, 0, b"NRPAL002", int(key, 16), 0x1234 + kidx)
-        records_by_hash[key] = (
-            bytes(nrp_body),
-            {
-                "spv": k32_name,
-                "spv_hash": key,
-                "code_hash": f"{0x1234 + kidx:016x}",
-                "workgroup": [8, 8, 1],
-                "layout": "sampled",
-                "record": f"{key}.nrp",
-                "record_sha256": hashlib.sha256(nrp_body).hexdigest(),
-            },
-        )
+        rec_idx += 1
+
+    for idx in range(shader_count):
+        _add_spv(f"kernel_{idx:03d}.spv", include_gfx11=True)
+    for w64_name in sorted(package_release._expected_rdna4_only_spvs()):
+        _add_spv(w64_name, include_gfx11=False)
 
     for tgt in package_release.ACO_TARGETS:
         pkg = stage / "OtterRR" / "aco" / tgt / "openrr-d3d12-v1"
@@ -174,7 +164,8 @@ class PackageReleaseTests(unittest.TestCase):
             out2 = root / "out2"
             z1, s1, h1, count, _ = package_release.package_release(stage, out1, "OtterRR-test")
             z2, s2, h2, _, _ = package_release.package_release(stage, out2, "OtterRR-test")
-            expected_count = 392 + 6 + len(package_release.PATCH_FILES) + len(package_release.SLIM_FILES) + len(package_release.V2_FILES) + len(package_release.TOOL_FILES)
+            w64_only_count = len(package_release._expected_rdna4_only_spvs())
+            expected_count = 386 + 3 * w64_only_count + 6 + len(package_release.PATCH_FILES) + len(package_release.SLIM_FILES) + len(package_release.V2_FILES) + len(package_release.TOOL_FILES)
             self.assertEqual(count, expected_count)
             self.assertEqual(h1, h2)
             self.assertEqual(z1.read_bytes(), z2.read_bytes())
@@ -244,6 +235,38 @@ class PackageReleaseTests(unittest.TestCase):
             stage = _build_valid_stage(Path(td))
             (stage / "OptiScaler" / "plugins" / "OtterRR.log").write_text("leftover\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Forbidden staged artifact"):
+                package_release.validate_stage(stage)
+
+    def test_rejects_missing_required_w64_or_turns_shader(self):
+        for target_spv in ("w64_enc0_d3d_fl.spv", "downsample_tl_turns_dlaa.spv"):
+            with self.subTest(missing=target_spv), tempfile.TemporaryDirectory() as td:
+                stage = _build_valid_stage(Path(td))
+                spv_path = stage / "OtterRR" / "shaders" / target_spv
+                key = f"{fnv(spv_path.read_bytes()):016x}"
+                spv_path.unlink()
+                for tgt in package_release.ACO_TARGETS:
+                    pkg = stage / "OtterRR" / "aco" / tgt / "openrr-d3d12-v1"
+                    (pkg / f"{key}.nrp").unlink()
+                    mani = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
+                    mani["records"].pop(key, None)
+                    mani_bytes = json.dumps(mani, indent=2).encode("utf-8")
+                    (pkg / "manifest.json").write_bytes(mani_bytes)
+                    idx_mpk = {k: mani[k] for k in ("schema", "target", "layout_version", "wave_size", "layout_push_bytes", "mesa_commit", "patch_version")}
+                    idx_mpk["manifest_hash"] = fnv(mani_bytes)
+                    idx_mpk["records"] = {
+                        k: {f: r[f] for f in ("spv_hash", "code_hash", "workgroup", "layout", "record")}
+                        for k, r in mani["records"].items()
+                    }
+                    (pkg / "manifest.msgpack").write_bytes(msgpack(idx_mpk))
+                with self.assertRaisesRegex(RuntimeError, "Missing required RDNA 4 Wave64/turns shader"):
+                    package_release.validate_stage(stage)
+
+    def test_rejects_orphan_w64_shader_even_with_duplicate_hash(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = _build_valid_stage(Path(td))
+            spv_dir = stage / "OtterRR" / "shaders"
+            (spv_dir / "w64_retired_variant.spv").write_bytes((spv_dir / "w64_enc0_d3d_fl.spv").read_bytes())
+            with self.assertRaisesRegex(RuntimeError, "Unexpected orphan RDNA 4 Wave64/turns shader"):
                 package_release.validate_stage(stage)
 
     def test_rejects_forbidden_env_string_in_asi(self):
@@ -450,23 +473,37 @@ class PackageReleaseTests(unittest.TestCase):
             spv_dir = stage / "OtterRR" / "shaders"
             gfx_dir = stage / "OtterRR" / "shaders-gfx11"
 
-            allowed_gfx11 = [
+            rdna3_only_gfx11 = [
                 "dec_up_32_64_64_f_hfa_lt.spv",
                 "enc_slim_1p_4w_shqk_lt.spv",
+                "dec0_half_1p_4w_h96_lt.spv",
                 "dec_l2_1p_2w_lt.spv",
+                "dec_l3_1p_1w_lt.spv",
                 "enc_stage_160_256_160_f_relu_lt.spv",
+                "post_f_lx.spv",
             ]
-            excluded_gfx11 = [
-                "dec_up_32_64_64_f_hfa_relu_lt.spv",
-                "enc0_stage_32_64_f_relu_lt.spv",
+            rdna4_only = [
+                "w64_enc0_d3d_fl.spv",
+                "w64_enc1_fl_w8a16.spv",
+                "post_turns.spv",
+                "post_turns_fidelity.spv",
+                "d3d_downsample_turns.spv",
+                "downsample_tl_turns.spv",
+                "d3d_downsample_tl_turns.spv",
+                "downsample_tl_turns_dlaa.spv",
+                "d3d_downsample_tl_turns_dlaa.spv",
             ]
 
+            for i, name in enumerate(rdna3_only_gfx11, start=900):
+                spv = struct.pack("<5I", 0x07230203, 0x00010300, 0, 10 + i, 0) + struct.pack("<I", i)
+                (gfx_dir / name).write_bytes(spv)
+
             extra_records = {}
-            for i, name in enumerate(allowed_gfx11 + excluded_gfx11, start=1000):
+            for i, name in enumerate(rdna4_only, start=1000):
+                if (spv_dir / name).exists():
+                    continue
                 spv = struct.pack("<5I", 0x07230203, 0x00010300, 0, 10 + i, 0) + struct.pack("<I", i)
                 (spv_dir / name).write_bytes(spv)
-                if name in allowed_gfx11:
-                    (gfx_dir / name).write_bytes(spv)
                 key = f"{fnv(spv):016x}"
                 nrp_body = bytearray(104)
                 struct.pack_into("<8sQQ", nrp_body, 0, b"NRPAL002", int(key, 16), 0x1234 + i)
@@ -499,68 +536,67 @@ class PackageReleaseTests(unittest.TestCase):
                 }
                 (pkg / "manifest.msgpack").write_bytes(msgpack(idx_mpk))
 
-            # Allowed gfx11 shaders present and RDNA4-only shaders excluded -> valid.
+            # Split RDNA4 (w64/turns) vs RDNA3 (hfa/slim/relu/lx) sets -> valid.
             package_release.validate_stage(stage)
 
-            # Dropping any expected gfx11 shader must fail validation.
-            for name in allowed_gfx11:
-                saved = (gfx_dir / name).read_bytes()
-                (gfx_dir / name).unlink()
-                with self.subTest(missing=name), self.assertRaisesRegex(RuntimeError, "Shader filename set mismatch"):
-                    package_release.validate_stage(stage)
-                (gfx_dir / name).write_bytes(saved)
-
-            # Placing any excluded RDNA4-only shader into shaders-gfx11/ must fail validation.
-            for name in excluded_gfx11 + ["enc0_attr_f_k32sss_lt.spv", "d3d_enc0_attr_f_k32sss_lt.spv"]:
-                (gfx_dir / name).write_bytes((spv_dir / name).read_bytes())
-                with self.subTest(unexpected=name), self.assertRaisesRegex(RuntimeError, "Shader filename set mismatch"):
-                    package_release.validate_stage(stage)
-                (gfx_dir / name).unlink()
-
-    def test_k32sss_required_and_obsolete_k32steady_rejected(self):
-        def _rewrite_manifest(pkg: Path, mani: dict) -> None:
-            mani_bytes = json.dumps(mani, indent=2).encode("utf-8")
-            (pkg / "manifest.json").write_bytes(mani_bytes)
-            idx_mpk = {k: mani[k] for k in ("schema", "target", "layout_version", "wave_size", "layout_push_bytes", "mesa_commit", "patch_version")}
-            idx_mpk["manifest_hash"] = fnv(mani_bytes)
-            idx_mpk["records"] = {
-                k: {f: r[f] for f in ("spv_hash", "code_hash", "workgroup", "layout", "record")}
-                for k, r in mani["records"].items()
-            }
-            (pkg / "manifest.msgpack").write_bytes(msgpack(idx_mpk))
-
-        for missing in ("enc0_attr_f_k32sss_lt.spv", "d3d_enc0_attr_f_k32sss_lt.spv"):
-            with tempfile.TemporaryDirectory() as tmp:
-                stage = _build_valid_stage(Path(tmp))
-                spv_path = stage / "OtterRR" / "shaders" / missing
-                spv_hash = f"{fnv(spv_path.read_bytes()):016x}"
-                spv_path.unlink()
-                for tgt in package_release.ACO_TARGETS:
-                    pkg = stage / "OtterRR" / "aco" / tgt / "openrr-d3d12-v1"
-                    mani = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
-                    row = mani["records"].pop(spv_hash)
-                    (pkg / row["record"]).unlink()
-                    _rewrite_manifest(pkg, mani)
-                with self.subTest(missing_spv=missing), self.assertRaisesRegex(RuntimeError, f"K32\\+SSS flag requires {missing}"):
-                    package_release.validate_stage(stage)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            stage = _build_valid_stage(Path(tmp))
-            spv_path = stage / "OtterRR" / "shaders" / "d3d_enc0_attr_f_k32sss_lt.spv"
-            spv_hash = f"{fnv(spv_path.read_bytes()):016x}"
-            pkg = stage / "OtterRR" / "aco" / "gfx1201" / "openrr-d3d12-v1"
-            mani = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
-            row = mani["records"].pop(spv_hash)
-            (pkg / row["record"]).unlink()
-            _rewrite_manifest(pkg, mani)
-            with self.assertRaisesRegex(RuntimeError, r"ACO manifest SPV hash coverage mismatch|Missing required K32\+SSS ACO record"):
+            # Dropping a common shader from shaders-gfx11/ must fail validation.
+            saved_common = (gfx_dir / "kernel_000.spv").read_bytes()
+            (gfx_dir / "kernel_000.spv").unlink()
+            with self.assertRaisesRegex(RuntimeError, "Shader filename set mismatch"):
                 package_release.validate_stage(stage)
+            (gfx_dir / "kernel_000.spv").write_bytes(saved_common)
 
+            # Placing any RDNA3-only legacy preset shader into RDNA4 shaders/ must fail validation.
+            for name in rdna3_only_gfx11 + [
+                "dec_up_32_64_64_f_hfa_relu_lt.spv",
+                "enc0_stage_32_64_f_relu_lt.spv",
+                "enc0_attr_f_k32sss_lt.spv",
+                "d3d_enc0_attr_f_k32sss_lt.spv",
+            ]:
+                (spv_dir / name).write_bytes(b"\x03\x02\x23\x07" + b"\x00" * 16)
+                with self.subTest(forbidden_rdna4=name), self.assertRaisesRegex(RuntimeError, "Forbidden RDNA4 legacy shader"):
+                    package_release.validate_stage(stage)
+                (spv_dir / name).unlink()
+
+            # Placing any RDNA4-only or retired shader into shaders-gfx11/ must fail validation.
+            for name in rdna4_only + [
+                "dec_up_32_64_64_f_hfa_relu_lt.spv",
+                "enc0_stage_32_64_f_relu_lt.spv",
+                "enc0_attr_f_k32sss_lt.spv",
+                "d3d_enc0_attr_f_k32sss_lt.spv",
+            ]:
+                (gfx_dir / name).write_bytes(b"\x03\x02\x23\x07" + b"\x00" * 16)
+                with self.subTest(forbidden_gfx11=name), self.assertRaisesRegex(RuntimeError, "Forbidden RDNA4-only shader"):
+                    package_release.validate_stage(stage)
+                (gfx_dir / name).unlink()
+
+    def test_k32sss_and_obsolete_k32steady_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = _build_valid_stage(Path(tmp))
+            for legacy_k32 in ("enc0_attr_f_k32sss_lt.spv", "d3d_enc0_attr_f_k32sss_lt.spv"):
+                (stage / "OtterRR" / "shaders" / legacy_k32).write_bytes(b"\x03\x02\x23\x07" + b"\x00" * 16)
+                with self.subTest(legacy_k32=legacy_k32), self.assertRaisesRegex(RuntimeError, "Forbidden RDNA4 legacy shader"):
+                    package_release.validate_stage(stage)
+                (stage / "OtterRR" / "shaders" / legacy_k32).unlink()
+
             (stage / "OtterRR" / "shaders" / "enc0_attr_f_k32steady_lt.spv").write_bytes(b"\x03\x02\x23\x07" + b"\x00" * 16)
             with self.assertRaisesRegex(RuntimeError, "Obsolete k32steady shader"):
                 package_release.validate_stage(stage)
+
+    def test_retired_3stage_turns_absent_from_rdna4_turns_list(self):
+        self.assertIn("post_turns.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertIn("post_turns_f32.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertIn("post_turns_fidelity.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertIn("downsample_turns.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertIn("downsample_turns_f32.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertIn("d3d_downsample_turns.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertIn("d3d_downsample_turns_f32.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertIn("downsample_tl_turns.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertIn("d3d_downsample_tl_turns.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertIn("downsample_tl_turns_dlaa.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertIn("d3d_downsample_tl_turns_dlaa.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertNotIn("post_turns_3stage.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
+        self.assertNotIn("post_turns_f32_3stage.spv", package_release.RDNA4_ONLY_TURNS_SPVS)
 
     def test_default_archive_name_drops_optiscaler_suffix(self):
         with tempfile.TemporaryDirectory() as tmp:

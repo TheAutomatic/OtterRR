@@ -88,6 +88,8 @@ def main():
 
     shaders_dir = os.path.join(gpu_dir, "shaders")
     inc_dir = os.path.join(shaders_dir, "include")
+    w64_dir = os.path.join(shaders_dir, "w64")
+    w64_stages_dir = os.path.join(w64_dir, "stages")
     fm_defs = parse_fastmode(os.path.join(gpu_dir, "fastmode.cmake"))
     lt_defs = {k[len("LT_DEFS_"):]: list(v) for k, v in fm_defs.items() if k.startswith("LT_DEFS_")}
     lx_defs = {k[len("LX_DEFS_"):]: list(v) for k, v in fm_defs.items() if k.startswith("LX_DEFS_")}
@@ -117,6 +119,16 @@ def main():
         cmd = [glslang, "-V", "--target-env", "vulkan1.3"] + glsl_extra + extra_args + [f"-I{inc_dir}", "-o", out_path, src]
         jobs.append((out_name, comp_sizes.get(src, 0), cmd))
 
+    def add_w64_spv(out_name, src, extra_args):
+        out_path = os.path.join(out_dir, f"{out_name}.spv")
+        cmd = [
+            glslang, "-V", "--target-env", "vulkan1.3",
+            *glsl_extra, *extra_args,
+            f"-I{inc_dir}", f"-I{w64_dir}", f"-I{w64_stages_dir}",
+            "-o", out_path, src,
+        ]
+        jobs.append((out_name, os.path.getsize(src), cmd))
+
     def lite_spv(out_name, src, extra_args):
         add_spv(f"{out_name}_lt", src, extra_args)
 
@@ -124,20 +136,21 @@ def main():
         name = os.path.splitext(os.path.basename(src))[0]
 
         if name in ("enc_slim_1p_4w", "dec_slim_1p_4w", "dec0_half_1p_4w", "enc_l2_1p", "dec_l2_1p", "enc_l3_1p", "dec_l3_1p"):
-            if name == "dec_slim_1p_4w":
-                lite_spv(f"{name}_nolf", src, ["-DDEC_LF=0"])
-                lite_spv(f"{name}_nolf_shqk", src, ["-DDEC_LF=0", "-DSLIM_SHQK=1"])
-            elif name == "enc_slim_1p_4w":
-                lite_spv(name, src, [])
-                lite_spv(f"{name}_shqk", src, ["-DSLIM_SHQK=1"])
-            elif name == "dec0_half_1p_4w":
-                lite_spv(f"{name}_h96", src, ["-DDEC0_HID=96u"])
-                lite_spv(f"{name}_h64", src, ["-DDEC0_HID=64u"])
-            elif name in ("enc_l2_1p", "dec_l2_1p"):
-                lite_spv(f"{name}_1w", src, ["-DWIN_PER_WAVE=1"])
-                lite_spv(f"{name}_2w", src, ["-DWIN_PER_WAVE=2"])
-            elif name in ("enc_l3_1p", "dec_l3_1p"):
-                lite_spv(f"{name}_1w", src, [])
+            if gfx11:
+                if name == "dec_slim_1p_4w":
+                    lite_spv(f"{name}_nolf", src, ["-DDEC_LF=0"])
+                    lite_spv(f"{name}_nolf_shqk", src, ["-DDEC_LF=0", "-DSLIM_SHQK=1"])
+                elif name == "enc_slim_1p_4w":
+                    lite_spv(name, src, [])
+                    lite_spv(f"{name}_shqk", src, ["-DSLIM_SHQK=1"])
+                elif name == "dec0_half_1p_4w":
+                    lite_spv(f"{name}_h96", src, ["-DDEC0_HID=96u"])
+                    lite_spv(f"{name}_h64", src, ["-DDEC0_HID=64u"])
+                elif name in ("enc_l2_1p", "dec_l2_1p"):
+                    lite_spv(f"{name}_1w", src, ["-DWIN_PER_WAVE=1"])
+                    lite_spv(f"{name}_2w", src, ["-DWIN_PER_WAVE=2"])
+                elif name in ("enc_l3_1p", "dec_l3_1p"):
+                    lite_spv(f"{name}_1w", src, [])
             continue
 
         if name in lt_defs:
@@ -147,15 +160,6 @@ def main():
                 lite_spv("enc0_attr_f_w", src, ["-DENC_F32=1", "-DATTR_WIDE=1"] + ltd)
                 lite_spv("d3d_enc0_attr_f", src, ["-DD3D_GUIDES=1", "-DENC_F32=1"] + ltd)
                 lite_spv("d3d_enc0_attr_f_w", src, ["-DD3D_GUIDES=1", "-DENC_F32=1", "-DATTR_WIDE=1"] + ltd)
-                if not gfx11:
-                    ltd_k32sss = [d for d in ltd if d != "-DLT_ATTR_K32=1"] + [
-                        "-DLT_ATTR_K32_STEADY=1",
-                        "-DLT_ATTR_NODS2=1",
-                        "-DLT_ATTR_HID1=1",
-                        "-DLT_ATTR_K32_SSS=1",
-                    ]
-                    lite_spv("enc0_attr_f_k32sss", src, ["-DENC_F32=1"] + ltd_k32sss)
-                    lite_spv("d3d_enc0_attr_f_k32sss", src, ["-DD3D_GUIDES=1", "-DENC_F32=1"] + ltd_k32sss)
             elif name in ("dfn_export", "dfn_import", "pooled_history2"):
                 lite_spv(name, src, ltd)
             elif name in ("downsample", "downsample_tl"):
@@ -163,27 +167,21 @@ def main():
                 lite_spv(f"d3d_{name}", src, ["-DD3D_TEX=1", "-DD3D_UAV=1"] + ltd)
             else:
                 lite_spv(f"{name}_f", src, ["-DENC_F32=1"] + ltd)
-                if name in ("enc_stage_96_128_128", "enc_stage_160_256_160", "enc_stage_160_256_0", "dec_up_160_256_160", "dec_dfn_160_256"):
+                if gfx11 and name in ("enc_stage_96_128_128", "enc_stage_160_256_160", "enc_stage_160_256_0", "dec_up_160_256_160", "dec_dfn_160_256"):
                     lite_spv(f"{name}_f_relu", src, ["-DENC_F32=1", "-DLT_RELU=1"] + ltd)
                 if name == "enc0_stage_32_64":
                     lite_spv(f"{name}_f_w", src, ["-DENC_F32=1", "-DATTR_WIDE=1"] + ltd)
                     lite_spv(f"{name}_k32_f", src, ["-DENC_F32=1"] + ltd + ([] if gfx11 else ["-DLT_EMB_K32=1"]))
-                    if not gfx11:
-                        lite_spv(f"{name}_f_relu", src, ["-DENC_F32=1", "-DLT_RELU=1"] + ltd)
-                        lite_spv(f"{name}_f_w_relu", src, ["-DENC_F32=1", "-DATTR_WIDE=1", "-DLT_RELU=1"] + ltd)
-                        lite_spv(f"{name}_k32_f_relu", src, ["-DENC_F32=1", "-DLT_RELU=1"] + ltd + ["-DLT_EMB_K32=1"])
                 if name in flow_kernels:
                     slot = flow_kernels.index(name)
                     fw = 1 if slot > 0 else 0
                     lite_spv(f"{name}_fl", src, ["-DENC_F32=1", "-DFLOW=1", f"-DFLOW_SLOT={slot}", f"-DFLOW_WAIT={fw}"] + ltd)
 
-        if name in hfa_defs:
+        if gfx11 and name in hfa_defs:
             hfad = [f"-D{x}" for x in hfa_defs[name]]
             lite_spv(f"{name}_f_hfa", src, ["-DENC_F32=1"] + hfad)
-            if not gfx11 and name in ("dec_up_32_64_64", "dec_head_32_64"):
-                lite_spv(f"{name}_f_hfa_relu", src, ["-DENC_F32=1", "-DLT_RELU=1"] + hfad)
 
-        if name in lx_defs:  # the experimental level: the same kernels again as _lx (as gpu/CMakeLists.txt)
+        if gfx11 and name in lx_defs:  # RDNA3 experimental level: _lx kernels (RDNA3-only; retired on RDNA4)
             lxd = [f"-D{x}" for x in lx_defs[name]]
             if name == "enc0_attr":
                 add_spv("enc0_attr_f_lx", src, ["-DENC_F32=1"] + lxd)
@@ -194,7 +192,7 @@ def main():
                 add_spv(f"{name}_f_lx", src, ["-DENC_F32=1"] + lxd)
                 if name == "enc0_stage_32_64":
                     add_spv(f"{name}_f_w_lx", src, ["-DENC_F32=1", "-DATTR_WIDE=1"] + lxd)
-                    add_spv(f"{name}_k32_f_lx", src, ["-DENC_F32=1"] + lxd + ([] if gfx11 else ["-DLT_EMB_K32=1"]))
+                    add_spv(f"{name}_k32_f_lx", src, ["-DENC_F32=1"] + lxd)
 
         if name in plain_runtime:
             add_spv(name, src, [])
@@ -238,6 +236,53 @@ def main():
             if name == "enc0_attr":
                 add_spv("d3d_enc0_attr_f_w", src, ["-DD3D_GUIDES=1", "-DENC_F32=1", "-DATTR_WIDE=1"])
 
+    if not gfx11 and os.path.isdir(w64_dir):
+        if "post" not in lt_defs or "downsample" not in lt_defs or "downsample_tl" not in lt_defs:
+            raise RuntimeError(
+                "fastmode.cmake missing LT_DEFS_post, LT_DEFS_downsample, or LT_DEFS_downsample_tl required for turns shaders"
+            )
+        w64_spin_diag = os.environ.get("OPENRR_W64_SPIN_DIAG", "0").strip() == "1"
+        spin_diag_defs = ["-DW64_SPIN_DIAG=1"] if w64_spin_diag else []
+        post_lt_defs = ["-DENC_F32=1"] + [f"-D{x}" for x in lt_defs["post"]]
+        post_fidelity_defs = [
+            "-DENC_F32=1",
+            "-DLT_POST_PAIR=1",
+            "-DLT_POST_HW=1",
+            "-DLT_POST_LDS=1",
+            "-DLT_POST_EXPO=1",
+            "-DLT_POST_BPAIR=1",
+            "-DLT_POST_SWZ_HB=8",
+            "-DLT_POST_STILL=1",
+            "-DLT_TILE16=1",
+        ]
+        ds_lt_defs = [f"-D{x}" for x in lt_defs["downsample"]]
+        ds_tl_lt_defs = [f"-D{x}" for x in lt_defs["downsample_tl"]]
+        turns_specs = [
+            ("post_turns", "post_turns.comp", post_lt_defs + spin_diag_defs),
+            ("post_turns_f32", "post_turns_f32.comp", post_lt_defs + spin_diag_defs),
+            ("post_turns_fidelity", "post_turns_f32.comp", post_fidelity_defs + spin_diag_defs),
+            ("downsample_turns", "downsample_turns.comp", ds_lt_defs + spin_diag_defs),
+            ("downsample_turns_f32", "downsample_turns_f32.comp", ds_lt_defs + spin_diag_defs),
+            ("d3d_downsample_turns", "d3d_downsample_turns.comp", ["-DD3D_TEX=1", "-DD3D_UAV=1"] + ds_lt_defs + spin_diag_defs),
+            ("d3d_downsample_turns_f32", "d3d_downsample_turns_f32.comp", ["-DD3D_TEX=1", "-DD3D_UAV=1"] + ds_lt_defs + spin_diag_defs),
+            ("downsample_tl_turns", "downsample_tl_turns.comp", ds_tl_lt_defs + spin_diag_defs),
+            ("d3d_downsample_tl_turns", "d3d_downsample_tl_turns.comp", ["-DD3D_TEX=1", "-DD3D_UAV=1"] + ds_tl_lt_defs + spin_diag_defs),
+            ("downsample_tl_turns_dlaa", "downsample_tl_turns_dlaa.comp", ds_tl_lt_defs + spin_diag_defs),
+            ("d3d_downsample_tl_turns_dlaa", "d3d_downsample_tl_turns_dlaa.comp", ["-DD3D_TEX=1", "-DD3D_UAV=1"] + ds_tl_lt_defs + spin_diag_defs),
+        ]
+        for out_name, fname, extra_args in turns_specs:
+            src_path = os.path.join(w64_dir, fname)
+            if not os.path.isfile(src_path):
+                raise RuntimeError(f"missing turns shader source: {src_path}")
+            add_w64_spv(out_name, src_path, extra_args)
+
+        for w64_src in sorted(glob.glob(os.path.join(w64_dir, "w64_*.comp"))):
+            w64_stem = os.path.splitext(os.path.basename(w64_src))[0]
+            w64_defs = (["-DRR2_XF12=1"] if w64_stem.startswith("w64_enc0") else []) + (
+                spin_diag_defs if "_fl" in w64_stem else []
+            )
+            add_w64_spv(w64_stem, w64_src, w64_defs)
+
     # Longest-job-first: compile largest .comp sources first to prevent tail stalls.
     jobs.sort(key=lambda item: (-item[1], item[0]))
 
@@ -264,7 +309,7 @@ def main():
         if os.path.basename(spv) not in expected:
             os.remove(spv)
 
-    if not gfx11:
+    if gfx11:
         import hashlib
         import shutil
 
@@ -288,37 +333,26 @@ def main():
 
         relu_pairs = [
             ("enc_stage_96_128_128_f_lt", "enc_stage_96_128_128_f_relu_lt"),
-            ("enc0_stage_32_64_f_lt", "enc0_stage_32_64_f_relu_lt"),
-            ("enc0_stage_32_64_f_w_lt", "enc0_stage_32_64_f_w_relu_lt"),
-            ("enc0_stage_32_64_k32_f_lt", "enc0_stage_32_64_k32_f_relu_lt"),
-            ("dec_up_32_64_64_f_hfa_lt", "dec_up_32_64_64_f_hfa_relu_lt"),
-            ("dec_head_32_64_f_hfa_lt", "dec_head_32_64_f_hfa_relu_lt"),
+            ("enc_stage_160_256_160_f_lt", "enc_stage_160_256_160_f_relu_lt"),
+            ("enc_stage_160_256_0_f_lt", "enc_stage_160_256_0_f_relu_lt"),
+            ("dec_up_160_256_160_f_lt", "dec_up_160_256_160_f_relu_lt"),
+            ("dec_dfn_160_256_f_lt", "dec_dfn_160_256_f_relu_lt"),
         ]
+        re_00810 = re.compile(r"OpConstant\s+\S+\s+\S*0\.0810")
+        re_031 = re.compile(r"OpConstant\s+\S+\s+\S*0\.31")
         for gelu_s, relu_s in relu_pairs:
             if spv_sha256(gelu_s) == spv_sha256(relu_s):
                 raise RuntimeError(f"fail-closed shader gate: SHA-256 identical for {gelu_s} and {relu_s}")
-
-        re_00810 = re.compile(r"OpConstant\s+\S+\s+\S*0\.0810")
-        re_031 = re.compile(r"OpConstant\s+\S+\s+\S*0\.31")
-        for stem in ("enc0_stage_32_64_f_relu_lt", "enc0_stage_32_64_f_w_relu_lt", "enc0_stage_32_64_k32_f_relu_lt"):
-            txt = disasm(stem)
-            n_emb = len(re_00810.findall(txt))
-            n_mlp = len(re_031.findall(txt))
-            if n_emb < 1 or n_mlp != 0:
-                raise RuntimeError(
-                    f"fail-closed shader gate: {stem} expected embed GELU (0.0810)>=1 and MLP GELU (0.31)==0, "
-                    f"got 0.0810={n_emb} 0.31={n_mlp}"
-                )
-        for stem in ("dec_up_32_64_64_f_hfa_relu_lt", "dec_head_32_64_f_hfa_relu_lt"):
-            txt = disasm(stem)
+            txt = disasm(relu_s)
             n_emb = len(re_00810.findall(txt))
             n_mlp = len(re_031.findall(txt))
             if n_emb != 0 or n_mlp != 0:
                 raise RuntimeError(
-                    f"fail-closed shader gate: {stem} expected 0.0810==0 and 0.31==0, "
+                    f"fail-closed shader gate: {relu_s} expected 0.0810==0 and 0.31==0, "
                     f"got 0.0810={n_emb} 0.31={n_mlp}"
                 )
-        print("fail-closed shader gate PASS (6 _relu_lt hashes distinct, embed GELU & MLP ReLU constants verified)")
+        print("fail-closed gfx11 shader gate PASS (5 _relu_lt hashes distinct, MLP ReLU constants verified)")
+    else:
         fp8_gate = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "fp8_mix_check.py"))
         if os.path.isfile(fp8_gate):
             rc_fp8 = subprocess.run([sys.executable, fp8_gate, out_dir], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

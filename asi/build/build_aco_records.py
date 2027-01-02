@@ -60,7 +60,7 @@ def adapt_code(code, other, exec_size, info, other_info, logs):
         report = {k: int(v) for k, v in (x.split('=') for x in lines[0].split())}
         if set(report) != {'subst', 'writes', 'constdata', 'pc_relative'}:
             raise ValueError('invalid ACO address report')
-        if report['writes'] or report['constdata'] or report['pc_relative']:
+        if (report['subst'] and report['writes']) or report['constdata'] or report['pc_relative']:
             raise ValueError(f'unsupported body state: {report}')
         reports.append(report)
     if reports[0] != reports[1]:
@@ -395,7 +395,9 @@ def main():
     precision_by_stem = {}
     if ns.precision_split:
         def _is_fast(stem):
-            return stem.endswith('_lt') or stem.endswith('_lx')
+            return (stem.endswith(('_lt', '_lx'))
+                    or stem.startswith(('w64_', 'post_turns'))
+                    or stem in ('downsample_turns_f32', 'd3d_downsample_turns_f32'))
         native_only = set(ns.precision_native_only)
         local_only = set(ns.precision_local_only)
         legacy_keys = {key for _, spv, _, key in spv_items if not _is_fast(spv.stem)}
@@ -578,7 +580,7 @@ def main():
                 record_data = pack(info, code, fnv(data), expected_mach)
                 (stage_root/(key+'.nrp')).write_bytes(record_data)
                 records[key] = dict(info, spv=spv.name, spv_hash=key, code_hash=f'{fnv(code):016x}',
-                                    workgroup=list(dims), layout='views' if spv.stem.startswith('d3d_') else 'sampled',
+                                    workgroup=list(dims), layout='views' if spv.stem.startswith(('d3d_', 'w64_enc0_d3d')) else 'sampled',
                                     cmat_address=spv.stem in ns.cmat_address_shaders,
                                     cu_mode=spv.stem in ns.cu_mode_shaders,
                                     wgp_mode=spv.stem in ns.wgp_mode_shaders,

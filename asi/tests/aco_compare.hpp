@@ -50,12 +50,33 @@ struct EngineTestAccess {
     static bool fresh_post(const Engine& e) { return e.fresh_post_; }
     static uint64_t nr_frame(const Engine& e) { return e.nr_frame_; }
     static bool tl_last(const Engine& e) { return e.tl_last_; }
+    static void clear_tl_last(Engine& e) { e.tl_last_ = false; }
     static bool to_last(const Engine& e) { return e.to_last_; }
+    static bool tl_opt_live(const Engine& e) { return e.tlh_opt_[0].img != VK_NULL_HANDLE || e.tlh_opt_[1].img != VK_NULL_HANDLE; }
+    static bool tl_bda_live(const Engine& e) { return e.tlh_[0].addr != 0 || e.tlh_[1].addr != 0; }
+    static bool tl_zero_live(const Engine& e) { return e.tlh_zero_[0].addr != 0 && e.tlh_zero_[1].addr != 0; }
+    static uint32_t tl_zero_epoch(const Engine& e, int i) { return e.tlh_zero_epoch_[i & 1]; }
+    static const Buffer& tl_zero_buffer(const Engine& e, int i) { return e.tlh_zero_[i & 1]; }
     static const Buffer& exposure_block(const Engine& e) { return e.blk_; }
     static const Buffer& exposure_accumulator(const Engine& e) { return e.acc_; }
     static const Buffer& prm_buffer(const Engine& e) { return e.prm_; }
     static const Buffer& flow_buffer(const Engine& e) { return e.flow_; }
     static const Buffer& expo_buffer(const Engine& e, int i) { return e.expo_[i]; }
+    static const Buffer& lut_buffer(const Engine& e) { return e.lut_; }
+    static const Buffer& tab_buffer(const Engine& e) { return e.tab_; }
+    static const Buffer& bicubic_buffer(const Engine& e) { return e.bicubic_; }
+    static bool w32_trunk_buffers_all_zero(const Engine& e) {
+        auto empty_stage = [](const Engine::StageBufs& s) {
+            return !s.in_a.addr && !s.in_b.addr && !s.out.addr && !s.out_b.addr &&
+                   !s.fc1.addr && !s.fc1_b.addr && !s.fc2.addr && !s.fc2_b.addr &&
+                   !s.bias.addr && !s.dfn_w.addr && !s.dfn_b.addr &&
+                   !s.mrg_w.addr && !s.mrg_b.addr && !s.up_w.addr && !s.up_b.addr;
+        };
+        for (int i = 0; i < 6; ++i) if (!empty_stage(e.enc_[i])) return false;
+        for (int i = 0; i < 5; ++i) if (!empty_stage(e.dec0_[i]) || !empty_stage(e.dec1_[i])) return false;
+        return !e.embed_w_.addr && !e.embed_b_.addr && !e.masks_.addr && !e.flow_.addr;
+    }
+    static void set_hist_rw_opt_for_test(Engine& e, bool on) { e.hist_rw_opt_ = on; }
     static void set_deep_reuse_for_test(Engine& e, bool on, int mode, int level, int period, int guard) {
         e.deep_on_ = on;
         e.deep_mode_ = mode;

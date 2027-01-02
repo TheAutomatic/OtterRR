@@ -34,6 +34,77 @@ FONT_FILES = ("Noto-CJK-LICENSE.txt", "README.txt", "NotoSansCJKsc-Regular.ttf")
 ROOT_FILES = ("OtterRR.ini",)
 DATA_DOC_FILES = ("OtterRR_LICENSE.txt", "OtterRR_NOTICE.txt", "OtterRR_THIRD_PARTY.md")
 PATCH_FILES = ("quality.onrwdiff", "balanced.onrwdiff", "performance.onrwdiff", "ultra_perf_compat.onrwdiff", "v2.onrwdiff")
+RDNA4_ONLY_TURNS_SPVS = frozenset({
+    "post_turns.spv",
+    "post_turns_f32.spv",
+    "post_turns_fidelity.spv",
+    "downsample_turns.spv",
+    "downsample_turns_f32.spv",
+    "d3d_downsample_turns.spv",
+    "d3d_downsample_turns_f32.spv",
+    "downsample_tl_turns.spv",
+    "d3d_downsample_tl_turns.spv",
+    "downsample_tl_turns_dlaa.spv",
+    "d3d_downsample_tl_turns_dlaa.spv",
+})
+RDNA4_FORBIDDEN_SPV_SUBSTRINGS = (
+    "_hfa_",
+    "_slim_",
+    "dec0_half_",
+    "_l2_1p_",
+    "_l3_1p_",
+    "_relu_",
+    "_k32sss_",
+)
+RDNA3_ONLY_RELU_SPVS = frozenset({
+    "enc_stage_96_128_128_f_relu_lt.spv",
+    "enc_stage_160_256_160_f_relu_lt.spv",
+    "enc_stage_160_256_0_f_relu_lt.spv",
+    "dec_up_160_256_160_f_relu_lt.spv",
+    "dec_dfn_160_256_f_relu_lt.spv",
+})
+
+
+def _expected_rdna4_only_spvs() -> set[str]:
+    """Return the exact required RDNA 4 Wave64/turns SPV set from the repo source tree (fail-closed)."""
+    w64_dir = Path(__file__).resolve().parents[2] / "gpu" / "shaders" / "w64"
+    if not w64_dir.is_dir():
+        raise RuntimeError(f"Missing Wave64 shader source directory required for release audit: {w64_dir}")
+    w64_spvs = {f"{p.stem}.spv" for p in w64_dir.glob("w64_*.comp")}
+    if not w64_spvs:
+        raise RuntimeError(f"No w64_*.comp shader sources found in {w64_dir}")
+    return set(RDNA4_ONLY_TURNS_SPVS) | w64_spvs
+
+
+def _is_rdna4_only_spv(name: str) -> bool:
+    return name.startswith("w64_") or name in RDNA4_ONLY_TURNS_SPVS
+
+
+def _is_rdna4_forbidden_spv(name: str) -> bool:
+    return name.endswith("_lx.spv") or any(sub in name for sub in RDNA4_FORBIDDEN_SPV_SUBSTRINGS)
+
+
+def _is_gfx11_forbidden_spv(name: str) -> bool:
+    return (
+        _is_rdna4_only_spv(name)
+        or "_k32sss_" in name
+        or "_hfa_relu_" in name
+        or (name.startswith("enc0_stage_32_64_") and name.endswith("_relu_lt.spv"))
+    )
+
+
+def _is_gfx11_only_spv(name: str) -> bool:
+    return (
+        name.endswith("_lx.spv")
+        or name.endswith("_f_hfa_lt.spv")
+        or "_slim_" in name
+        or "dec0_half_" in name
+        or "_l2_1p_" in name
+        or "_l3_1p_" in name
+        or name in RDNA3_ONLY_RELU_SPVS
+    )
+
+
 SLIM_FILES = ("ultra_perf.onrslim1",)
 V2_FILES = ("v2.onrv2c1",)
 EXPECTED_PROFILE_TAGS = {
@@ -186,20 +257,41 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
 
     spvs = sorted(shaders_dir.glob("*.spv"))
     gfx11_spvs = sorted(gfx11_dir.glob("*.spv"))
-    if len(spvs) < 94:
-        raise RuntimeError(f"Expected >= 94 shaders in {shaders_dir}, found {len(spvs)}")
-    expected_gfx11_spv_names = {
-        p.name
-        for p in spvs
-        if "_k32sss_" not in p.name
-        and "_hfa_relu_" not in p.name
-        and not (p.name.startswith("enc0_stage_32_64_") and p.name.endswith("_relu_lt.spv"))
-    }
+    if len(spvs) < 91:
+        raise RuntimeError(f"Expected >= 91 shaders in {shaders_dir}, found {len(spvs)}")
+    if len(gfx11_spvs) < 91:
+        raise RuntimeError(f"Expected >= 91 shaders in {gfx11_dir}, found {len(gfx11_spvs)}")
     obsolete_spvs = sorted(p.name for p in spvs + gfx11_spvs if "_k32steady_" in p.name)
     if obsolete_spvs:
         raise RuntimeError(f"Obsolete k32steady shader must not be packaged: {obsolete_spvs}")
-    if expected_gfx11_spv_names != {p.name for p in gfx11_spvs}:
-        raise RuntimeError("Shader filename set mismatch between shaders/ (non-RDNA4-only) and shaders-gfx11/")
+    forbidden_rdna4 = sorted(p.name for p in spvs if _is_rdna4_forbidden_spv(p.name))
+    if forbidden_rdna4:
+        raise RuntimeError(f"Forbidden RDNA4 legacy shader(s) in shaders/: {forbidden_rdna4}")
+    forbidden_gfx11 = sorted(p.name for p in gfx11_spvs if _is_gfx11_forbidden_spv(p.name))
+    if forbidden_gfx11:
+        raise RuntimeError(f"Forbidden RDNA4-only shader(s) in shaders-gfx11/: {forbidden_gfx11}")
+    expected_rdna4_only = _expected_rdna4_only_spvs()
+    actual_rdna4_only = {p.name for p in spvs if _is_rdna4_only_spv(p.name)}
+    missing_rdna4_only = sorted(expected_rdna4_only - actual_rdna4_only)
+    if missing_rdna4_only:
+        raise RuntimeError(
+            f"Missing required RDNA 4 Wave64/turns shader(s) in shaders/: {missing_rdna4_only[:8]}"
+            + (f" (+{len(missing_rdna4_only) - 8} more)" if len(missing_rdna4_only) > 8 else "")
+        )
+    extra_rdna4_only = sorted(actual_rdna4_only - expected_rdna4_only)
+    if extra_rdna4_only:
+        raise RuntimeError(
+            f"Unexpected orphan RDNA 4 Wave64/turns shader(s) in shaders/: {extra_rdna4_only[:8]}"
+            + (f" (+{len(extra_rdna4_only) - 8} more)" if len(extra_rdna4_only) > 8 else "")
+        )
+    common_rdna4 = {p.name for p in spvs if not _is_rdna4_only_spv(p.name)}
+    common_gfx11 = {p.name for p in gfx11_spvs if not _is_gfx11_only_spv(p.name)}
+    if common_rdna4 != common_gfx11:
+        raise RuntimeError(
+            "Shader filename set mismatch between common shaders/ and shaders-gfx11/: "
+            f"rdna4_only={sorted(common_rdna4 - common_gfx11)[:5]}, "
+            f"gfx11_only={sorted(common_gfx11 - common_rdna4)[:5]}"
+        )
     for p in spvs:
         expected.add(p.relative_to(stage).as_posix())
     for p in gfx11_spvs:
@@ -362,16 +454,6 @@ def _validate_stage_with_cache(stage: Path, jobs: int = 1) -> tuple[list[tuple[s
         diff_base = prefetched[diff][64:96]  # OnrwDiffHeader::base_payload_sha256
         if not any(model_base) or model_base != diff_base:
             raise RuntimeError(f"Missing or mismatched base_payload_sha256: {vf} and {diff}")
-        v2_flags = struct.unpack_from("<I", vbytes, 12)[0]
-        if (v2_flags & 0x20) != 0 and (v2_flags & 0x80) != 0:
-            for req_name in ("enc0_attr_f_k32sss_lt.spv", "d3d_enc0_attr_f_k32sss_lt.spv"):
-                req_path = shaders_dir / req_name
-                if req_path not in prefetched:
-                    raise RuntimeError(f"ONRV2C1 K32+SSS flag requires {req_name} in shaders/")
-                req_hash = _fnv64_hex(prefetched[req_path])
-                for tgt_name, _, key_set in manifest_record_keys:
-                    if req_hash not in key_set:
-                        raise RuntimeError(f"Missing required K32+SSS ACO record for {req_name} ({req_hash}) in {tgt_name}")
         prefetched[vf] = vbytes
         expected.add(vf.relative_to(stage).as_posix())
 

@@ -635,16 +635,22 @@ struct TabState {
         const std::string raw_mode = get_opt("Mode", "standard");
         const int32_t mode_idx = openrr::pe::network_mode_level(raw_mode); // 0 fidelity (alias: legacy), 1 standard
         bool trigger_reinit = false;
-        refresh_preset_availability(st);
+        const bool is_gfx11 = bool(st.gfx11_shaders);
+        if (is_gfx11) {
+            refresh_preset_availability(st);
+        }
         const std::string raw_preset = get_opt("Preset", "");
-        const int32_t preset_level = raw_preset.empty()
-                                         ? ((lower(trim(raw_mode)) == "fast" || lower(trim(raw_mode)) == "experimental" || lower(trim(raw_mode)) == "2") ? 3 : 2)
-                                         : openrr::pe::performance_preset_level(raw_preset);
+        const int32_t parsed_preset = raw_preset.empty()
+                                          ? ((lower(trim(raw_mode)) == "fast" || lower(trim(raw_mode)) == "experimental" || lower(trim(raw_mode)) == "2") ? 3 : openrr::pe::kPresetAuto)
+                                          : openrr::pe::performance_preset_level(raw_preset);
+        const int32_t preset_level = openrr::pe::resolve_performance_preset(parsed_preset, is_gfx11);
         bool more_presets = bool_val(get_opt("MorePresets", "false"), false);
         const int32_t current_level = (mode_idx == 0) ? -1 : preset_level;
 
-        // Unified preset selector: 4 core presets by default (Full, Balanced, Ultra Performance, v2.1 (Not Recommended));
-        // enable "More Presets" to reveal Fidelity, Quality, and Performance (existing INI choices stay visible).
+        // Architecture-aware preset selector:
+        //   RDNA4 (gfx12): Full (Default), Quality; Fidelity (Not Recommended) under More Presets.
+        //   RDNA3 (gfx11): Fidelity (Best Quality), Full, Quality (Default), Ultra Performance; Balanced/Performance/v2.1 under More Presets.
+        // Existing explicit INI choices stay visible even when More Presets is unchecked.
         int32_t slot_levels[7]{};
         const char* preset_items[7]{};
         bool preset_disabled[7]{};
@@ -655,13 +661,19 @@ struct TabState {
             preset_disabled[item_count] = disabled;
             ++item_count;
         };
-        if (more_presets || current_level == -1) add_slot(-1, tr("Fidelity (Best Quality)"), false);
-        add_slot(0, tr("Full"), false);
-        if (more_presets || current_level == 1 || !preset_probe.balanced_ok) add_slot(1, tr("Quality"), false);
-        add_slot(2, tr("Balanced (Default)"), !preset_probe.balanced_ok);
-        if (more_presets || current_level == 3) add_slot(3, tr("Performance"), !preset_probe.performance_ok);
-        add_slot(4, tr("Ultra Performance"), false);
-        add_slot(5, tr("v2.1 (Not Recommended)"), !preset_probe.v2_ok);
+        if (is_gfx11) {
+            add_slot(-1, tr("Fidelity (Best Quality)"), false);
+            add_slot(0, tr("Full"), false);
+            add_slot(1, tr("Quality (Default)"), false);
+            if (more_presets || current_level == 2) add_slot(2, tr("Balanced"), !preset_probe.balanced_ok);
+            if (more_presets || current_level == 3) add_slot(3, tr("Performance"), !preset_probe.performance_ok);
+            add_slot(4, tr("Ultra Performance"), false);
+            if (more_presets || current_level == 5) add_slot(5, tr("v2.1 (Not Recommended)"), !preset_probe.v2_ok);
+        } else {
+            add_slot(0, tr("Full (Default)"), false);
+            add_slot(1, tr("Quality"), false);
+            if (more_presets || current_level == -1) add_slot(-1, tr("Fidelity (Not Recommended)"), false);
+        }
 
         int32_t combo_idx = 0;
         for (int32_t i = 0; i < item_count; ++i) {
@@ -678,16 +690,22 @@ struct TabState {
             }
             trigger_reinit = true;
         }
-        g_api->ItemTooltip(tr("Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM. v2.1 (Not Recommended): experimental speed-focused model with noticeably lower visual quality than Ultra Performance. Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."));
+        g_api->ItemTooltip(is_gfx11
+                               ? tr("Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Quality (Default): recommended fast RDNA3 preset (+0 MB VRAM). Ultra Performance: maximum speed & lower VRAM. Enable More Presets below for Balanced, Performance, and v2.1 (Not Recommended).")
+                               : tr("Full (Default): Wave64 stock-weight baseline (highest recommended quality). Quality: faster Wave64 preset with minimal quality impact. Enable More Presets below for Fidelity (Not Recommended)."));
         if (g_api->Checkbox(tr_id(tr("More Presets"), "##rr_more_presets"), &more_presets)) {
             set_opt("MorePresets", more_presets ? "true" : "false");
         }
-        g_api->ItemTooltip(tr("Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."));
-        if (current_level == 5 && !preset_probe.v2_ok && !preset_probe.v2_reason.empty()) {
-            g_api->TextDisabled(fmt(tr("v2.1 (Not Recommended) preset unavailable: %s"), preset_probe.v2_reason.c_str()).c_str());
-        }
-        if ((!preset_probe.balanced_ok || !preset_probe.performance_ok) && !preset_probe.reason.empty()) {
-            g_api->TextDisabled(fmt(tr("Some performance presets unavailable: %s"), preset_probe.reason.c_str()).c_str());
+        g_api->ItemTooltip(is_gfx11
+                               ? tr("Show additional presets (Balanced, Performance, v2.1 (Not Recommended)) in the dropdown above.")
+                               : tr("Show additional preset (Fidelity (Not Recommended)) in the dropdown above."));
+        if (is_gfx11) {
+            if (current_level == 5 && !preset_probe.v2_ok && !preset_probe.v2_reason.empty()) {
+                g_api->TextDisabled(fmt(tr("v2.1 (Not Recommended) preset unavailable: %s"), preset_probe.v2_reason.c_str()).c_str());
+            }
+            if ((!preset_probe.balanced_ok || !preset_probe.performance_ok) && !preset_probe.reason.empty()) {
+                g_api->TextDisabled(fmt(tr("Some performance presets unavailable: %s"), preset_probe.reason.c_str()).c_str());
+            }
         }
 
         if (trigger_reinit && st.rr_active && OPTI_API_HAS(g_api, ReInitUpscalers)) {
@@ -708,7 +726,9 @@ struct TabState {
                 tr("v2.1 (Not Recommended)"),
             };
             if (st.fast_mode == 0) {
-                g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Fidelity (Best Quality)")).c_str());
+                g_api->TextDisabled(fmt(tr("Runtime: %s"),
+                                        is_gfx11 ? tr("Fidelity (Best Quality)")
+                                                 : tr("Fidelity (Not Recommended)")).c_str());
             } else if (st.fast_mode == 2) {
                 g_api->TextDisabled(fmt(tr("Runtime: %s"), tr("Building fast kernels")).c_str());
             } else if (st.fast_mode == 3) {

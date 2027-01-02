@@ -35,6 +35,7 @@ struct Status {
 };
 
 void report(const Status& s);
+void set_detected_gfx11(bool gfx11);
 openrr::control::Shared snapshot();
 void asi_facts(const char* build);
 

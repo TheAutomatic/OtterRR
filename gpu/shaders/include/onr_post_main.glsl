@@ -19,6 +19,9 @@
 #include "onr_filter.glsl"
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_quad : require
+#if !defined(ONR_GFX11) || !ONR_GFX11
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
 #ifdef LT_POST_STILL
 #extension GL_KHR_shader_subgroup_vote : require
 #endif
@@ -108,7 +111,7 @@ vec3 hist_texel(int x, int y) { return vec3(AT32(F16x4Buf, pc.hist_in, y * pc.si
 // reset bit 4: InternalHistory through the sampler (linear, clamp, unnormalized; tex[bit 5] is a linear image over
 // hist_in), at texel coordinates already on the reference's 8-bit grid, rounded to fp16 as a fp16 texture fetch is
 layout(set = 0, binding = 0) uniform texture2D tex[8];
-layout(set = 0, binding = 1) uniform writeonly image2D hist_uav[2];
+layout(set = 0, binding = 1) uniform writeonly image2D hist_uav[8];
 layout(set = 0, binding = 2) uniform sampler tex_smp;
 vec3 hist_hw(float x, float y) { return vec3(f16vec3(textureLod(sampler2D(tex[(pc.reset >> 5) & 1u], tex_smp), vec2(x, y), 0.0).xyz)); }
 #endif
@@ -611,7 +614,14 @@ void pair_cands(int X, int Y0, float fx, float fy) {
     vec2 mve = vec2(0.0);
     if (lx >= 0 && lx < pc.lr_size.x && ly >= 0 && ly < pc.lr_size.y) {
         uint i = (uint(ly) & 0xffffu) * lrw + uint(lx);
-        mv = vec4(AT32(F16x4Buf, pc.mv, i, 8u).v[0]);
+#if defined(POST_PLAIN) && (!defined(ONR_GFX11) || !ONR_GFX11)
+        if ((pc.reset & 256u) != 0u) {
+            mv = texelFetch(tex[2u + (((pc.reset >> 5) & 1u) ^ 1u)], ivec2(lx, ly), 0);
+        } else
+#endif
+        {
+            mv = vec4(AT32(F16x4Buf, pc.mv, i, 8u).v[0]);
+        }
         mve = vec2(AT32(F16x2Buf, pc.mv_eroded, i, 4u).v[0]);
     }
 #else
@@ -630,7 +640,14 @@ void pair_cands(int X, int Y0, float fx, float fy) {
     vec2 mve = vec2(0.0);
     if (lx >= 0 && lx < pc.lr_size.x && ly >= 0 && ly < pc.lr_size.y) {
         uint i = uint(ly * pc.lr_size.x + lx);
-        mv = vec4(AT32(F16x4Buf, pc.mv, i, 8u).v[0]);
+#if defined(POST_PLAIN) && (!defined(ONR_GFX11) || !ONR_GFX11)
+        if ((pc.reset & 256u) != 0u) {
+            mv = texelFetch(tex[2u + (((pc.reset >> 5) & 1u) ^ 1u)], ivec2(lx, ly), 0);
+        } else
+#endif
+        {
+            mv = vec4(AT32(F16x4Buf, pc.mv, i, 8u).v[0]);
+        }
         mve = vec2(AT32(F16x2Buf, pc.mv_eroded, i, 4u).v[0]);
     }
 #endif
@@ -805,7 +822,14 @@ void pixel(int X, int Y, float fx, float fy, Splat sp, out vec3 out1, out vec3 o
     vec2 mve = vec2(0.0);
     if (lx >= 0 && lx < pc.lr_size.x && ly >= 0 && ly < pc.lr_size.y) {
         uint i = uint(ly * pc.lr_size.x + lx);
-        mv = vec4(AT32(F16x4Buf, pc.mv, i, 8u).v[0]);
+#if defined(POST_PLAIN) && (!defined(ONR_GFX11) || !ONR_GFX11)
+        if ((pc.reset & 256u) != 0u) {
+            mv = texelFetch(tex[2u + (((pc.reset >> 5) & 1u) ^ 1u)], ivec2(lx, ly), 0);
+        } else
+#endif
+        {
+            mv = vec4(AT32(F16x4Buf, pc.mv, i, 8u).v[0]);
+        }
         mve = vec2(AT32(F16x2Buf, pc.mv_eroded, i, 4u).v[0]);
     }
     Cand s1 = Cand(mvf.x, mv.x, mv.y), s2 = Cand(mvf.y, mvn.x, mvn.y);
@@ -1096,6 +1120,12 @@ void main() {
     PP vec3 m = s * rcp_rn(float(max(c, 1)));
     vec3 v = post_encode(m);
     PP vec3 qv = v * uintBitsToFloat(0x3ed0fac6u);            // 1/2.45
+#if defined(POST_PLAIN) && (!defined(ONR_GFX11) || !ONR_GFX11)
+    if ((pc.reset & 256u) != 0u) {
+        imageStore(hist_uav[5], ivec2(uint(X) >> 1u, uint(Y0) >> 1u), vec4(qv, 1.0));
+        return;
+    }
+#endif
 #ifdef LT_POST_PAIR_SCHED
     uint dw = uint(pc.size.x + 1) >> 1;
     AT32(U32Buf, pc.down, int(((uint(Y0) >> 1) & 0xffffu) * (dw & 0xffffu) + (uint(X) >> 1)), 4u).v[0] = pack1010102(qv);

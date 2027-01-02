@@ -37,6 +37,13 @@ class AddressCaptureTests(unittest.TestCase):
             log=self.report.replace(field+'=0',field+'=1')
             with self.assertRaises(ValueError): self.check(logs=(log,log))
 
+    def test_m0_write_allowed_without_substitution(self):
+        log='ONR_M0 subst=0 writes=1 constdata=0 pc_relative=0\n'
+        code, report = self.check(logs=(log,log))
+        self.assertEqual(code, self.code)
+        self.assertEqual(report['writes'], 1)
+        self.assertEqual(report['subst'], 0)
+
     def test_changed_substitution_count(self):
         with self.assertRaises(ValueError): self.check(logs=(self.report,self.report.replace('subst=1','subst=2')))
 

@@ -119,6 +119,10 @@ common_cxx=(-std=c++20 -mf16c -O2 -fno-strict-aliasing -DNDEBUG "${prefix_map[@]
             -DONR_RR_BUILDING -DONR_RR_STATIC
             -I"$vk_inc" -Igpu/include -Igpu/src -Iruntime/include -Iruntime/src
             -Iasi/src -I"$minhook/include" -I"$out")
+if [[ "${OPENRR_W64_SPIN_DIAG:-0}" == "1" ]]; then
+    export OPENRR_W64_SPIN_DIAG=1
+    common_cxx+=(-DONR_W64_SPIN_DIAG_BUILT=1)
+fi
 
 echo "[1/4] Compiling GPU & Runtime sources..."
 echo "[2/4] Compiling ASI shell, OptiScaler plugin, MinHook & tools (jobs=$jobs)..."
@@ -144,6 +148,7 @@ pool_run "$cxx" "${common_cxx[@]}" -c runtime/src/vk_host.cpp -o "$out/rt_vk_hos
 pool_run "$cxx" "${common_cxx[@]}" -c asi/src/rr_pe_config.cpp -o "$out/rr_pe_config.o"
 pool_run "$cxx" "${common_cxx[@]}" -c asi/src/rr_pe_control.cpp -o "$out/rr_pe_control.o"
 pool_run "$cxx" "${common_cxx[@]}" -c gpu/src/weights.cpp -o "$out/gpu_weights.o"
+pool_run "$cxx" "${common_cxx[@]}" -c gpu/src/w64_weights.cpp -o "$out/gpu_w64_weights.o"
 pool_run "$cc" -O2 "${prefix_map[@]}" -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/trampoline.c" -o "$out/mh_trampoline.o"
 pool_run "$cc" -O2 "${prefix_map[@]}" -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/buffer.c" -o "$out/mh_buffer.o"
 pool_run "$cc" -O2 "${prefix_map[@]}" -I"$minhook/include" -I"$minhook/src" -c "$minhook/src/hde/hde64.c" -o "$out/mh_hde.o"
@@ -156,7 +161,7 @@ pool_wait
 objs=("$out/rr_asi_main.o" "$out/rr_raw_capture.o" "$out/rr_opti_plugin.o" "$out/rr_pe_control.o" "$out/rr_pe_config.o"
       "$out/rr_pe_vkdevice.o" "$out/rr_pe_d3d12split.o" "$out/rr_pe_log.o" "$out/rr_pe_crash.o"
       "$out/rt_runtime.o" "$out/rt_vk_host.o"
-      "$out/gpu_vk.o" "$out/gpu_d3d12.o" "$out/gpu_kernels.o" "$out/gpu_weights.o" "$out/gpu_engine.o"
+      "$out/gpu_vk.o" "$out/gpu_d3d12.o" "$out/gpu_kernels.o" "$out/gpu_weights.o" "$out/gpu_w64_weights.o" "$out/gpu_engine.o"
       "$out"/mh_*.o)
 
 nv_objs=("$out/rr_nv_raw_capture_main.o" "$out/rr_raw_capture.o" "$out/rr_pe_log.o" "$out"/mh_*.o)
@@ -218,7 +223,7 @@ link_and_strip_nv_asi() {
 test_objs=("$out/test_asi_units.o" "$out/rr_raw_capture.o"
            "$out/rr_pe_config.o" "$out/rr_pe_d3d12split.o" "$out/rr_pe_vkdevice.o" "$out/rr_pe_log.o" "$out/rr_pe_crash.o"
            "$out/rt_runtime_test.o" "$out/rt_vk_host.o" "$out/gpu_vk_test.o" "$out/gpu_d3d12_test.o" "$out/gpu_kernels.o"
-           "$out/gpu_weights.o" "$out/gpu_engine.o" "$out"/mh_*.o)
+           "$out/gpu_weights.o" "$out/gpu_w64_weights.o" "$out/gpu_engine.o" "$out"/mh_*.o)
 
 link_test_units() {
     mkdir -p -- "$out/test_vk_lazy"
@@ -273,19 +278,59 @@ fi
 
 # Offline ACO packaging. Native Mesa stays outside the Windows package.
 if [[ "${OPENRR_BUILD_ACO:-1}" == "1" ]]; then
-    [[ -x build/mesa-comparison/mesa-263-drirc-toolchain/aco_capture ]] || bash asi/build/mesa/build_capture_263.sh
     tools=build/mesa-comparison/mesa-263-drirc-toolchain
-    slim_aco_shaders=(enc_slim_1p_4w_lt dec_slim_1p_4w_nolf_lt enc_slim_1p_4w_shqk_lt dec_slim_1p_4w_nolf_shqk_lt dec0_half_1p_4w_h96_lt dec0_half_1p_4w_h64_lt enc_l2_1p_1w_lt dec_l2_1p_1w_lt enc_l2_1p_2w_lt dec_l2_1p_2w_lt enc_l3_1p_1w_lt dec_l3_1p_1w_lt enc_stage_160_256_160_f_relu_lt enc_stage_160_256_0_f_relu_lt dec_up_160_256_160_f_relu_lt dec_dfn_160_256_f_relu_lt enc_stage_96_128_128_f_relu_lt enc0_stage_32_64_f_relu_lt enc0_stage_32_64_f_w_relu_lt enc0_stage_32_64_k32_f_relu_lt dec_up_32_64_64_f_hfa_relu_lt dec_head_32_64_f_hfa_relu_lt)
-    k32steady_aco_shaders=(d3d_enc0_attr_f_k32sss_lt enc0_attr_f_k32sss_lt)
+    aco_capture_bin=$tools/aco_capture
+    aco_stamp_file=$tools/.aco_capture.sha256
+    compute_aco_capture_stamp() {
+        {
+            g++ --version | head -n 1
+            sha256sum \
+                asi/build/aco_capture.cpp \
+                gpu/src/vk.cpp \
+                gpu/include/opennr_rr/*.hpp \
+                gpu/src/*.hpp \
+                "$aco_capture_bin"
+        } | sha256sum | awk '{print $1}'
+    }
+    if [[ ! -x "$aco_capture_bin" ]]; then
+        bash asi/build/mesa/build_capture_263.sh
+    elif [[ ! -f "$aco_stamp_file" ]] || [[ "$(compute_aco_capture_stamp)" != "$(cat "$aco_stamp_file")" ]]; then
+        echo "[aco] Rebuilding stale aco_capture (source fingerprint mismatch)..."
+        (
+            tmp_aco_obj=$(mktemp -d)
+            trap 'rm -rf -- "$tmp_aco_obj"' EXIT
+            g++ -std=c++20 -O2 -Iasi/third_party/vulkan/include -Igpu/include -c asi/build/aco_capture.cpp -o "$tmp_aco_obj/aco_capture.o"
+            g++ -std=c++20 -O2 -Iasi/third_party/vulkan/include -Igpu/include -c gpu/src/vk.cpp -o "$tmp_aco_obj/vk.o"
+            g++ -std=c++20 -O2 "$tmp_aco_obj/aco_capture.o" "$tmp_aco_obj/vk.o" -lvulkan -o "$aco_capture_bin.tmp.$$"
+            mv -f "$aco_capture_bin.tmp.$$" "$aco_capture_bin"
+            compute_aco_capture_stamp > "$aco_stamp_file.tmp.$$"
+            mv -f "$aco_stamp_file.tmp.$$" "$aco_stamp_file"
+        )
+    fi
+    w64_turns_wave64_shaders=(post_turns post_turns_f32 post_turns_fidelity downsample_turns downsample_turns_f32 d3d_downsample_turns d3d_downsample_turns_f32 downsample_tl_turns d3d_downsample_tl_turns downsample_tl_turns_dlaa d3d_downsample_tl_turns_dlaa)
+    w64_turns_native_shaders=(post_turns post_turns_f32)
+    w64_turns_local_shaders=(post_turns_fidelity downsample_turns_f32 d3d_downsample_turns_f32)
+    w64_aco_shaders=(
+        w64_dec0_0 w64_dec0_0_2win w64_dec0_0_2win_far_qk16 w64_dec0_0_fl w64_dec0_0_w8a16
+        w64_dec0_1 w64_dec0_1_2win w64_dec0_1_2win_far_qk16 w64_dec0_1_fl w64_dec0_1_w8a16
+        w64_dec1_0 w64_dec1_0_fl w64_dec1_0_fl_w8a16 w64_dec1_1 w64_dec1_1_fl w64_dec1_1_fl_w8a16
+        w64_dec2_0 w64_dec2_0_fl w64_dec2_0_fl_w8a16 w64_dec2_1 w64_dec2_1_fl w64_dec2_1_fl_w8a16
+        w64_dec3_0 w64_dec3_0_fl w64_dec3_0_fl_hb w64_dec3_0_fl_w8a16 w64_dec3_1 w64_dec3_1_fl w64_dec3_1_fl_w8a16
+        w64_dec4_0 w64_dec4_0_fl w64_dec4_0_fl_hb w64_dec4_0_fl_w8a16 w64_dec4_1 w64_dec4_1_fl w64_dec4_1_fl_hb w64_dec4_1_fl_w8a16
+        w64_enc0 w64_enc0_d3d w64_enc0_d3d_fl w64_enc0_d3d_fl_far_qk16
+        w64_enc0_fl w64_enc0_fl_far_qk16
+        w64_enc1 w64_enc1_fl w64_enc1_fl_w8a16 w64_enc2 w64_enc2_fl w64_enc2_fl_w8a16 w64_enc3 w64_enc3_fl w64_enc3_fl_w8a16
+        w64_enc4 w64_enc4_fl w64_enc4_fl_hb w64_enc4_fl_w8a16 w64_enc5 w64_enc5_fl w64_enc5_fl_hb w64_enc5_fl_w8a16
+    )
     aco_common_args=(
         --toolchain "$tools/toolchain.json" --capture "$tools/aco_capture"
         --out "$stage/OtterRR/aco"
-        --precision "${OPENRR_ACO_PRECISION:-global}" --precision-split --precision-native-only pooled_history2_lt post_f_lt post_f_lx d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx enc0_attr_f_lt enc0_attr_f_lx enc0_attr_f_w_lt enc0_attr_f_w_lx "${k32steady_aco_shaders[@]}" post_dlt_f_lt post_dlt_f_lx dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl_lt dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl_lt dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl_lt enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl_lt dec_up_128_128_160_fl_lt dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_dfn_128_128_f_lt dec_dfn_128_128_fl_lt dec_dfn_160_256_fl_lt dec_dfn_160_256_f_lt enc_stage_160_256_0_fl_lt enc_stage_160_256_0_f_lt enc_stage_160_256_160_fl_lt enc_stage_160_256_160_f_lt dec_up_160_256_160_f_lt dec_up_160_256_160_fl_lt "${slim_aco_shaders[@]}" --matrix-loads "${OPENRR_ACO_MATRIX_LOADS:-vector8}" --shared-cmat "${OPENRR_ACO_SHARED_CMAT:-off}"
+        --precision "${OPENRR_ACO_PRECISION:-global}" --precision-split --precision-native-only pooled_history2_lt post_f_lt d3d_enc0_attr_f_lt d3d_enc0_attr_f_w_lt enc0_attr_f_lt enc0_attr_f_w_lt post_dlt_f_lt dec_head_32_64_f_lt enc0_stage_32_64_f_lt enc0_stage_32_64_k32_f_lt enc0_stage_32_64_f_w_lt dec_up_32_64_64_f_lt enc_stage_64_64_96_f_lt dec_up_64_64_96_f_lt dec_dfn_64_64_f_lt enc_stage_96_128_128_f_lt enc_stage_96_128_128_fl_lt dec_up_96_128_128_f_lt dec_up_96_128_128_fl_lt dec_dfn_96_128_f_lt dec_dfn_96_128_fl_lt enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl_lt dec_up_128_128_160_fl_lt dec_up_128_128_160_f_lt dec_dfn_128_128_f_lt dec_dfn_128_128_fl_lt dec_dfn_160_256_fl_lt dec_dfn_160_256_f_lt enc_stage_160_256_0_fl_lt enc_stage_160_256_0_f_lt enc_stage_160_256_160_fl_lt enc_stage_160_256_160_f_lt dec_up_160_256_160_f_lt dec_up_160_256_160_fl_lt "${w64_turns_native_shaders[@]}" "${w64_aco_shaders[@]}" --precision-local-only "${w64_turns_local_shaders[@]}" --matrix-loads "${OPENRR_ACO_MATRIX_LOADS:-vector8}" --shared-cmat "${OPENRR_ACO_SHARED_CMAT:-off}"
         "$stage/OtterRR/shaders"
         --jobs "$jobs"
-        --cmat-address-shaders dec_dfn_128_128_f dec_dfn_128_128_f_lt dec_dfn_128_128_fl dec_dfn_128_128_fl_lt dec_dfn_160_256_f dec_dfn_160_256_f_lt dec_dfn_160_256_fl dec_dfn_160_256_fl_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt dec_dfn_96_128_f dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl dec_dfn_96_128_fl_lt dec_head_32_64_f dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt dec_up_128_128_160_f dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_up_128_128_160_fl dec_up_128_128_160_fl_lt dec_up_160_256_160_f dec_up_160_256_160_f_lt dec_up_160_256_160_fl dec_up_160_256_160_fl_lt dec_up_32_64_64_f dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_up_96_128_128_f dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl dec_up_96_128_128_fl_lt enc0_stage_32_64_f enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx enc_stage_128_128_160_f enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl enc_stage_128_128_160_fl_lt enc_stage_160_256_0_f enc_stage_160_256_0_f_lt enc_stage_160_256_0_fl enc_stage_160_256_0_fl_lt enc_stage_160_256_160_f enc_stage_160_256_160_f_lt enc_stage_160_256_160_fl enc_stage_160_256_160_fl_lt enc_stage_64_64_96_f enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx enc_stage_96_128_128_f enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl enc_stage_96_128_128_fl_lt "${slim_aco_shaders[@]}"
-        --sticky-fp16-ovfl-shaders d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx enc0_attr_f_lt enc0_attr_f_lx enc0_attr_f_w_lt enc0_attr_f_w_lx "${k32steady_aco_shaders[@]}" dec_dfn_128_128_f_lt dec_dfn_128_128_fl_lt dec_dfn_160_256_f_lt dec_dfn_160_256_fl_lt dec_dfn_64_64_f_lt dec_dfn_64_64_f_lx dec_dfn_64_64_f_hfa_lt dec_dfn_96_128_f_lt dec_dfn_96_128_f_lx dec_dfn_96_128_fl_lt dec_head_32_64_f_lt dec_head_32_64_f_lx dec_head_32_64_f_hfa_lt dec_up_128_128_160_f_lt dec_up_128_128_160_f_lx dec_up_128_128_160_fl_lt dec_up_160_256_160_f_lt dec_up_160_256_160_fl_lt dec_up_32_64_64_f_lt dec_up_32_64_64_f_lx dec_up_32_64_64_f_hfa_lt dec_up_64_64_96_f_lt dec_up_64_64_96_f_lx dec_up_64_64_96_f_hfa_lt dec_up_96_128_128_f_lt dec_up_96_128_128_f_lx dec_up_96_128_128_fl_lt enc0_stage_32_64_f_lt enc0_stage_32_64_f_lx enc0_stage_32_64_k32_f_lt enc0_stage_32_64_k32_f_lx enc0_stage_32_64_f_w_lt enc0_stage_32_64_f_w_lx enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl_lt enc_stage_160_256_0_f_lt enc_stage_160_256_0_fl_lt enc_stage_160_256_160_f_lt enc_stage_160_256_160_fl_lt enc_stage_64_64_96_f_lt enc_stage_64_64_96_f_lx enc_stage_96_128_128_f_lt enc_stage_96_128_128_f_lx enc_stage_96_128_128_fl_lt "${slim_aco_shaders[@]}"
-        --wave64-shaders post_f_lt post_f_lx post_dlt_f_lt post_dlt_f_lx d3d_enc0_attr_f_lt d3d_enc0_attr_f_lx d3d_enc0_attr_f_w_lt d3d_enc0_attr_f_w_lx d3d_enc0_attr_f_k32sss_lt d3d_downsample_lt d3d_downsample_tl_lt d3d_ae pooled_history2_lt downsample_lt
+        --cmat-address-shaders dec_dfn_128_128_f dec_dfn_128_128_f_lt dec_dfn_128_128_fl dec_dfn_128_128_fl_lt dec_dfn_160_256_f dec_dfn_160_256_f_lt dec_dfn_160_256_fl dec_dfn_160_256_fl_lt dec_dfn_64_64_f_lt dec_dfn_96_128_f dec_dfn_96_128_f_lt dec_dfn_96_128_fl dec_dfn_96_128_fl_lt dec_head_32_64_f dec_head_32_64_f_lt dec_up_128_128_160_f dec_up_128_128_160_f_lt dec_up_128_128_160_fl dec_up_128_128_160_fl_lt dec_up_160_256_160_f dec_up_160_256_160_f_lt dec_up_160_256_160_fl dec_up_160_256_160_fl_lt dec_up_32_64_64_f dec_up_32_64_64_f_lt dec_up_64_64_96_f_lt dec_up_96_128_128_f dec_up_96_128_128_f_lt dec_up_96_128_128_fl dec_up_96_128_128_fl_lt enc0_stage_32_64_f enc0_stage_32_64_f_lt enc0_stage_32_64_k32_f_lt enc0_stage_32_64_f_w enc0_stage_32_64_f_w_lt enc_stage_128_128_160_f enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl enc_stage_128_128_160_fl_lt enc_stage_160_256_0_f enc_stage_160_256_0_f_lt enc_stage_160_256_0_fl enc_stage_160_256_0_fl_lt enc_stage_160_256_160_f enc_stage_160_256_160_f_lt enc_stage_160_256_160_fl enc_stage_160_256_160_fl_lt enc_stage_64_64_96_f enc_stage_64_64_96_f_lt enc_stage_96_128_128_f enc_stage_96_128_128_f_lt enc_stage_96_128_128_fl enc_stage_96_128_128_fl_lt
+        --sticky-fp16-ovfl-shaders d3d_enc0_attr_f_lt d3d_enc0_attr_f_w_lt enc0_attr_f_lt enc0_attr_f_w_lt dec_dfn_128_128_f_lt dec_dfn_128_128_fl_lt dec_dfn_160_256_f_lt dec_dfn_160_256_fl_lt dec_dfn_64_64_f_lt dec_dfn_96_128_f_lt dec_dfn_96_128_fl_lt dec_head_32_64_f_lt dec_up_128_128_160_f_lt dec_up_128_128_160_fl_lt dec_up_160_256_160_f_lt dec_up_160_256_160_fl_lt dec_up_32_64_64_f_lt dec_up_64_64_96_f_lt dec_up_96_128_128_f_lt dec_up_96_128_128_fl_lt enc0_stage_32_64_f_lt enc0_stage_32_64_k32_f_lt enc0_stage_32_64_f_w_lt enc_stage_128_128_160_f_lt enc_stage_128_128_160_fl_lt enc_stage_160_256_0_f_lt enc_stage_160_256_0_fl_lt enc_stage_160_256_160_f_lt enc_stage_160_256_160_fl_lt enc_stage_64_64_96_f_lt enc_stage_96_128_128_f_lt enc_stage_96_128_128_fl_lt "${w64_aco_shaders[@]}"
+        --wave64-shaders post_f_lt post_dlt_f_lt d3d_enc0_attr_f_lt d3d_enc0_attr_f_w_lt d3d_downsample_lt d3d_downsample_tl_lt d3d_ae pooled_history2_lt downsample_lt "${w64_turns_wave64_shaders[@]}" "${w64_aco_shaders[@]}"
     )
     for aco_target in gfx1201 gfx1200; do
         DRIRC_CONFIGDIR="$PWD/build/mesa-comparison/mesa-263-drirc/drirc" \

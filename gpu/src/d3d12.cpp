@@ -692,9 +692,11 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
         }
         char ids[40]{};
         query_physical_pci_ids(dev_->GetAdapterLuid(), ids);
+        // Bump "|patch N" whenever set 0 descriptor layout offsets or ELF patching ABI change
+        // (patch 4: b0[8]@0, b1[8]@256, b2(smp)@512 and views kSlotViews=26: b1[3]@512, b2[6]@608, b3(smp)@800).
         driver_key_ = (ids[0] ? std::string(ids) : compiler_->info().name) + "|" +
                       std::to_string(compiler_->info().driver_version) + "|" + compiler_->info().driver_info + "|" +
-                      std::to_string(umd_ver.QuadPart) + "|patch 2";
+                      std::to_string(umd_ver.QuadPart) + "|patch 4";
         if (!cache_dir.empty()) cache_ = cache_dir + L"\\elf-" + std::filesystem::path(hex(fnv(driver_key_.data(), driver_key_.size()))).wstring();
 
         std::string rs_err;
@@ -721,8 +723,8 @@ bool D3dDevice::init(ID3D12Device* dev, Device* compiler, const std::wstring& ca
         qrb_ = buffer(dev_, uint64_t(kSlots) * kSlotQueries * 8, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
         // The ELFs read set 0 at the low 32 bits in its user data entry with the high bits of their own code address,
         // 32 bytes a view: the convention the driver's own descriptor tables follow, so a shader-visible heap fits.
-        // Each recording slot owns kSlotViews (18) + kTableViews (12) descriptors so its
-        // unified 336 B set 0 table (b0@0, b1@256, b2@320) is snapshotted per recording and never overwritten
+        // Each recording slot owns kSlotViews (26) + kTableViews (17) descriptors so its
+        // unified 528 B set 0 table (b0@0, b1@256, b2@512) is snapshotted per recording and never overwritten
         // in place by a later resize(), set_texture(), or set_storage_image().
         table_gen_ = 1;
         std::fill_n(slot_table_gen_, kSlots + kOverflowDescSlots, 0ull);
@@ -1010,11 +1012,15 @@ uint64_t D3dDevice::bind(ID3D12GraphicsCommandList* cl, uint32_t slot) try {
     bound_rc61_valid_ = false;
     bound_rc61_ = 0;
     dirty_ = false;
+    staged_batch_ = false;
+    staged_pending_.clear();
     cl_->SetComputeRootSignature(rs_);
     return current_serial_;
 } catch (...) {
     current_serial_ = 0;
     cl_ = nullptr;
+    staged_batch_ = false;
+    staged_pending_.clear();
     throw;
 }
 
@@ -1040,6 +1046,8 @@ void D3dDevice::unbind() {
     bound_ = nullptr;
     bound_rc61_valid_ = false;
     bound_rc61_ = 0;
+    staged_batch_ = false;
+    staged_pending_.clear();
 }
 
 bool D3dDevice::read_stamps(uint32_t slot, std::vector<uint64_t>& ts) {
@@ -1114,6 +1122,7 @@ void D3dDevice::destroy_readback(Buffer& b) {
 void D3dDevice::copy_recorded(const Buffer& src, VkDeviceSize src_off, const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize size) {
     if (!size) return;
     if (!cl_) throw std::runtime_error("D3dDevice::copy_recorded: recording outside bind()");
+    if (!staged_pending_.empty()) flush_staged_batch();
     auto* s = static_cast<ID3D12Resource*>(src.res);
     auto* d = static_cast<ID3D12Resource*>(dst.res);
     if (!s || !d) throw std::runtime_error("D3dDevice::copy_recorded: null resource");
@@ -1155,6 +1164,7 @@ bool D3dDevice::device_lost() const {
 // address, which the API state does not cover. Every copy moves the buffer out of COMMON and back, after a UAV
 // barrier when a kernel may still touch it.
 void D3dDevice::staged(const Buffer& b, uint64_t off, uint64_t size, const void* data, uint32_t value, bool is_fill) {
+    if (!size) return;
     if (!cl_ || !cur_ring_ || !cur_ring_map_) throw std::runtime_error("D3dDevice: recording outside bind()");
     const uint64_t at = (ring_off_ + 255) & ~uint64_t(255);
     if (at + size > ring_end_) throw std::runtime_error("D3dDevice: upload ring slot full");
@@ -1165,6 +1175,10 @@ void D3dDevice::staged(const Buffer& b, uint64_t off, uint64_t size, const void*
         memcpy(cur_ring_map_ + at, data, size_t(size));
     ring_off_ = at + size;
     auto* r = static_cast<ID3D12Resource*>(b.res);
+    if (staged_batch_) {
+        staged_pending_.push_back({r, off, at, size});
+        return;
+    }
     if (dirty_) barrier();
     D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     cl_->ResourceBarrier(1, &t);
@@ -1173,6 +1187,73 @@ void D3dDevice::staged(const Buffer& b, uint64_t off, uint64_t size, const void*
     cl_->ResourceBarrier(1, &t);
     t = transition(r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     cl_->ResourceBarrier(1, &t);
+}
+
+void D3dDevice::begin_staged_batch() {
+    staged_batch_ = true;
+}
+
+void D3dDevice::end_staged_batch() {
+    staged_batch_ = false;
+    flush_staged_batch();
+}
+
+void D3dDevice::abort_staged_batch() {
+    staged_batch_ = false;
+    staged_pending_.clear();
+}
+
+void D3dDevice::flush_staged_batch() {
+    if (staged_pending_.empty()) return;
+    std::vector<PendingStagedCopy> pending = std::move(staged_pending_);
+    staged_pending_.clear();
+    if (!cl_ || !cur_ring_) return;
+    if (dirty_) barrier();
+
+    ID3D12Resource* stack_r[16];
+    std::vector<ID3D12Resource*> heap_r;
+    ID3D12Resource** uniq = stack_r;
+    uint32_t n_uniq = 0u;
+    for (const auto& p : pending) {
+        if (!p.res) continue;
+        bool seen = false;
+        for (uint32_t i = 0u; i < n_uniq; ++i) {
+            if (uniq[i] == p.res) { seen = true; break; }
+        }
+        if (seen) continue;
+        if (n_uniq < 16u && heap_r.empty()) {
+            stack_r[n_uniq++] = p.res;
+        } else {
+            if (heap_r.empty()) {
+                heap_r.assign(stack_r, stack_r + n_uniq);
+            }
+            heap_r.push_back(p.res);
+            uniq = heap_r.data();
+            n_uniq = uint32_t(heap_r.size());
+        }
+    }
+    if (n_uniq == 0u) return;
+
+    D3D12_RESOURCE_BARRIER stack_b[16];
+    std::vector<D3D12_RESOURCE_BARRIER> heap_b;
+    D3D12_RESOURCE_BARRIER* bars = stack_b;
+    if (n_uniq > 16u) {
+        heap_b.resize(n_uniq);
+        bars = heap_b.data();
+    }
+    // Preserve AMD D3D12 BDA shader-cache visibility invariant:
+    // COMMON -> COPY_DEST -> CopyBufferRegion -> NON_PIXEL_SHADER_RESOURCE -> COMMON.
+    for (uint32_t i = 0u; i < n_uniq; ++i)
+        bars[i] = transition(uniq[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl_->ResourceBarrier(n_uniq, bars);
+    for (const auto& p : pending)
+        if (p.res) cl_->CopyBufferRegion(p.res, p.dst_off, cur_ring_, p.ring_off, p.size);
+    for (uint32_t i = 0u; i < n_uniq; ++i)
+        bars[i] = transition(uniq[i], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    cl_->ResourceBarrier(n_uniq, bars);
+    for (uint32_t i = 0u; i < n_uniq; ++i)
+        bars[i] = transition(uniq[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    cl_->ResourceBarrier(n_uniq, bars);
 }
 
 void D3dDevice::fill_impl(const Buffer& b, VkDeviceSize off, VkDeviceSize size, uint32_t value, bool sync) {
@@ -1414,7 +1495,7 @@ Kernel D3dDevice::load(const std::string& spv_path, uint32_t subgroup) {
     const std::string stem = path_to_u8(u8_to_path(spv_path).stem());
     Kernel k;
     k.name = spv_path;
-    k.views = stem.rfind("d3d_", 0) == 0;
+    k.views = stem.rfind("d3d_", 0) == 0 || stem.rfind("w64_enc0_d3d", 0) == 0;
     auto spv = pal::load(spv_path);
     if (stem.rfind("enc0_attr", 0) == 0 || stem.rfind("d3d_enc0_attr", 0) == 0) {
         k.no_ds2 = spirv_enc0_attr_no_ds2(spv.data(), spv.size());
@@ -1630,6 +1711,7 @@ void D3dDevice::bind_kernel(const Kernel& k, const void* push, uint32_t push_siz
 
 void D3dDevice::dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
     if (dispatch_probe_) { auto probe = dispatch_probe_; probe(k, push, push_size, gx, gy, gz); return; }
+    if (!staged_pending_.empty()) flush_staged_batch();
     bind_kernel(k, push, push_size);
     if (per_dispatch_) stamp_names.push_back(k.name.substr(k.name.find_last_of("\\/") + 1) + "@" + std::to_string(nquery_)), stamp();
     cl_->Dispatch(gx, gy, gz);
@@ -1667,6 +1749,45 @@ void D3dDevice::uav(ID3D12Resource* r, uint32_t index, uint32_t fmt) {
     d.Format = DXGI_FORMAT(fmt);
     d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     dev_->CreateUnorderedAccessView(r, nullptr, &d, {size_t(heap_cpu_ + (uint64_t(desc_slot_) * kSlotStride + index) * 32)});
+}
+
+void D3dDevice::write_views_hist(const Image* const srvs[5], const Image& pmv2_uav,
+                                 const Image* tl_srv, const Image* tl_uav) {
+    if (!heap_ || !srd_ok_) return;
+    auto* dst = reinterpret_cast<uint8_t*>(heap_cpu_ + uint64_t(desc_slot_) * kSlotStride * 32);
+    auto write_uav_at = [&](uint32_t slot, const Image* im) {
+        uint8_t* p = dst + slot * 32u;
+        if (im && im->res) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = DXGI_FORMAT(im->dxgi_fmt);
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            dev_->CreateUnorderedAccessView(static_cast<ID3D12Resource*>(im->res), nullptr, &ud, {size_t(p)});
+        } else {
+            memset(p, 0, 32);
+        }
+    };
+    auto write_srv_at = [&](uint32_t slot, const Image* im) {
+        uint8_t* p = dst + slot * 32u;
+        if (im && im->res) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format = DXGI_FORMAT(im->dxgi_fmt);
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd.Texture2D.MipLevels = 1;
+            dev_->CreateShaderResourceView(static_cast<ID3D12Resource*>(im->res), &sd, {size_t(p)});
+        } else {
+            memset(p, 0, 32);
+        }
+    };
+    // Slot 17 (byte 544 = b1[1]): pmv2_[cur] UAV; Slot 18 (byte 576 = b1[2]): tlh_opt_[cur] UAV (optional)
+    write_uav_at(17u, &pmv2_uav);
+    write_uav_at(18u, tl_uav);
+    // Slots 19..23 (bytes 608..767 = b2[0..4]): pm1, hidden, ds, ds2, pmv2_cur SRVs; Slot 24 (byte 768 = b2[5]): tlh_opt_[old] SRV
+    for (uint32_t i = 0; i < 5u; ++i) write_srv_at(19u + i, srvs ? srvs[i] : nullptr);
+    write_srv_at(24u, tl_srv);
+    // Slot 25 (byte 800 = b3[0]): existing unnormalized linear clamp sampler
+    memcpy(dst + 800u, tex_smp_, 16);
+    memset(dst + 816u, 0, kSlotViews * 32u - 816u);
 }
 
 // The descriptor of a linear w x h image at address a: from the Vulkan device of its own, over a buffer of its own.
@@ -1762,12 +1883,12 @@ void D3dDevice::write_sampled_tables(uint64_t base_desc) {
             memset(dst, 0, 32);
         }
     };
-    // Unified LLPC & RADV/ACO layout: binding 0 (tex[8]) @ 0, binding 1 (uav[2]) @ 256, binding 2 (smp) @ 320
+    // Unified LLPC & RADV/ACO layout: binding 0 (tex[8]) @ 0, binding 1 (uav[8]) @ 256, binding 2 (smp) @ 512
     auto* dst = reinterpret_cast<uint8_t*>(heap_cpu_ + base_desc + kSlotViews * 32);
     for (unsigned i = 0; i < 8; ++i) write_srv(dst + i * 32, i);
-    for (unsigned i = 0; i < 2; ++i) write_uav(dst + 256 + i * 32, i);
-    memcpy(dst + 320, tex_smp_, 16);
-    memset(dst + 336, 0, kTableViews * 32 - 336);
+    for (unsigned i = 0; i < 8; ++i) write_uav(dst + 256 + i * 32, i);
+    memcpy(dst + 512, tex_smp_, 16);
+    memset(dst + 528, 0, kTableViews * 32 - 528);
 #ifdef OPENRR_TEST_HOOKS
     ++sampled_table_writes_;
 #endif
@@ -1776,6 +1897,7 @@ void D3dDevice::write_sampled_tables(uint64_t base_desc) {
 static DXGI_FORMAT rw_dxgi_format(VkFormat fmt) {
     switch (fmt) {
     case VK_FORMAT_R16G16B16A16_SFLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case VK_FORMAT_R8G8B8A8_SNORM: return DXGI_FORMAT_R8G8B8A8_SNORM;
     case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return DXGI_FORMAT_R10G10B10A2_UNORM;
     case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     default: return DXGI_FORMAT_UNKNOWN;
@@ -1933,7 +2055,7 @@ void D3dDevice::set_texture(uint32_t slot, const Image& i, VkSampler s) {
 }
 
 void D3dDevice::set_storage_image(uint32_t slot, const Image& i) {
-    if (slot >= 2) throw std::runtime_error("D3dDevice::set_storage_image: slot out of range");
+    if (slot >= 8) throw std::runtime_error("D3dDevice::set_storage_image: slot out of range");
     auto* r = static_cast<ID3D12Resource*>(i.res);
     if (rw_uav_[slot].res == r && rw_uav_[slot].fmt == i.dxgi_fmt) return;
     rw_uav_[slot] = {r, i.dxgi_fmt};
@@ -1954,7 +2076,62 @@ void D3dDevice::transition_rw_image(Image& i, bool for_write) {
     }
 }
 
+void D3dDevice::transition_rw_images(Image* const* imgs, const bool* for_write, uint32_t n) {
+    if (!cl_ || !imgs || !for_write || n == 0u) return;
+    D3D12_RESOURCE_BARRIER stack_b[16];
+    std::vector<D3D12_RESOURCE_BARRIER> heap_b;
+    D3D12_RESOURCE_BARRIER* bars = stack_b;
+    if (n > 16u) {
+        heap_b.resize(n);
+        bars = heap_b.data();
+    }
+    uint32_t out = 0u;
+    for (uint32_t k = 0u; k < n; ++k) {
+        Image* im = imgs[k];
+        if (!im || !im->res) continue;
+        const D3D12_RESOURCE_STATES want = for_write[k] ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if (im->d3d_state != uint32_t(want)) {
+            bars[out++] = transition(static_cast<ID3D12Resource*>(im->res), D3D12_RESOURCE_STATES(im->d3d_state), want);
+            im->d3d_state = uint32_t(want);
+        }
+    }
+    if (out > 0u) cl_->ResourceBarrier(out, bars);
+}
+
+void D3dDevice::barrier_and_transition_rw_images(Image* const* imgs, const bool* for_write, uint32_t n) {
+    if (!cl_) return;
+    if (!staged_pending_.empty()) flush_staged_batch();
+    D3D12_RESOURCE_BARRIER stack_b[17];
+    std::vector<D3D12_RESOURCE_BARRIER> heap_b;
+    D3D12_RESOURCE_BARRIER* bars = stack_b;
+    if (n + 1u > 17u) {
+        heap_b.resize(n + 1u);
+        bars = heap_b.data();
+    }
+    uint32_t out = 0u;
+    D3D12_RESOURCE_BARRIER& u = bars[out++];
+    u = {};
+    u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    u.UAV.pResource = nullptr;
+    if (imgs && for_write) {
+        for (uint32_t k = 0u; k < n; ++k) {
+            Image* im = imgs[k];
+            if (!im || !im->res) continue;
+            const D3D12_RESOURCE_STATES want = for_write[k]
+                ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (im->d3d_state != uint32_t(want)) {
+                bars[out++] = transition(static_cast<ID3D12Resource*>(im->res), D3D12_RESOURCE_STATES(im->d3d_state), want);
+                im->d3d_state = uint32_t(want);
+            }
+        }
+    }
+    cl_->ResourceBarrier(out, bars);
+    dirty_ = false;
+}
+
 void D3dDevice::barrier() {
+    if (!staged_pending_.empty()) flush_staged_batch();
     D3D12_RESOURCE_BARRIER u{};
     u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     cl_->ResourceBarrier(1, &u);

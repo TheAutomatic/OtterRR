@@ -93,11 +93,11 @@ msgstr "Fidelity (Best Quality)"
 msgid "Full"
 msgstr "Full"
 
-msgid "Quality"
-msgstr "Quality"
+msgid "Quality (Default)"
+msgstr "Quality (Default)"
 
-msgid "Balanced (Default)"
-msgstr "Balanced (Default)"
+msgid "Balanced"
+msgstr "Balanced"
 
 msgid "Performance"
 msgstr "Performance"
@@ -108,26 +108,38 @@ msgstr "Ultra Performance"
 msgid "v2.1 (Not Recommended)"
 msgstr "v2.1 (Not Recommended)"
 
+msgid "Full (Default)"
+msgstr "Full (Default)"
+
+msgid "Quality"
+msgstr "Quality"
+
+msgid "Fidelity (Not Recommended)"
+msgstr "Fidelity (Not Recommended)"
+
 msgid "Performance Preset"
 msgstr "Performance Preset"
 
-msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM. v2.1 (Not Recommended): experimental speed-focused model with noticeably lower visual quality than Ultra Performance. Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
-msgstr "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM. v2.1 (Not Recommended): experimental speed-focused model with noticeably lower visual quality than Ultra Performance. Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
+msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Quality (Default): recommended fast RDNA3 preset (+0 MB VRAM). Ultra Performance: maximum speed & lower VRAM. Enable More Presets below for Balanced, Performance, and v2.1 (Not Recommended)."
+msgstr "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Quality (Default): recommended fast RDNA3 preset (+0 MB VRAM). Ultra Performance: maximum speed & lower VRAM. Enable More Presets below for Balanced, Performance, and v2.1 (Not Recommended)."
+
+msgid "Full (Default): Wave64 stock-weight baseline (highest recommended quality). Quality: faster Wave64 preset with minimal quality impact. Enable More Presets below for Fidelity (Not Recommended)."
+msgstr "Full (Default): Wave64 stock-weight baseline (highest recommended quality). Quality: faster Wave64 preset with minimal quality impact. Enable More Presets below for Fidelity (Not Recommended)."
 
 msgid "More Presets"
 msgstr "More Presets"
 
-msgid "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
-msgstr "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
+msgid "Show additional presets (Balanced, Performance, v2.1 (Not Recommended)) in the dropdown above."
+msgstr "Show additional presets (Balanced, Performance, v2.1 (Not Recommended)) in the dropdown above."
+
+msgid "Show additional preset (Fidelity (Not Recommended)) in the dropdown above."
+msgstr "Show additional preset (Fidelity (Not Recommended)) in the dropdown above."
 
 msgid "v2.1 (Not Recommended) preset unavailable: %s"
 msgstr "v2.1 (Not Recommended) preset unavailable: %s"
 
 msgid "Some performance presets unavailable: %s"
 msgstr "Some performance presets unavailable: %s"
-
-msgid "Balanced"
-msgstr "Balanced"
 
 msgid "Runtime: %s"
 msgstr "Runtime: %s"

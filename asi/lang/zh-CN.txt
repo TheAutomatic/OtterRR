@@ -117,6 +117,9 @@ msgstr "性能预设仅在标准模式下可用。"
 msgid "Full"
 msgstr "完整"
 
+msgid "Full (Default)"
+msgstr "完整（默认）"
+
 msgid "Quality"
 msgstr "质量"
 
@@ -263,8 +266,20 @@ msgstr "v2.1（仅实验）预设不可用：%s"
 msgid "Fidelity (Best Quality)"
 msgstr "高保真（最佳画质）"
 
-msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Balanced (Default): recommended balance of quality & speed (+0 MB VRAM). Ultra Performance: fast & lower VRAM. v2.1 (Not Recommended): experimental speed-focused model with noticeably lower visual quality than Ultra Performance. Enable More Presets below for Fidelity (Best Quality), Quality, and Performance."
-msgstr "高保真（最佳画质）：完整未裁剪参考内核，画质最高、开销最大。完整：快速管线基准（+0 MB 显存）。平衡（默认）：画质与速度的推荐平衡（+0 MB 显存）。超性能：高速低显存档。v2.1（仅实验）：实验性极限提速模型，画质明显低于超性能，不推荐日常使用。勾选下方“更多预设”可显示高保真（最佳画质）、质量与性能档。"
+msgid "Fidelity (Not Recommended)"
+msgstr "Fidelity（不推荐）"
 
-msgid "Show additional presets (Fidelity (Best Quality), Quality, Performance) in the dropdown above."
-msgstr "在上方下拉菜单中显示额外预设（高保真（最佳画质）、质量、性能）。"
+msgid "Full (Default): Wave64 stock-weight baseline (highest recommended quality). Quality: faster Wave64 preset with minimal quality impact. Enable More Presets below for Fidelity (Not Recommended)."
+msgstr "完整（默认）：Wave64 原厂权重基准（最高推荐画质）。质量：更快的 Wave64 预设，对画质影响极小。勾选下方“更多预设”可显示 Fidelity（不推荐）。"
+
+msgid "Quality (Default)"
+msgstr "质量（默认）"
+
+msgid "Fidelity (Best Quality): unpruned reference kernels, highest visual quality & slowest. Full: fast-pipeline baseline (+0 MB VRAM). Quality (Default): recommended fast RDNA3 preset (+0 MB VRAM). Ultra Performance: maximum speed & lower VRAM. Enable More Presets below for Balanced, Performance, and v2.1 (Not Recommended)."
+msgstr "高保真（最佳画质）：完整未裁剪参考内核，画质最高、开销最大。完整：快速管线基准（+0 MB 显存）。质量（默认）：推荐的 RDNA3 快速预设（+0 MB 显存）。超性能：最高速度与更低显存占用。勾选下方“更多预设”可显示平衡、性能与 v2.1（仅实验）档。"
+
+msgid "Show additional presets (Balanced, Performance, v2.1 (Not Recommended)) in the dropdown above."
+msgstr "在上方下拉菜单中显示额外预设（平衡、性能、v2.1（仅实验））。"
+
+msgid "Show additional preset (Fidelity (Not Recommended)) in the dropdown above."
+msgstr "在上方下拉菜单中显示额外预设（Fidelity（不推荐））。"

@@ -32,7 +32,7 @@ def check_aco_root(root: pathlib.Path, targets: tuple[str, ...] = ("gfx1200", "g
     expected_keys: set[str] = set()
     for spv in spvs:
         key = fnv(spv.read_bytes())
-        layout = "views" if spv.stem.startswith("d3d_") else "sampled"
+        layout = "views" if spv.stem.startswith(("d3d_", "w64_enc0_d3d")) else "sampled"
         spv_entries.append((spv, key, layout))
         expected_keys.add(key)
 

@@ -56,4 +56,57 @@ inline void read_eval_render_size(const NVSDK_NGX_Parameter* p,
     }
 }
 
+// Optimal DLSS-D render settings callback implementation shared with hk_dlssd_optimal_settings
+// and unit tests. Keeps DLAA minW/minH strictly at 100% (Width/Height) per NGX fixed-native contract.
+inline NVSDK_NGX_Result compute_dlssd_optimal_settings(NVSDK_NGX_Parameter* InParams) {
+    if (!InParams) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    unsigned int Width = 0, Height = 0;
+    int PerfQualityValue = 0;
+    if (InParams->Get(NVSDK_NGX_Parameter_Width, &Width) != NVSDK_NGX_Result_Success ||
+        InParams->Get(NVSDK_NGX_Parameter_Height, &Height) != NVSDK_NGX_Result_Success ||
+        InParams->Get(NVSDK_NGX_Parameter_PerfQualityValue, &PerfQualityValue) != NVSDK_NGX_Result_Success ||
+        Width == 0 || Height == 0) {
+        return NVSDK_NGX_Result_Fail;
+    }
+
+    float divisor = 1.7f;
+    switch (static_cast<NVSDK_NGX_PerfQuality_Value>(PerfQualityValue)) {
+        case NVSDK_NGX_PerfQuality_Value_UltraPerformance: divisor = 3.0f; break;
+        case NVSDK_NGX_PerfQuality_Value_MaxPerf:          divisor = 2.0f; break;
+        case NVSDK_NGX_PerfQuality_Value_Balanced:         divisor = 1.7f; break;
+        case NVSDK_NGX_PerfQuality_Value_MaxQuality:       divisor = 1.5f; break;
+        case NVSDK_NGX_PerfQuality_Value_UltraQuality:     divisor = 1.3f; break;
+        case NVSDK_NGX_PerfQuality_Value_DLAA:             divisor = 1.0f; break;
+        default:                                           divisor = 1.7f; break;
+    }
+
+    const unsigned int OutWidth = std::max(1u, static_cast<unsigned int>(float(Width) / divisor));
+    const unsigned int OutHeight = std::max(1u, static_cast<unsigned int>(float(Height) / divisor));
+    const float scale = 1.0f / divisor;
+
+    InParams->Set(NVSDK_NGX_Parameter_Scale, scale);
+    InParams->Set(NVSDK_NGX_Parameter_SuperSampling_ScaleFactor, scale);
+    InParams->Set(NVSDK_NGX_Parameter_OutWidth, OutWidth);
+    InParams->Set(NVSDK_NGX_Parameter_OutHeight, OutHeight);
+
+    const bool dlaa = static_cast<NVSDK_NGX_PerfQuality_Value>(PerfQualityValue) == NVSDK_NGX_PerfQuality_Value_DLAA;
+    const unsigned int minW = dlaa ? Width : std::min(OutWidth, static_cast<unsigned int>(float(Width) * 0.5f));
+    const unsigned int minH = dlaa ? Height : std::min(OutHeight, static_cast<unsigned int>(float(Height) * 0.5f));
+
+    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, minW);
+    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, minH);
+    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, Width);
+    InParams->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, Height);
+    const unsigned long long size_in_bytes = 31ULL * Width * Height;
+    InParams->Set(NVSDK_NGX_Parameter_SizeInBytes, size_in_bytes);
+    InParams->Set(NVSDK_NGX_Parameter_DLSSMode, static_cast<int>(NVSDK_NGX_DLSS_Mode_DLSS_DLISP));
+
+    InParams->Set(NVSDK_NGX_EParameter_Scale, scale);
+    InParams->Set(NVSDK_NGX_EParameter_OutWidth, OutWidth);
+    InParams->Set(NVSDK_NGX_EParameter_OutHeight, OutHeight);
+    InParams->Set(NVSDK_NGX_EParameter_SizeInBytes, size_in_bytes);
+    InParams->Set(NVSDK_NGX_EParameter_DLSSMode, static_cast<int>(NVSDK_NGX_DLSS_Mode_DLSS_DLISP));
+    return NVSDK_NGX_Result_Success;
+}
+
 }  // namespace openrr::pe

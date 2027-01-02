@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Unit tests for tools/fp8_mix_check.py and tools/check_aco_set.py static gates."""
+import ast
 import importlib.util
 import json
 from pathlib import Path
+import re
 import struct
 import tempfile
 import unittest
@@ -121,6 +123,112 @@ class CheckAcoSetTests(unittest.TestCase):
             self.assertEqual(len(bad), 2)
             self.assertTrue(any("gfx1200" in m and "no matching ACO record" in m for m in bad))
             self.assertTrue(any("gfx1201" in m and "do not ship" in m for m in bad))
+
+
+class W64StemLockstepTests(unittest.TestCase):
+    """Enforce 1:1 lockstep between gpu/shaders/w64/w64_*.comp, build_asi.sh w64_aco_shaders,
+    and gpu/src/rr_radv_spirv.hpp (both kNativeOnly and kWave64)."""
+
+    @staticmethod
+    def _extract_brace_w64_stems(text: str, marker: str):
+        idx = text.find(marker)
+        assert idx != -1, f"marker not found: {marker}"
+        start = text.index("{", idx)
+        end = text.index("};", start)
+        block = text[start:end]
+        return re.findall(r'"(w64_[A-Za-z0-9_]+)"', block)
+
+    def test_w64_stems_lockstep_across_shaders_build_and_radv(self):
+        w64_dir = REPO_ROOT / "gpu" / "shaders" / "w64"
+        comp_list = sorted(p.stem for p in w64_dir.glob("w64_*.comp"))
+        comp_set = set(comp_list)
+        self.assertGreaterEqual(len(comp_set), 60)
+
+        build_sh = (REPO_ROOT / "asi" / "build" / "build_asi.sh").read_text(encoding="utf-8")
+        m_aco = re.search(r"w64_aco_shaders=\(([^)]*)\)", build_sh, re.DOTALL)
+        self.assertIsNotNone(m_aco, "w64_aco_shaders=(...) not found in asi/build/build_asi.sh")
+        aco_list = m_aco.group(1).split()
+        self.assertEqual(len(aco_list), len(set(aco_list)), "duplicate entries in build_asi.sh w64_aco_shaders")
+        self.assertEqual(set(aco_list), comp_set,
+                         f"build_asi.sh w64_aco_shaders drift: missing={sorted(comp_set - set(aco_list))}, extra={sorted(set(aco_list) - comp_set)}")
+
+        m_tw = re.search(r"w64_turns_wave64_shaders=\(([^)]*)\)", build_sh, re.DOTALL)
+        m_tn = re.search(r"w64_turns_native_shaders=\(([^)]*)\)", build_sh, re.DOTALL)
+        m_tl = re.search(r"w64_turns_local_shaders=\(([^)]*)\)", build_sh, re.DOTALL)
+        self.assertIsNotNone(m_tw)
+        self.assertIsNotNone(m_tn)
+        self.assertIsNotNone(m_tl)
+        tw_list, tn_list, tl_list = m_tw.group(1).split(), m_tn.group(1).split(), m_tl.group(1).split()
+        self.assertEqual(len(tw_list), len(set(tw_list)), "duplicate entries in w64_turns_wave64_shaders")
+        self.assertEqual(len(tn_list), len(set(tn_list)), "duplicate entries in w64_turns_native_shaders")
+        self.assertEqual(len(tl_list), len(set(tl_list)), "duplicate entries in w64_turns_local_shaders")
+        self.assertIn("post_turns_fidelity", tw_list)
+        self.assertIn("post_turns_fidelity", tl_list)
+        self.assertNotIn("post_turns_fidelity", tn_list)
+        for tl_dlaa in ("downsample_tl_turns_dlaa", "d3d_downsample_tl_turns_dlaa"):
+            self.assertIn(tl_dlaa, tw_list)
+            self.assertNotIn(tl_dlaa, tn_list)
+            self.assertNotIn(tl_dlaa, tl_list)
+
+        radv_hpp = (REPO_ROOT / "gpu" / "src" / "rr_radv_spirv.hpp").read_text(encoding="utf-8")
+        native_list = self._extract_brace_w64_stems(radv_hpp, "kNativeOnly")
+        wave64_list = self._extract_brace_w64_stems(radv_hpp, "kWave64")
+
+        self.assertEqual(len(native_list), len(set(native_list)), "duplicate w64_* entries in rr_radv_spirv.hpp kNativeOnly")
+        self.assertEqual(len(wave64_list), len(set(wave64_list)), "duplicate w64_* entries in rr_radv_spirv.hpp kWave64")
+        self.assertEqual(set(native_list), comp_set,
+                         f"rr_radv_spirv.hpp kNativeOnly drift: missing={sorted(comp_set - set(native_list))}, extra={sorted(set(native_list) - comp_set)}")
+        self.assertEqual(set(wave64_list), comp_set,
+                         f"rr_radv_spirv.hpp kWave64 drift: missing={sorted(comp_set - set(wave64_list))}, extra={sorted(set(wave64_list) - comp_set)}")
+        k_nat_block = radv_hpp[radv_hpp.index("{", radv_hpp.index("kNativeOnly")):radv_hpp.index("};", radv_hpp.index("kNativeOnly"))]
+        k_w64_block = radv_hpp[radv_hpp.index("{", radv_hpp.index("kWave64")):radv_hpp.index("};", radv_hpp.index("kWave64"))]
+        self.assertIn('"post_turns_fidelity"', k_w64_block)
+        self.assertNotIn('"post_turns_fidelity"', k_nat_block)
+        for tl_dlaa in ("downsample_tl_turns_dlaa", "d3d_downsample_tl_turns_dlaa"):
+            self.assertIn(f'"{tl_dlaa}"', k_w64_block)
+            self.assertNotIn(f'"{tl_dlaa}"', k_nat_block)
+
+
+class IniAndLangLockstepTests(unittest.TestCase):
+    """Enforce byte-alignment between asi/OtterRR.ini and kDefaultIni, and lang catalog completeness."""
+
+    @staticmethod
+    def _parse_lang_catalog(path: Path):
+        entries = {}
+        cur = None
+        for line in path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s.startswith('msgid "'):
+                cur = ast.literal_eval(s[len("msgid "):])
+            elif s.startswith('msgstr "') and cur is not None:
+                entries[cur] = ast.literal_eval(s[len("msgstr "):])
+                cur = None
+        return entries
+
+    def test_otterrr_ini_matches_kdefaultini_and_defaults_to_auto(self):
+        ini_bytes = (REPO_ROOT / "asi" / "OtterRR.ini").read_bytes()
+        cfg_src = (REPO_ROOT / "asi" / "src" / "rr_pe_config.cpp").read_text(encoding="utf-8")
+        m = re.search(r"const char kDefaultIni\[\] =\s*((?:\s*\"(?:[^\"\\]|\\.)*\"\s*)+);", cfg_src)
+        self.assertIsNotNone(m, "kDefaultIni not found in asi/src/rr_pe_config.cpp")
+        kdef_bytes = "".join(ast.literal_eval(s) for s in re.findall(r'"(?:[^"\\]|\\.)*"', m.group(1))).encode("utf-8")
+        self.assertEqual(ini_bytes, kdef_bytes, "asi/OtterRR.ini drifted from kDefaultIni in rr_pe_config.cpp")
+        self.assertIn(b"\nPreset = auto\n", ini_bytes)
+
+    def test_lang_catalogs_cover_all_english_msgids(self):
+        make_lang_path = REPO_ROOT / "asi" / "build" / "make_lang.py"
+        spec = importlib.util.spec_from_file_location("make_lang", make_lang_path)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        src_texts = set(mod.texts_of((REPO_ROOT / "asi" / "src" / "rr_opti_plugin.cpp").read_text(encoding="utf-8")))
+        en = self._parse_lang_catalog(REPO_ROOT / "asi" / "lang" / "English.txt")
+        en_ui_keys = {k for k in en if not k.startswith("@")}
+        self.assertEqual(en_ui_keys, src_texts,
+                         f"English.txt drift vs rr_opti_plugin.cpp: missing={sorted(src_texts - en_ui_keys)}, extra={sorted(en_ui_keys - src_texts)}")
+        for name in ("zh-CN.txt", "ja.txt", "ko.txt"):
+            cat = self._parse_lang_catalog(REPO_ROOT / "asi" / "lang" / name)
+            missing = sorted(k for k in en if k not in cat or not cat[k])
+            self.assertEqual(missing, [], f"{name} missing or empty translations for English.txt msgids: {missing}")
 
 
 if __name__ == "__main__":

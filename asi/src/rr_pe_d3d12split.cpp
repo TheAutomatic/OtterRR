@@ -231,7 +231,7 @@ bool register_vtable(void** vt, ListClass* cls) {
     }
 }
 
-void* g_first_orig[kMaxSlots]{};
+std::atomic<void*> g_first_orig[kMaxSlots]{};
 
 bool is_our_entry(void* fn, unsigned slot) {
     if (!fn || slot >= kMaxSlots) return false;
@@ -247,9 +247,11 @@ ListClass* class_of(void* self) {
 
 template <class F> F orig_fn(void* self, unsigned slot) {
     if (ListClass* cls = class_of(self)) return reinterpret_cast<F>(cls->orig[slot]);
-    void* v = (*static_cast<void***>(self))[slot];
-    if (is_our_entry(v, slot) && g_first_orig[slot]) return reinterpret_cast<F>(g_first_orig[slot]);
-    return reinterpret_cast<F>(v);
+    if (slot < kMaxSlots) {
+        if (void* f = g_first_orig[slot].load(std::memory_order_acquire))
+            return reinterpret_cast<F>(f);
+    }
+    return reinterpret_cast<F>((*static_cast<void***>(self))[slot]);
 }
 
 // A method of a list that is not the game's: a continuation. Through our record of its class when its
@@ -257,7 +259,9 @@ template <class F> F orig_fn(void* self, unsigned slot) {
 void* own_fn(void* list, unsigned slot) {
     void** vt = *static_cast<void***>(list);
     if (ListClass* cls = class_by_vtable(vt)) return cls->orig[slot];
-    if (is_our_entry(vt[slot], slot) && g_first_orig[slot]) return g_first_orig[slot];
+    if (is_our_entry(vt[slot], slot) && slot < kMaxSlots) {
+        if (void* f = g_first_orig[slot].load(std::memory_order_acquire)) return f;
+    }
     return vt[slot];
 }
 unsigned cont_slots(ID3D12GraphicsCommandList* list) {
@@ -274,9 +278,11 @@ template <class F> F fwd_fn(void* self, unsigned slot) {
     tl_forward = reinterpret_cast<void*>(to & ~kForeign);
     if (to & kForeign) return reinterpret_cast<F>((*static_cast<void***>(tl_forward))[slot]);
     if (ListClass* cls = class_of(self)) return reinterpret_cast<F>(cls->orig[slot]);
-    void* v = (*static_cast<void***>(tl_forward))[slot];
-    if (is_our_entry(v, slot) && g_first_orig[slot]) return reinterpret_cast<F>(g_first_orig[slot]);
-    return reinterpret_cast<F>(v);
+    if (slot < kMaxSlots) {
+        if (void* f = g_first_orig[slot].load(std::memory_order_acquire))
+            return reinterpret_cast<F>(f);
+    }
+    return reinterpret_cast<F>((*static_cast<void***>(tl_forward))[slot]);
 }
 
 // ---- the state a list has been given since its last Reset ---------------------------------------
@@ -1211,13 +1217,13 @@ void execute_cut(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists,
 }
 
 // ---- patching ----------------------------------------------------------------------------------------
-bool write_vtable(void** vt, unsigned slot, void* fn) {
+bool write_vtable_cas(void** vt, unsigned slot, void* expected, void* fn) {
     DWORD old = 0;
     if (!VirtualProtect(&vt[slot], sizeof(void*), PAGE_READWRITE, &old)) return false;
-    vt[slot] = fn;
+    void* prev = InterlockedCompareExchangePointer(&vt[slot], fn, expected);
     DWORD ignored = 0;
     VirtualProtect(&vt[slot], sizeof(void*), old, &ignored);
-    return true;
+    return prev == expected;
 }
 
 std::atomic<bool> g_self_module_override{false};
@@ -1254,12 +1260,31 @@ std::string where_is(const void* p) {
 }
 
 bool hook_vtable(void** vt, const ListClass* cls, std::string* why) {
-    for (unsigned i = 0; i < cls->slots; ++i)
-        if (cls->entry[i] && !write_vtable(vt, i, cls->entry[i])) {
-            *why = "the command list vtable could not be written";
+    if (cls->slots == 0) return true;
+    const size_t bytes = size_t(cls->slots) * sizeof(void*);
+    DWORD old = 0;
+    if (!VirtualProtect(vt, bytes, PAGE_READWRITE, &old)) {
+        *why = "the command list vtable could not be unprotected";
+        log("[OtterRR] bridge: %s (%u slots)", why->c_str(), cls->slots);
+        return false;
+    }
+    for (unsigned i = 0; i < cls->slots; ++i) {
+        if (!cls->entry[i]) continue;
+        void* prev = InterlockedCompareExchangePointer(&vt[i], cls->entry[i], cls->orig[i]);
+        if (prev != cls->orig[i]) {
+            // Roll back all slots patched so far so no partial hooks remain installed.
+            for (unsigned j = i; j-- > 0;) {
+                if (cls->entry[j]) InterlockedCompareExchangePointer(&vt[j], cls->orig[j], cls->entry[j]);
+            }
+            DWORD ignored = 0;
+            VirtualProtect(vt, bytes, old, &ignored);
+            *why = "the command list vtable changed concurrently during patching";
             log("[OtterRR] bridge: %s (slot %u)", why->c_str(), i);
             return false;
         }
+    }
+    DWORD ignored = 0;
+    VirtualProtect(vt, bytes, old, &ignored);
     return true;
 }
 
@@ -1318,7 +1343,6 @@ bool patch_list_class(List* list, std::string* why) {
     cls->slots = slots;
     for (unsigned i = 0; i < cls->slots; ++i) {
         cls->orig[i] = vt[i];
-        if (!g_first_orig[i]) g_first_orig[i] = vt[i];
     }
 
     void* typed[kMaxSlots] = {};
@@ -1399,10 +1423,24 @@ bool patch_list_class(List* list, std::string* why) {
     cls->entry[kRelease] = typed[kRelease];
     cls->stubs = stubs;
     DWORD old = 0;
-    VirtualProtect(stubs, kStubSize * kMaxSlots, PAGE_EXECUTE_READ, &old);
+    if (!VirtualProtect(stubs, kStubSize * kMaxSlots, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(stubs, 0, MEM_RELEASE);
+        delete cls;
+        *why = "could not mark command list stubs executable";
+        return false;
+    }
     FlushInstructionCache(GetCurrentProcess(), stubs, kStubSize * kMaxSlots);
     // Published before the vtable points at anything that looks it up.
-    if (!register_vtable(vt, cls)) { *why = "too many command list vtables"; return false; }
+    for (unsigned i = 0; i < cls->slots; ++i) {
+        void* exp = nullptr;
+        g_first_orig[i].compare_exchange_strong(exp, cls->orig[i], std::memory_order_release, std::memory_order_relaxed);
+    }
+    if (!register_vtable(vt, cls)) {
+        VirtualFree(stubs, 0, MEM_RELEASE);
+        delete cls;
+        *why = "too many command list vtables";
+        return false;
+    }
     g_classes[n] = cls;
     g_class_count.store(n + 1, std::memory_order_release);
     if (!hook_vtable(vt, cls, why)) return false;
@@ -1424,8 +1462,8 @@ struct DeviceClass {
 };
 DeviceClass g_device_classes[8];
 std::atomic<int> g_device_count{0};
-void* g_first_create_list = nullptr;
-void* g_first_create_list1 = nullptr;
+std::atomic<void*> g_first_create_list{nullptr};
+std::atomic<void*> g_first_create_list1{nullptr};
 
 using PFN_CreateCommandList = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE,
                                                           ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
@@ -1440,8 +1478,8 @@ HRESULT STDMETHODCALLTYPE hk_CreateCommandList(ID3D12Device* d, UINT mask, D3D12
     for (int i = 0; i < n && !create; ++i)
         if (g_device_classes[i].vtable == vt) create = reinterpret_cast<PFN_CreateCommandList>(g_device_classes[i].create);
     if (!create) {
-        void* v = vt[kDeviceCreateCommandList];
-        create = reinterpret_cast<PFN_CreateCommandList>((v && v != reinterpret_cast<void*>(&hk_CreateCommandList)) ? v : g_first_create_list);
+        // Never re-invoke vt[kDeviceCreateCommandList] from inside hk_CreateCommandList (avoids stacked-hook recursion).
+        create = reinterpret_cast<PFN_CreateCommandList>(g_first_create_list.load(std::memory_order_acquire));
     }
     if (!create) return E_FAIL;
     const HRESULT hr = create(d, mask, type, alloc, pso, riid, out);
@@ -1464,8 +1502,8 @@ HRESULT STDMETHODCALLTYPE hk_CreateCommandList1(void* d4, UINT mask, D3D12_COMMA
     for (int i = 0; i < n && !create1; ++i)
         if (g_device_classes[i].vtable4 == vt4) create1 = reinterpret_cast<PFN_CreateCommandList1>(g_device_classes[i].create1);
     if (!create1) {
-        void* v = vt4[kDevice4CreateCommandList1];
-        create1 = reinterpret_cast<PFN_CreateCommandList1>((v && v != reinterpret_cast<void*>(&hk_CreateCommandList1)) ? v : g_first_create_list1);
+        // Never re-invoke vt4[kDevice4CreateCommandList1] from inside hk_CreateCommandList1 (avoids stacked-hook recursion).
+        create1 = reinterpret_cast<PFN_CreateCommandList1>(g_first_create_list1.load(std::memory_order_acquire));
     }
     if (!create1) return E_FAIL;
     const HRESULT hr = create1(d4, mask, type, flags, riid, out);
@@ -1484,11 +1522,12 @@ bool patch_device_class(ID3D12Device* device, std::string* why) {
     void** vt = *reinterpret_cast<void***>(device);
     const int n = g_device_count.load();
     for (int i = 0; i < n; ++i) if (g_device_classes[i].vtable == vt) return true;
+    void* orig_create = vt[kDeviceCreateCommandList];
     std::string bad_mod;
-    if (vt[kDeviceCreateCommandList] == reinterpret_cast<void*>(&hk_CreateCommandList) ||
-        !can_patch_vtable_fn(vt[kDeviceCreateCommandList], &bad_mod)) {
+    if (orig_create == reinterpret_cast<void*>(&hk_CreateCommandList) ||
+        !can_patch_vtable_fn(orig_create, &bad_mod)) {
         *why = "device vtable is already hooked by another module (" +
-               (bad_mod.empty() ? where_is(vt[kDeviceCreateCommandList]) : bad_mod) + ")";
+               (bad_mod.empty() ? where_is(orig_create) : bad_mod) + ")";
         return false;
     }
     if (n >= 8) { *why = "too many device classes"; return false; }
@@ -1504,18 +1543,24 @@ bool patch_device_class(ID3D12Device* device, std::string* why) {
             vt4 = nullptr;
         dev4->Release();
     }
-    if (!g_first_create_list) g_first_create_list = vt[kDeviceCreateCommandList];
-    if (!g_first_create_list1 && orig_create1) g_first_create_list1 = orig_create1;
-    g_device_classes[n] = {vt, vt[kDeviceCreateCommandList], vt4, orig_create1};
+    void* exp_cl = nullptr;
+    g_first_create_list.compare_exchange_strong(exp_cl, orig_create, std::memory_order_release, std::memory_order_relaxed);
+    if (orig_create1) {
+        void* exp_cl1 = nullptr;
+        g_first_create_list1.compare_exchange_strong(exp_cl1, orig_create1, std::memory_order_release, std::memory_order_relaxed);
+    }
+    g_device_classes[n] = {vt, orig_create, vt4, orig_create1};
     g_device_count.store(n + 1, std::memory_order_release);
-    if (!write_vtable(vt, kDeviceCreateCommandList, reinterpret_cast<void*>(&hk_CreateCommandList))) {
+    if (!write_vtable_cas(vt, kDeviceCreateCommandList, orig_create, reinterpret_cast<void*>(&hk_CreateCommandList))) {
         *why = "the device vtable could not be written";
         return false;
     }
-    if (vt4 && orig_create1 && vt4 != vt)
-        write_vtable(vt4, kDevice4CreateCommandList1, reinterpret_cast<void*>(&hk_CreateCommandList1));
-    else if (vt4 && orig_create1 && vt4 == vt)
-        write_vtable(vt, kDevice4CreateCommandList1, reinterpret_cast<void*>(&hk_CreateCommandList1));
+    if (vt4 && orig_create1) {
+        if (!write_vtable_cas(vt4, kDevice4CreateCommandList1, orig_create1, reinterpret_cast<void*>(&hk_CreateCommandList1))) {
+            log("[OtterRR] bridge: warning: ID3D12Device4::CreateCommandList1 vtable %p could not be patched (CAS failed)",
+                static_cast<void*>(vt4));
+        }
+    }
     log("[OtterRR] bridge: device class %p hooked (command lists made from now on are followed from the start)",
         static_cast<void*>(vt));
     return true;
@@ -1535,16 +1580,17 @@ bool patch_queue_classes(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, std
     for (int i = 0; i < n; ++i) known = known || g_queue_classes[i].vtable == vt;
     bool ok = true;
     std::string bad_mod;
-    if (!known && (vt[kQueueExecute] == reinterpret_cast<void*>(&hk_Execute) ||
-                   !can_patch_vtable_fn(vt[kQueueExecute], &bad_mod))) {
+    void* orig_exec = vt[kQueueExecute];
+    if (!known && (orig_exec == reinterpret_cast<void*>(&hk_Execute) ||
+                   !can_patch_vtable_fn(orig_exec, &bad_mod))) {
         ok = false;
         *why = "command queue vtable is already hooked by another module (" +
-               (bad_mod.empty() ? where_is(vt[kQueueExecute]) : bad_mod) + ")";
+               (bad_mod.empty() ? where_is(orig_exec) : bad_mod) + ")";
     } else if (!known && n >= 8) { ok = false; *why = "too many command queue classes"; }
     else if (!known) {
-        g_queue_classes[n] = {vt, vt[kQueueExecute]};
+        g_queue_classes[n] = {vt, orig_exec};
         g_queue_count.store(n + 1, std::memory_order_release);
-        ok = write_vtable(vt, kQueueExecute, reinterpret_cast<void*>(&hk_Execute));
+        ok = write_vtable_cas(vt, kQueueExecute, orig_exec, reinterpret_cast<void*>(&hk_Execute));
         if (!ok) *why = "the command queue vtable could not be written";
         else log("[OtterRR] bridge: command queue class %p hooked", static_cast<void*>(vt));
     }

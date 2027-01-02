@@ -9,12 +9,21 @@ namespace {
 
 std::mutex g_mutex;
 openrr::control::Shared g_state{};
+bool g_detected_gfx11 = false;
 
 } // namespace
 
 void asi_facts(const char* build) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (build) std::snprintf(g_state.asi_build, sizeof(g_state.asi_build), "%s", build);
+}
+
+void set_detected_gfx11(bool gfx11) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_detected_gfx11 = gfx11;
+    if (!g_state.rr_active) {
+        g_state.gfx11_shaders = gfx11;
+    }
 }
 
 void report(const Status& st) {
@@ -26,7 +35,8 @@ void report(const Status& st) {
     g_state.fast_mode = st.fast_mode;
     g_state.active_preset = st.active_preset;
     g_state.patch_applied = st.patch_applied ? 1u : 0u;
-    g_state.gfx11_shaders = st.gfx11_shaders;
+    if (st.rr_active) g_detected_gfx11 = st.gfx11_shaders;
+    g_state.gfx11_shaders = st.rr_active ? st.gfx11_shaders : g_detected_gfx11;
     g_state.headfa_active = st.headfa_active ? 1u : 0u;
     g_state.frames = st.frames;
     g_state.gpu_ms_last = st.gpu_ms_last;
