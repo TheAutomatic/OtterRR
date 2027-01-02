@@ -1,13 +1,13 @@
 # Permission under MIT terms
 
-TheAutomatic, copyright holder of OtterRR (formerly OpenRR-ASI), grants MatheusFerreiraS (OpenNR / OpenRR) and
-mochizuki0323 (DLSSNR-AMD) permission to use, copy, modify, merge, publish, distribute, sublicense and/or sell the code
-of OtterRR (formerly OpenRR-ASI), including the versions released under the PolyForm Noncommercial License 1.0.0, under
-the terms of the MIT License below. The copyright notice and this permission notice must be kept in all copies or
-substantial portions. This grant is to these two only; everyone else receives the code under the license in
-[`LICENSE`](LICENSE).
+TheAutomatic, copyright holder of OtterRR (formerly OpenRR-ASI), grants MatheusFerreiraS (OpenNR / OpenRR),
+mochizuki0323 (DLSSNR-AMD), and the d4r project (https://github.com/countervolts/d4r and its contributors) permission
+to use, copy, modify, merge, publish, distribute, sublicense and/or sell the code of OtterRR (formerly OpenRR-ASI),
+including the versions released under the PolyForm Noncommercial License 1.0.0, under the terms of the MIT License
+below. The copyright notice and this permission notice must be kept in all copies or substantial portions. This grant
+applies only to these three recipients; everyone else receives the code under the license in [`LICENSE`](LICENSE).
 
-Date: 2026-12-13
+Date: 2027-01-02
 
 ---
 

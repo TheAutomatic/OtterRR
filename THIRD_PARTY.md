@@ -96,7 +96,15 @@ SOFTWARE.
 
 ---
 
-## 3. OptiScaler Plugin SDK (`asi/src/optiscaler_plugin.h`)
+## 3. d4r Wave64 Shader & Architecture Adaptations (`gpu/shaders/w64/`, `gpu/shaders/include/onr_rows64.glsl`, `gpu/src/w64_*.{hpp,cpp}`)
+
+Upstream project: [countervolts/d4r](https://github.com/countervolts/d4r) (`v0.2.1`, Copyright (c) d4r contributors).
+
+Selected RDNA 4 Wave64 compute kernel designs and shader adaptations are derived from `d4r` (`v0.2.1`) and incorporated into OtterRR pursuant to direct permission from the `d4r` authors. These adaptations are redistributed as part of OtterRR under the **PolyForm Noncommercial License 1.0.0** (see `LICENSE` and `NOTICE`); this permission applies to OtterRR and does not grant any separate license to third parties.
+
+---
+
+## 4. OptiScaler Plugin SDK (`asi/src/optiscaler_plugin.h`)
 
 Upstream project: [optiscaler/OptiScaler](https://github.com/optiscaler/OptiScaler) (`plugin_sdk/optiscaler_plugin.h`).
 
@@ -126,7 +134,7 @@ SOFTWARE.
 
 ---
 
-## 4. MinHook (`asi/third_party/minhook/`)
+## 5. MinHook (`asi/third_party/minhook/`)
 
 Full license text in `asi/third_party/minhook/LICENSE.txt`.
 
@@ -216,7 +224,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 5. Khronos Vulkan-Headers (`asi/third_party/vulkan/`)
+## 6. Khronos Vulkan-Headers (`asi/third_party/vulkan/`)
 
 Copyright 2015-2026 The Khronos Group Inc. Dual-licensed under `Apache-2.0 OR MIT` (see `asi/third_party/vulkan/LICENSE.md`; full Apache-2.0 text at <https://opensource.org/licenses/Apache-2.0>, MIT text below):
 
@@ -246,7 +254,7 @@ SOFTWARE.
 
 ---
 
-## 6. Mesa RADV / ACO (offline build tool)
+## 7. Mesa RADV / ACO (offline build tool)
 
 Offline shader records are generated with Mesa 26.3.3, pinned to
 `fdf425f62482414d8de33b623f2519819b5cb6a0`, with the source patches in
@@ -258,7 +266,7 @@ patch provenance and reproducible build instructions.
 
 ---
 
-## 7. Noto Sans CJK SC (`OtterRR/lang/fonts/NotoSansCJKsc-Regular.ttf`)
+## 8. Noto Sans CJK SC (`OtterRR/lang/fonts/NotoSansCJKsc-Regular.ttf`)
 
 Menu CJK glyph coverage (`zh-CN`, `ja`, `ko`) uses Google Noto Sans CJK SC,
 licensed under the SIL Open Font License, Version 1.1.
